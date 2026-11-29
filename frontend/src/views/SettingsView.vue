@@ -1,0 +1,193 @@
+<script setup lang="ts">
+import { onMounted, reactive, ref } from 'vue'
+import { Save, Shield, Route } from 'lucide-vue-next'
+import { diagnosticLabel, errorMessage, metric, recommendationLabels, request, send, type RecommendationWeights } from '../api'
+
+type Section = 'cdn' | 'execution' | 'ranking' | 'quality'
+type Numeric = { key: string; label: string; min: number; max: number; step?: number }
+const sections: { id: Section; title: string }[] = [
+  { id: 'cdn', title: '检测目标' }, { id: 'execution', title: '任务与限制' }, { id: 'ranking', title: '评分与更新' }, { id: 'quality', title: 'IP 质量与出口' },
+]
+const execution: Numeric[] = [
+  { key: 'connect_timeout', label: '连接超时（秒）', min: 0.05, max: 20, step: 0.05 },
+  { key: 'request_timeout', label: '请求超时（秒）', min: 0.05, max: 30, step: 0.05 },
+  { key: 'probe_timeout', label: '单次检测超时（秒）', min: 0.1, max: 90, step: 0.1 },
+  { key: 'attempts', label: '每个节点的检测次数', min: 1, max: 8 },
+  { key: 'retries', label: '失败重试次数', min: 0, max: 3 },
+  { key: 'retry_delay', label: '重试间隔（秒）', min: 0, max: 10, step: 0.1 },
+  { key: 'cdn_concurrency', label: 'CDN 并发', min: 1, max: 50 },
+  { key: 'turn_concurrency', label: 'TURN 并发', min: 1, max: 20 },
+  { key: 'max_candidates', label: 'CIDR 网段抽样数', min: 1, max: 256 },
+]
+const ranking: Numeric[] = [
+  { key: 'latency_target', label: '评分延迟基准（ms）', min: 1, max: 5000, step: 0.1 },
+  { key: 'speed_target', label: '评分速度基准（Mbps）', min: 0.1, max: 1000, step: 0.1 },
+  { key: 'jitter_target', label: '评分抖动基准（ms）', min: 0.1, max: 1000, step: 0.1 },
+  { key: 'change_ms', label: '明显变化阈值（ms）', min: 1, max: 2000, step: 0.1 },
+  { key: 'change_score', label: '明显变化阈值（分）', min: 1, max: 100, step: 0.1 },
+  { key: 'top_n', label: '推荐列表 Top N', min: 1, max: 500 },
+]
+const qualityOptions: Numeric[] = [
+  { key: 'quality_cache_hours', label: '缓存有效期（小时）', min: 1, max: 8760 },
+  { key: 'quality_retention_days', label: '查询记录保留（天）', min: 1, max: 3650 },
+  { key: 'quality_interval_seconds', label: '同一服务查询间隔（秒）', min: 1, max: 60, step: 0.1 },
+]
+const weights = { latency: '延迟权重', speed: '下载权重', success: '成功率权重', jitter: '抖动权重' }
+type Provider = 'ipinfo' | 'abuseipdb' | 'ipapi'
+type Settings = Record<string, string | number | boolean> & { weights: Record<keyof typeof weights, number>; recommendation_weights: RecommendationWeights }
+type SettingsResponse = Omit<Settings, 'provider_keys'> & { provider_keys: Record<Provider, boolean> }
+type ExitResult = { ip: string; family: number; latency_ms: number }
+const tab = ref<Section>(location.hash === '#settings-ranking' ? 'ranking' : 'cdn')
+const settings = ref<Settings>()
+const configured = ref<Record<Provider, boolean>>({ ipinfo: false, abuseipdb: false, ipapi: false })
+const secret = reactive({ ipinfo: '', abuseipdb: '', ipapi: '' })
+const clearSecret = reactive({ ipinfo: false, abuseipdb: false, ipapi: false })
+const usage = ref<{ provider: string; status: string; count: number }[]>([])
+const error = ref('')
+const notice = ref('')
+const busy = ref(false)
+const proxy = ref('')
+const exitBusy = ref(false)
+const exitError = ref('')
+const directExit = ref<ExitResult>()
+const proxyExit = ref<ExitResult>()
+const providers = { ipinfo: 'IPinfo', abuseipdb: 'AbuseIPDB', ipapi: 'ipapi.is（可选）' }
+const echoBusy = ref(false)
+const echoMessage = ref('')
+const savedEcho = ref<{ host: string; port: number; timeout: number; mode: string }>()
+
+function receive(value: SettingsResponse) {
+  const { provider_keys, ...options } = value
+  configured.value = provider_keys
+  settings.value = options as Settings
+  savedEcho.value = { host: String(options.relay_host), port: Number(options.relay_port), timeout: Number(options.relay_echo_timeout), mode: String(options.relay_mode) }
+  echoMessage.value = ''
+}
+async function load() {
+  error.value = ''
+  try {
+    receive(await request<SettingsResponse>('/api/settings'))
+    usage.value = (await request<{ records: typeof usage.value }>('/api/ip-quality/usage')).records
+  } catch (e) { error.value = errorMessage(e) }
+}
+async function save() {
+  if (!settings.value || busy.value) return
+  busy.value = true; error.value = ''; notice.value = ''
+  try {
+    const payload = { ...settings.value } as Record<string, unknown>
+    for (const key of Object.keys(providers) as Provider[]) {
+      if (clearSecret[key]) payload[key + '_key'] = ''
+      else if (secret[key].trim()) payload[key + '_key'] = secret[key].trim()
+    }
+    receive(await send<SettingsResponse>('/api/settings', payload, 'PUT'))
+    for (const key of Object.keys(providers) as Provider[]) { secret[key] = ''; clearSecret[key] = false }
+    notice.value = '设置已保存，新任务将使用这些参数。'
+  } catch (e) { error.value = errorMessage(e) }
+  finally { busy.value = false }
+}
+async function checkExit(kind: 'direct' | 'proxy') {
+  if (exitBusy.value) return
+  exitBusy.value = true; exitError.value = ''
+  const result = kind === 'direct' ? directExit : proxyExit
+  result.value = undefined
+  try {
+    result.value = await send<ExitResult>('/api/exit-ip', { kind, test_url: settings.value?.exit_url,
+      ...(kind === 'proxy' ? { proxy_url: proxy.value.trim() } : {}) })
+  } catch (e) { exitError.value = errorMessage(e) }
+  finally { exitBusy.value = false }
+}
+async function checkEcho() {
+  echoBusy.value = true; echoMessage.value = ''
+  try {
+    const result = await send<{ status: string; latency_ms?: number }>('/api/turn/echo-check')
+    echoMessage.value = result.status === 'passed' ?
+      (savedEcho.value?.mode === 'stun' ? '本机收到 STUN 响应 · ' : '本机收到 UDP 原样回显 · ') + metric(result.latency_ms, ' ms') : diagnosticLabel(result.status)
+  } catch (e) { echoMessage.value = errorMessage(e) }
+  finally { echoBusy.value = false }
+}
+function useStunTarget() {
+  if (!settings.value) return
+  settings.value.relay_mode = 'stun'
+  settings.value.relay_host = 'stun.cloudflare.com'
+  settings.value.relay_port = 3478
+  settings.value.relay_echo_timeout = Math.max(Number(settings.value.relay_echo_timeout), 3)
+  echoMessage.value = ''
+}
+onMounted(load)
+</script>
+
+<template>
+  <section class="panel settings-panel">
+    <header class="panel-heading"><div><h2>应用设置</h2><p class="muted">设置保存在本机，修改后请保存。</p></div><button v-if="settings" type="submit" form="settings-form" class="button primary" :disabled="busy"><Save :size="16" aria-hidden="true" /> 保存设置</button></header>
+    <p v-if="error" class="error-text" role="alert">{{ error }} <button v-if="!settings" type="button" class="button" @click="load">重试</button></p>
+    <p v-if="notice" class="notice" role="status">{{ notice }}</p>
+    <div v-if="settings" class="segmented settings-tabs" aria-label="设置类别"><button v-for="item in sections" :key="item.id" type="button" :aria-pressed="tab === item.id" @click="tab = item.id">{{ item.title }}</button></div>
+    <form v-if="settings" id="settings-form" class="stack" @submit.prevent="save">
+      <template v-if="tab === 'cdn'">
+        <div class="settings-block"><h3>CDN 优选测速</h3><p class="muted">连接实际候选 IP，并使用这里配置的域名与请求路径。默认端口用于新导入、未显式指定端口的 CDN 地址。</p>
+          <div class="form-grid">
+            <label class="field">测试域名<input v-model="settings.cdn_domain" required /></label>
+            <label class="field">传输协议<select v-model="settings.cdn_scheme"><option value="https">HTTPS</option><option value="http">HTTP</option></select></label>
+            <label class="field">默认端口<input v-model.number="settings.cdn_port" type="number" min="1" max="65535" required /></label>
+            <label class="field">TLS SNI（留空使用测试域名）<input v-model="settings.cdn_sni" /></label>
+            <label class="field">HTTP Host（留空使用测试域名）<input v-model="settings.cdn_host" /></label>
+            <label class="field">下载上限（字节）<input v-model.number="settings.download_bytes" type="number" min="1" max="2097152" required /></label>
+            <label class="field span-2">请求路径<input v-model="settings.cdn_path" maxlength="1500" required /></label>
+          </div>
+        </div>
+        <div class="settings-block"><h3>TURN 中继验证</h3><p class="muted">选择 STUN 服务，或填写可从 TURN 服务器访问的 UDP 原样回显端点。保存后可先从本机验证目标。</p>
+          <div class="form-grid">
+            <label class="field">验证方式<select v-model="settings.relay_mode"><option value="echo">UDP 原样回显</option><option value="stun">STUN Binding 响应</option></select></label>
+            <label class="field">{{ settings.relay_mode === 'stun' ? 'STUN 域名或 IP' : 'UDP 回显 IP' }}<input v-model="settings.relay_host" spellcheck="false" /></label>
+            <label class="field">{{ settings.relay_mode === 'stun' ? 'STUN 端口' : 'UDP 回显端口' }}<input v-model.number="settings.relay_port" type="number" min="1" max="65535" required /></label>
+            <label class="field">响应等待上限（秒）<input v-model.number="settings.relay_echo_timeout" type="number" min="0.05" max="15" step="0.05" required /></label></div>
+          <div class="toolbar"><button type="button" class="button" :disabled="echoBusy || busy" @click="useStunTarget">使用 Cloudflare STUN</button><button type="button" class="button" :disabled="echoBusy || busy || !savedEcho?.host || settings.relay_host !== savedEcho.host || settings.relay_port !== savedEcho.port || settings.relay_echo_timeout !== savedEcho.timeout || settings.relay_mode !== savedEcho.mode" @click="checkEcho">{{ echoBusy ? '正在验证…' : '从本机验证目标' }}</button><span v-if="echoMessage" role="status">{{ echoMessage }}</span></div>
+        </div>
+      </template>
+      <template v-else-if="tab === 'execution'">
+        <div class="form-grid"><label v-for="field in execution" :key="field.key" class="field">{{ field.label }}<input v-model.number="settings[field.key]" type="number" :min="field.min" :max="field.max" :step="field.step ?? 1" required /></label></div>
+        <p class="muted">查询和导入节点时不会测速。可在节点管理中给单个节点测速，或批量测速。</p>
+      </template>
+      <template v-else-if="tab === 'ranking'">
+        <div class="settings-block"><h3>综合候选推荐权重</h3><p class="muted">各项以 0–100 分计，权重为 0 时关闭该项。缺失数据只分摊到有实测结果的项目。</p>
+          <div class="form-grid"><label v-for="(label, key) in recommendationLabels" :key="key" class="field">{{ label }}权重<input v-model.number="settings.recommendation_weights[key]" type="number" min="0" max="100" step="any" required /></label></div>
+        </div>
+        <h3>基础测速评分与历史更新</h3>
+        <div class="form-grid"><label v-for="(label, key) in weights" :key="key" class="field">{{ label }}<input v-model.number="settings.weights[key]" type="number" min="0" max="100" step="any" required /></label>
+          <label v-for="field in ranking" :key="field.key" class="field">{{ field.label }}<input v-model.number="settings[field.key]" type="number" :min="field.min" :max="field.max" :step="field.step ?? 1" required /></label>
+          <label class="field">CDN 推荐列表策略<select v-model="settings.update_policy"><option value="top">按分数保留 Top N</option><option value="threshold">达到最低评分后取 Top N</option><option value="keep">优先保留未复测的旧推荐</option><option value="latest">仅保留本轮通过的 Top N</option><option value="successful">保留所有仍通过的节点</option><option value="archive_stale">保留 Top N，停用长期失败的节点</option></select></label>
+          <label v-if="settings.update_policy === 'threshold'" class="field">最低推荐评分<input v-model.number="settings.min_recommend_score" type="number" min="0" max="100" step="any" required /></label>
+          <label v-if="settings.update_policy === 'archive_stale'" class="field">连续失败至少（天）<input v-model.number="settings.stale_days" type="number" min="1" max="3650" required /><small class="muted">同条件本轮至少有一个节点通过才会停用，可随时手动恢复。</small></label>
+          <label class="field">来源更新方式<select v-model="settings.refresh_mode"><option value="append">只添加和更新已见记录</option><option value="replace">刷新成功后标记本次未出现的来源关联</option></select></label>
+        </div>
+      </template>
+      <template v-else>
+        <div class="settings-block"><h3><Shield :size="17" aria-hidden="true" /> 查询服务</h3><p class="muted">公网 IP 会发送给已启用的查询服务。已保存的密钥不会回显。</p>
+          <div class="toolbar">
+            <label class="check"><input v-model="settings.quality_dbip_enabled" type="checkbox" /> DB-IP（地区，无需密钥）</label>
+            <label class="check"><input v-model="settings.quality_ipapi_enabled" type="checkbox" /> ipapi.is</label>
+            <label class="check"><input v-model="settings.quality_ipwhois_enabled" type="checkbox" /> IPWhois（无需密钥）</label>
+            <label class="check"><input v-model="settings.quality_location_fallback" type="checkbox" :disabled="!settings.quality_dbip_enabled || settings.quality_ipwhois_enabled === true" /> 无地区结果时用 IPWhois 补查</label>
+            <label class="check"><input v-model="settings.quality_turn_type_fallback" type="checkbox" /> TURN / STUN 缺少 IP 类型时用 IPQuery 补查（无需密钥）</label>
+          </div>
+          <p class="muted">IP 类型由查询服务提供的网络用途决定。ipapi.is 无密钥时可能只返回地区及 ASN，填写密钥并启用后可查询详细用途。风险参考分使用 IPinfo 和 AbuseIPDB 的数据。</p>
+          <div class="form-grid"><div v-for="(label, key) in providers" :key="key" class="stack secret-field">
+            <label class="field">{{ label }}<input v-model="secret[key]" :placeholder="configured[key] ? '已配置，留空保持原密钥' : '未配置'" type="password" maxlength="512" autocomplete="new-password" :disabled="clearSecret[key]" /></label>
+            <label v-if="configured[key]" class="check"><input v-model="clearSecret[key]" type="checkbox" /> 移除此密钥</label>
+          </div><label v-for="field in qualityOptions" :key="field.key" class="field">{{ field.label }}<input v-model.number="settings[field.key]" type="number" :min="field.min" :max="field.max" :step="field.step ?? 1" required /></label></div>
+          <details v-if="usage.length"><summary>本月服务查询记录</summary><ul><li v-for="row in usage" :key="row.provider + row.status">{{ row.provider }} · {{ row.status }} · {{ row.count }}</li></ul></details>
+        </div>
+        <div class="settings-block"><h3><Route :size="17" aria-hidden="true" /> 出口 IP 查询</h3><p class="muted">直连出口和经本地代理的出口独立查询。代理地址仅用于本次查询。</p>
+          <div class="form-grid"><label class="field">IP 查询 HTTPS 地址<input v-model="settings.exit_url" type="url" maxlength="1500" required /></label><label class="field">本地代理地址<input v-model="proxy" type="password" autocomplete="off" placeholder="http://127.0.0.1:7890" /></label></div>
+          <div class="toolbar"><button type="button" class="button" :disabled="exitBusy" @click="checkExit('direct')">查询直连出口</button><button type="button" class="button" :disabled="exitBusy || !proxy.trim()" @click="checkExit('proxy')">查询代理出口</button></div>
+          <p v-if="exitError" class="error-text" role="alert">{{ exitError }}</p>
+          <dl v-if="directExit || proxyExit" class="details-grid" aria-live="polite">
+            <div v-if="directExit"><dt>本机直连出口</dt><dd>{{ directExit.ip }} · IPv{{ directExit.family }} · {{ metric(directExit.latency_ms, ' ms') }}</dd></div>
+            <div v-if="proxyExit"><dt>本地代理出口</dt><dd>{{ proxyExit.ip }} · IPv{{ proxyExit.family }} · {{ metric(proxyExit.latency_ms, ' ms') }}</dd></div>
+          </dl>
+        </div>
+      </template>
+    </form>
+    <p v-else-if="!error" class="empty-state" role="status">正在读取设置…</p>
+  </section>
+</template>

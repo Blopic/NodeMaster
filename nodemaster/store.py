@@ -31,7 +31,8 @@ DATABASE_LOCATION = f"""(SELECT json_object('provider',g.provider,
       CASE g.provider WHEN 'dbip' THEN 0 WHEN 'ipinfo' THEN 1 WHEN 'ipapi' THEN 2 WHEN 'ipwhois' THEN 3 ELSE 4 END,
       g.id DESC LIMIT 1)"""
 NODE_LOCATION = f"COALESCE(r.edge_location,{DATABASE_LOCATION})"
-NODE_COUNTRY = f"json_extract({NODE_LOCATION},'$.country')"
+LOCATION_COUNTRY = f"upper(trim(json_extract({NODE_LOCATION},'$.country')))"
+NODE_COUNTRY = f"CASE WHEN {LOCATION_COUNTRY} NOT IN ('','UNKNOWN','未知','地区未知') THEN {LOCATION_COUNTRY} END"
 NODE_IP_TYPE = "COALESCE(nt.type, CASE WHEN r.edge_location IS NOT NULL THEN 'hosting' END, 'unknown')"
 NODE_STATUS = "COALESCE(r.status,CASE WHEN n.protocol IN ('cdn','turn','turns','stun') THEN 'untested' ELSE 'unsupported' END)"
 

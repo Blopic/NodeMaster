@@ -134,6 +134,7 @@ async def cdn_sample(node: Node, settings: Settings, row: dict[str, Any], contex
 class ObservedTurn:
     def __init__(self, *args: Any, observed: dict[str, Any], **kwargs: Any):
         self.observed = observed
+        self.permission_peer: tuple[str, int] | None = None
         super().__init__(*args, **kwargs)
 
     async def request(self, request: stun.Message) -> tuple[stun.Message, tuple[str, int]]:
@@ -164,6 +165,34 @@ class ObservedTurn:
         self.observed["stage"] = "channel_bind"
         await super().channel_bind(channel_number, addr)
         self.observed["channel_ok"] = True
+
+    async def create_permission(self, peer: tuple[str, int]) -> None:
+        request = stun.Message(stun.Method.CREATE_PERMISSION, stun.Class.REQUEST)
+        request.attributes["XOR-PEER-ADDRESS"] = peer
+        await self.request_with_retry(request)
+        self.permission_peer = peer
+
+    def send_indication(self, data: bytes, peer: tuple[str, int]) -> None:
+        message = stun.Message(stun.Method.SEND, stun.Class.INDICATION)
+        message.attributes.update({"XOR-PEER-ADDRESS": peer, "DATA": data})
+        self.send_stun(message, self.server)
+
+    def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+        # aioice handles channels and their permissions. An explicit permission can also exist without a channel.
+        if self.permission_peer and int.from_bytes(data[:2], "big") == (stun.Method.DATA | stun.Class.INDICATION):
+            if data[4:8] != b"\x21\x12\xa4\x42":
+                return
+            try:
+                message = stun.parse_message(data)
+            except (ValueError, StructError):
+                return
+            peer = message.attributes.get("XOR-PEER-ADDRESS")
+            payload = message.attributes.get("DATA")
+            if self.receiver is not None and peer == self.permission_peer and payload is not None:
+                self.receiver.datagram_received(payload, peer)
+            return
+        with suppress(StructError):
+            super().datagram_received(data, addr)
 
 
 class ObservedUdp(ObservedTurn, turn.TurnClientUdpProtocol):
@@ -239,6 +268,24 @@ async def check_udp_echo(host: str, port: int, timeout: float, mode: str = "echo
     finally:
         if transport is not None:
             transport.close()
+
+
+async def wait_relay_response(protocol: ObservedTurn, receiver: RelayReceiver, timeout: float,
+                              channel_bound: bool) -> bool | tuple[str, int]:
+    # Give both delivery mechanisms a chance within the existing reply budget. A UDP peer can lose data even
+    # when the TURN control connection uses TCP or TLS. Keep the same allocation and probe payload.
+    retry_delay = min(0.25, timeout / 3)
+    async with asyncio.timeout(timeout):
+        for retry in range(2):
+            try:
+                async with asyncio.timeout(retry_delay):
+                    return await asyncio.shield(receiver.received)
+            except TimeoutError:
+                if retry == 0 and channel_bound:
+                    await protocol.send_data(receiver.payload, receiver.peer)
+                else:
+                    protocol.send_indication(receiver.payload, receiver.peer)
+        return await receiver.received
 
 
 async def turn_sample(node: Node, settings: Settings, level: str, row: dict[str, Any], attempt: int,
@@ -328,22 +375,29 @@ async def turn_sample(node: Node, settings: Settings, level: str, row: dict[str,
         start = perf_counter()
         try:
             async with asyncio.timeout(settings.request_timeout):
-                await protocol.send_data(receiver.payload, peer)
+                try:
+                    await protocol.send_data(receiver.payload, peer)
+                except stun.TransactionFailed as exc:
+                    row["channel_error"] = exc.response.error_code
+                    if exc.response.error_code not in {400, 405, 420, 500}:
+                        raise
+                    await protocol.create_permission(peer)
+                    protocol.send_indication(receiver.payload, peer)
         except (TimeoutError, stun.TransactionTimeout):
             row["error"] = "channel_timeout" if row["stage"] == "channel_bind" else "timeout"
             return False
-        except stun.TransactionFailed as exc:
-            row.update(error="channel_rejected", channel_error=exc.response.error_code)
+        except stun.TransactionFailed:
+            row["error"] = "channel_rejected"
             return False
         row["stage"] = "stun_peer" if settings.relay_mode == "stun" else "echo"
         try:
-            async with asyncio.timeout(min(settings.relay_echo_timeout, settings.request_timeout)):
-                response = await receiver.received
-                if not response:
-                    row["error"] = "network_error"
-                    return False
+            response = await wait_relay_response(protocol, receiver, min(settings.relay_echo_timeout, settings.request_timeout),
+                                                 bool(row.get("channel_ok")))
         except TimeoutError:
             row["error"] = "stun_peer_timeout" if settings.relay_mode == "stun" else "echo_timeout"
+            return False
+        if not response:
+            row["error"] = "network_error"
             return False
         if settings.relay_mode == "stun":
             row["relay_mapped_address"] = list(response)

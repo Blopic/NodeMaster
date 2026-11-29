@@ -1,0 +1,319 @@
+export type DetectionLevel = 'quick' | 'standard' | 'full'
+export type TaskKind = 'detect' | 'refresh' | 'quality' | 'workflow' | 'watch'
+export type DetectionGroup = 'all' | 'cdn' | 'turn' | 'turn_server' | 'turn_relay'
+export type NodeWorkspace = 'cdn' | 'turn' | 'other' | 'all'
+export type DataFormat = 'auto' | 'txt' | 'csv' | 'json' | 'yaml' | 'cidr'
+export type Filters = Record<string, string | number | boolean | string[]>
+export type RecommendationWeights = Record<'stability' | 'speed' | 'latency' | 'quality', number>
+export type SuggestionGroup = 'cdn' | 'turn' | 'turn_server'
+export type SuggestionMode = 'combined' | 'overall' | 'latency' | 'stability' | 'quality'
+export type ExportSelection = { filters: Filters | { workspace: NodeWorkspace; ids: number[] } } |
+  { recommendation: { group: SuggestionGroup; mode: SuggestionMode; filters: Filters; offset?: number; limit?: number; all_matches?: boolean } } |
+  { task_id: number }
+export const recommendationLabels = { stability: '稳定性', speed: '下载速度', latency: '延迟表现', quality: 'IP 质量' }
+
+export function filterParams(filters: Filters) {
+  const params = new URLSearchParams()
+  for (const [key, value] of Object.entries(filters)) {
+    for (const item of Array.isArray(value) ? value : [value]) params.append(key, String(item))
+  }
+  return params
+}
+
+export interface JobOptions {
+  group?: DetectionGroup
+  level?: DetectionLevel
+  fast?: boolean
+  ids?: number[]
+  source_ids?: number[]
+  filters?: Filters
+  only_expired?: boolean
+  eliminate?: number
+  subtasks?: ('detect' | 'refresh' | 'quality')[]
+}
+
+export interface TaskEvent {
+  id: number
+  task_id: number
+  time: string
+  event: string
+  data: Record<string, unknown>
+}
+
+export interface ChangeSummary {
+  scope: string
+  new: number
+  stable: number
+  improved: number
+  worse: number
+  lost: number
+  disappeared: number
+  rank_changes?: { node_id: number; name: string | null; previous_rank: number | null; rank: number | null }[]
+  recommendations_kept?: boolean
+}
+
+export interface Task {
+  id: number
+  kind: TaskKind
+  state: string
+  options: JobOptions
+  created: string
+  started: string | null
+  finished: string | null
+  total: number
+  done: number
+  succeeded: number
+  failed: number
+  report: { comparison?: ChangeSummary[]; results?: Record<string, unknown>[]; details?: Record<string, unknown>[]; auto_disabled?: number[]; message?: string; reason?: string } | null
+  events?: TaskEvent[]
+}
+
+export interface Schedule {
+  id: number
+  name: string
+  kind: TaskKind
+  minutes: number
+  cron: string | null
+  enabled: boolean | number
+  options: JobOptions
+}
+
+export interface Source {
+  id: number
+  name: string
+  kind: 'nodes' | 'cdn' | 'official'
+  format: DataFormat
+  max_candidates: number
+  enabled: boolean | number
+  remote: boolean | number
+  refreshed: string | null
+  status: string | null
+  report: { added?: number; duplicates?: number; missing?: number; truncated?: number; message?: string; reason?: string; http_status?: number; unchanged?: boolean; eliminated?: number } | null
+  node_count: number
+}
+
+export interface Metrics {
+  status: string
+  level: string | null
+  scope: string | null
+  latency: number | null
+  speed: number | null
+  success_rate: number | null
+  jitter: number | null
+  score: number | null
+  tested: string | null
+}
+
+export interface Location {
+  country: string | null
+  region: string | null
+  city: string | null
+  provider: string
+  colo?: string
+}
+
+export interface SourceBatchReport {
+  added: number
+  duplicates: number
+  errors: { row: number; message: string }[]
+  task_id: number | null
+}
+
+export interface NetworkNode extends Metrics {
+  id: number
+  name: string
+  protocol: string
+  host: string
+  port: number
+  transport: string
+  notes: string
+  tags: string[]
+  created: string
+  enabled: number
+  source_names: string[]
+  last_available: string | null
+  rank: number | null
+  quality_score: number | null
+  location: Location | null
+  database_location: Location | null
+  ip_type: string
+}
+
+export interface DetectionResult extends Metrics {
+  id: number
+  task_id: number
+  node_id: number
+  task_state: string
+  data: { samples?: Record<string, unknown>[]; target?: Record<string, unknown>; [key: string]: unknown }
+}
+
+export interface QualityProfile {
+  score: number | null
+  facts: Record<string, Record<string, unknown>>
+  location: Location | null
+  ip_type: string
+  asn: string | null
+  differences: Record<string, Record<string, unknown>>
+  reasons: { metric: string; penalty: number; values: Record<string, unknown> }[]
+  providers: Record<string, { status: string; checked: string; observed: string | null }>
+}
+
+export interface QualityCheck {
+  id: number
+  ip: string
+  provider: string
+  checked: string
+  status: string
+  data: Record<string, unknown>
+  raw: Record<string, unknown>
+}
+
+export interface NodeDetail extends NetworkNode {
+  history: DetectionResult[]
+  quality_ip?: string | null
+  quality: QualityProfile | null
+  quality_history: QualityCheck[]
+}
+
+export interface Summary {
+  groups: { protocol: string; status: string | null; count: number; latency: number | null; high_quality: number; tested: string | null }[]
+  tasks: { state: string; count: number }[]
+  high_ip_quality: number
+}
+
+const states: Record<string, string> = {
+  passed: '通过', partial: '部分通过', failed: '失败', untested: '未检测', unsupported: '仅可管理',
+  queued: '排队中', running: '执行中', completed: '已完成', cancelled: '已取消', interrupted: '已中断',
+  skipped: '已跳过', cached: '使用缓存', rate_limited: '服务限流', no_providers: '未配置查询服务',
+  non_public_ip: '非公网 IP', not_configured: '未配置',
+}
+
+export const protocols = ['cdn', 'turn', 'turns', 'stun', 'ss', 'vmess', 'vless', 'trojan', 'socks5', 'http', 'https']
+export const ipTypes: Record<string, string> = { residential: '家宽', business: '商宽', education: '教育网', hosting: '数据中心 / CDN',
+  mobile: '移动网络', isp: '运营商（用途未细分）', government: '政府机构', unknown: '未知' }
+export const ipTypeLabel = (value?: string) => ipTypes[value ?? 'unknown'] ?? ipTypes.unknown
+export const taskKinds: Record<TaskKind, string> = { detect: '节点检测', refresh: '来源刷新', quality: 'IP 质量查询', workflow: '完整流程', watch: '直链变更检测' }
+export const detectionLevels: Record<DetectionLevel, string> = { quick: '基础连通', standard: 'TURN 服务测试', full: 'TURN 代理中继测试' }
+export const detectionGroups: Record<DetectionGroup, string> = { all: '所有可测速节点', cdn: 'CDN IP 测速', turn: 'TURN / STUN（按等级）', turn_server: 'TURN 服务测试', turn_relay: 'TURN 代理中继测试' }
+export const stateLabel = (value?: string | null) => value ? states[value] ?? value : '—'
+export const qualityProviderLabel = (provider: string) => ({ ipinfo: 'IPinfo', abuseipdb: 'AbuseIPDB',
+  ipapi: 'ipapi.is', ipwhois: 'IPWhois', ipquery: 'IPQuery', dbip: 'DB-IP', cloudflare: 'Cloudflare 边缘机房' } as Record<string, string>)[provider] ?? provider
+const countryNames = new Intl.DisplayNames(['zh-CN'], { type: 'region' })
+export function countryFilterKey(country?: string | null) {
+  const value = country?.trim().toUpperCase()
+  return !value || ['UNKNOWN', '未知', '地区未知'].includes(value) ? 'unknown' : value
+}
+export function countryLabel(country?: string | null) {
+  const value = countryFilterKey(country)
+  if (value === 'unknown') return '地区未知'
+  return /^[A-Z]{2}$/.test(value) ? countryNames.of(value) ?? value : value
+}
+export function locationLabel(location?: Location | null) {
+  if (!location) return '—'
+  if (location.colo) return location.city ? location.city + '（' + location.colo + '）' : location.colo
+  const country = countryLabel(location.country)
+  return [...new Set([country, location.region, location.city].filter(Boolean))].join(' · ')
+}
+const diagnosticLabels: Record<string, string> = {
+  timeout: '连接或响应超时', dns_failed: '域名解析失败', tls_certificate: '证书校验失败', tls_failed: 'TLS 握手失败',
+  authentication: '认证失败', echo_unconfigured: '未配置 UDP 回显端点', echo_family_mismatch: '回显与中继的 IP 版本不同',
+  protocol_error: '协议响应无效', network_error: '网络连接失败', http_status: 'HTTP 状态异常',
+  http_error: '查询服务返回错误', invalid_config: '检测配置无效', invalid_source: '来源内容或地址无效',
+  source_disabled: '来源已暂停', invalid_data: '查询服务返回的数据无效', provider_auth: '查询服务拒绝认证',
+  no_location: '服务未返回地区',
+  allocate_timeout: 'TURN 分配中继地址超时',
+  channel_timeout: 'TURN 通道绑定超时',
+  channel_rejected: 'TURN 服务器拒绝绑定通道',
+  echo_timeout: '未收到 UDP 原样回显',
+  stun_peer_timeout: '未收到中继目标的 STUN 响应',
+  relay_peer_unresolved: '中继验证目标未解析到与中继地址同版本的 IP',
+  no_providers: '未配置查询服务', non_public_ip: '非公网 IP', cancelled: '任务已取消',
+  no_eligible_nodes: '没有匹配的已启用可测速节点。请检查协议、筛选条件和启用状态。',
+  no_public_addresses: '没有可查询的公网 IP。请检查节点地址和域名解析。',
+  no_remote_sources: '没有已启用的 HTTPS 直链来源。', no_sources: '没有已启用的来源。', not_remote_source: '不是 HTTPS 直链来源',
+}
+export const diagnosticLabel = (value: string) => diagnosticLabels[value] ?? stateLabel(value)
+export const protocolLabel = (value: string) => value === 'cdn' ? 'CDN 候选' : value.toUpperCase()
+export const isActive = (value: Task | string) => ['queued', 'running'].includes(typeof value === 'string' ? value : value.state)
+export const errorMessage = (value: unknown) => value instanceof Error ? value.message : '无法完成请求，请重试。'
+export const dateLabel = (value?: string | null) => value ? new Date(value).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) : '—'
+export const metric = (value?: number | null, unit = '') => value == null ? '—' : String(Number(value.toFixed(1))) + unit
+
+export function endpoint(host: string, port: number) {
+  return (host.includes(':') ? '[' + host + ']' : host) + ':' + port
+}
+
+export function copyableAddress(node: Pick<NetworkNode, 'host' | 'port' | 'protocol' | 'transport'>) {
+  const address = endpoint(node.host, node.port)
+  if (!['turn', 'turns', 'stun'].includes(node.protocol)) return address
+  const transport = node.transport === (node.protocol === 'turns' ? 'tls' : 'udp') ? '' : '?transport=' + node.transport
+  return node.protocol + '://' + address + transport
+}
+
+export function sourceFileLinks(content: string) {
+  const lines = content.split(/\r?\n/).map(line => line.trim()).filter(line => line && !line.startsWith('#'))
+  return lines.length > 0 && lines.every(line => /^https\\?:\/\/[^\s]+\.(?:txt|csv|json|ya?ml|conf)(?:\?[^\s#]*)?\\?$/i.test(line))
+}
+
+async function response(path: string, options?: RequestInit) {
+  let result: Response
+  try {
+    result = await fetch(path, options)
+  } catch {
+    throw new Error('无法连接本机服务，请检查 NodeMaster 是否正在运行。')
+  }
+  if (!result.ok) {
+    const body = await result.json().catch(() => null)
+    throw new Error(typeof body?.detail === 'string' ? body.detail : '请求失败（' + result.status + '）。')
+  }
+  return result
+}
+
+export async function request<T>(path: string, options?: RequestInit): Promise<T> {
+  return (await response(path, options)).json() as Promise<T>
+}
+
+export function send<T = unknown>(path: string, body?: unknown, method = 'POST'): Promise<T> {
+  return request<T>(path, { method, ...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }) })
+}
+
+const presetWrites = new Map<string, Promise<unknown>>()
+
+export async function readFilterPreset<T>(path: string): Promise<T> {
+  await presetWrites.get(path)?.catch(() => {})
+  return request<T>(path)
+}
+
+export function writeFilterPreset(path: string, preset: { filters: Filters; mode?: SuggestionMode }) {
+  const write = () => request(path, {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(preset), keepalive: true,
+  })
+  const previous = presetWrites.get(path)
+  const pending = previous ? previous.then(write, write) : write()
+  presetWrites.set(path, pending)
+  return pending.finally(() => {
+    if (presetWrites.get(path) === pending) presetWrites.delete(path)
+  })
+}
+
+export function fetchExport(body: unknown) {
+  return response('/api/export', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+}
+
+export async function copyText(text: string) {
+  try {
+    await navigator.clipboard.writeText(text)
+  } catch {
+    throw new Error('无法写入剪贴板，请检查浏览器权限后重试。')
+  }
+}
+
+export async function downloadExport(result: Response) {
+  const url = URL.createObjectURL(await result.blob())
+  const link = document.createElement('a')
+  link.href = url
+  link.download = /filename="([^"]+)"/.exec(result.headers.get('Content-Disposition') ?? '')?.[1] ?? 'nodemaster.txt'
+  link.click()
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+}

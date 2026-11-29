@@ -1,0 +1,73 @@
+<script setup lang="ts">
+import { computed, reactive, ref } from 'vue'
+import Modal from './Modal.vue'
+import { copyText, downloadExport, errorMessage, fetchExport, type ExportSelection } from '../api'
+
+const props = defineProps<{
+  action: 'copy' | 'download'; scopes: { label: string; selection: ExportSelection }[];
+  relay?: boolean; startPaired?: boolean; canUseClash?: boolean;
+}>()
+const emit = defineEmits<{ close: []; done: [message: string] }>()
+const scope = ref(0)
+const form = reactive({ format: props.startPaired ? 'relay' : 'txt', suffix: '', template: '$address',
+  preferred: '', sensitive: false, confirm: false })
+const formats = computed(() => [
+  { value: 'txt', label: 'TXT' }, { value: 'csv', label: 'CSV' }, { value: 'json', label: 'JSON' },
+  { value: 'yaml', label: 'YAML' }, ...(props.canUseClash ? [{ value: 'clash', label: 'Clash' }] : []),
+  { value: 'template', label: '自定义模板' }, ...(props.relay ? [{ value: 'relay', label: '优选 IP + TURN 中继' }] : []),
+])
+const suffixFields = [ ['地区', '$location'], ['IP 类型', '$ip_type_label'], ['延迟', '$latency_ms ms'],
+  ['下载速度', '$speed_mbps Mbps'], ['测速评分', '$score'], ['IP 风险参考分', '$quality_score'],
+  ['综合分', '$combined_score'], ['序号', '$index'], ['节点名称', '$name'] ]
+const busy = ref(false)
+const error = ref('')
+const isText = computed(() => form.format === 'txt' || form.format === 'relay')
+
+function addField(field: string) {
+  if (form.format === 'template') form.template += ' ' + field
+  else form.suffix += (form.suffix ? ' · ' : '') + field
+}
+
+async function submit() {
+  if (busy.value) return
+  busy.value = true
+  error.value = ''
+  try {
+    const result = await fetchExport({ ...props.scopes[scope.value]!.selection,
+      format: form.format === 'relay' ? 'txt' : form.format,
+      suffix: isText.value ? form.suffix.trim().replace(/^#/, '') : '',
+      template: form.template, preferred_endpoint: form.format === 'relay' ? form.preferred : '',
+      sensitive: form.sensitive, confirm: form.confirm, addresses_only: props.action === 'copy' && !form.sensitive,
+    })
+    if (props.action === 'copy') await copyText((await result.text()).trimEnd())
+    else await downloadExport(result)
+    emit('done', props.action === 'copy' ? '已复制导出内容。' : '已生成导出文件。')
+  } catch (e) { error.value = errorMessage(e) }
+  finally { busy.value = false }
+}
+</script>
+
+<template>
+  <Modal :title="action === 'copy' ? '批量复制' : '批量导出'" @close="emit('close')">
+    <form class="stack" @submit.prevent="submit">
+      <div class="form-grid">
+        <label class="field">范围<select v-model="scope"><option v-for="(item, index) in scopes" :key="index" :value="index">{{ item.label }}</option></select></label>
+        <label class="field">格式<select v-model="form.format"><option v-for="item in formats" :key="item.value" :value="item.value">{{ item.label }}</option></select></label>
+      </div>
+      <template v-if="form.format === 'relay'">
+        <label class="field">优选 IP 与端口<input v-model.trim="form.preferred" required maxlength="300" placeholder="38.55.198.28:8443" spellcheck="false" /></label>
+        <p class="muted mono">优选IP:端口#注释$turn://中继地址:端口</p>
+      </template>
+      <label v-if="isText" class="field">自定义注释<textarea v-model="form.suffix" rows="2" maxlength="500" spellcheck="false" placeholder="例如 $country · $ip_type_label · $latency_ms ms" /></label>
+      <label v-if="form.format === 'template'" class="field">每个节点的模板<textarea v-model="form.template" rows="3" required maxlength="1000" spellcheck="false" /><small class="muted">$address 保留 TURN / STUN 协议前缀。也可使用 $ip、$port、$protocol。</small></label>
+      <div v-if="isText || form.format === 'template'" class="toolbar">
+        <button v-for="[label, field] in suffixFields" :key="field" class="button quiet" type="button" @click="addField(field)">{{ label }}</button>
+      </div>
+      <p v-if="form.format === 'clash'" class="muted">Clash 文件仅包含兼容的代理协议。</p>
+      <label class="check"><input v-model="form.sensitive" type="checkbox" /> 包含认证信息</label>
+      <label v-if="form.sensitive" class="check warning"><input v-model="form.confirm" type="checkbox" required /> 我确认内容可能包含明文密码、用户名或令牌。</label>
+      <p v-if="error" class="error-text" role="alert">{{ error }}</p>
+      <div class="dialog-actions"><button type="submit" class="button primary" :disabled="busy">{{ action === 'copy' ? '复制到剪贴板' : '下载文件' }}</button></div>
+    </form>
+  </Modal>
+</template>

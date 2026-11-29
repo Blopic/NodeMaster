@@ -5,7 +5,7 @@ import json
 import socket
 from math import gcd
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import httpx
 
@@ -14,9 +14,18 @@ from .nodes import MAX_INPUT, NodeInputError, parse_one, parse_payload
 from .store import Store
 
 CF_LISTS = ("https://www.cloudflare.com/ips-v4", "https://www.cloudflare.com/ips-v6")
+FAKE_IP_RANGE = ipaddress.ip_network("198.18.0.0/15")
+PUBLIC_DNS = httpx.URL("https://cloudflare-dns.com/dns-query")
+MAX_SOURCE_REDIRECTS = 4
+
+
+class FakeIPResolution(NodeInputError):
+    """The local resolver supplied a synthetic address for this host."""
 
 
 def public_address(address: str) -> bool:
+    if "%" in address:
+        return False
     try:
         ip = ipaddress.ip_address(address)
     except ValueError:
@@ -24,6 +33,16 @@ def public_address(address: str) -> bool:
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
         ip = ip.ipv4_mapped
     return ip.is_global and not (ip.is_multicast or ip.is_reserved)
+
+
+def fake_address(address: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return ip in FAKE_IP_RANGE
 
 
 def public_host(url: str) -> str:
@@ -48,7 +67,10 @@ def public_host(url: str) -> str:
 async def resolve_public(host: str) -> list[str]:
     rows = await asyncio.get_running_loop().getaddrinfo(host, 443, type=socket.SOCK_STREAM)
     addresses = list(dict.fromkeys(row[4][0] for row in rows))
-    if not addresses or not all(map(public_address, addresses)):
+    nonpublic = [address for address in addresses if not public_address(address)]
+    if nonpublic and all(map(fake_address, nonpublic)):
+        raise FakeIPResolution("远程地址解析到代理 Fake-IP")
+    if not addresses or nonpublic:
         raise NodeInputError("远程地址解析到非公网地址")
     return addresses
 
@@ -121,14 +143,47 @@ def sample_cidrs(text: str, cap: int) -> list[str]:
     return result
 
 
+class SourceRedirect(Exception):
+    pass
+
+
 async def limited_get(client: httpx.AsyncClient, url: str | httpx.URL, timeout: float, limit: int = MAX_INPUT,
-                      *, host: str | None = None, accept: str | None = None) -> str:
-    route = {} if host is None else {"headers": {"Host": f"[{host}]" if ":" in host else host},
-                                    "extensions": {"sni_hostname": host}}
-    if accept:
-        route.setdefault("headers", {})["Accept"] = accept
+                      *, host: str | None = None, accept: str | None = None, allow_redirect: bool = False,
+                      connect_timeout: float | None = None) -> str:
+    headers = {"Accept": accept} if accept else {}
+    extensions: dict[str, Any] = {}
+    if host is not None:
+        headers.update({"Host": f"[{host}]" if ":" in host else host, "Connection": "close"})
+        extensions["sni_hostname"] = host
+        pinned = httpx.URL(url).host
+
+        async def trace(event: str, info: dict[str, Any]) -> None:
+            # httpcore's HTTP CONNECT tunnel ignores sni_hostname, unlike TCP and SOCKS.
+            if event == "proxy.start_tls.started":
+                info["server_hostname"] = host
+            if event == "http11.send_request_headers.started":
+                request = info["request"]
+                if request.method != b"CONNECT":
+                    return
+                if connect_timeout is not None:
+                    # Waiting for CONNECT is part of establishing the route, not reading the file.
+                    request.extensions = {**request.extensions, "timeout": {
+                        **request.extensions["timeout"], "read": connect_timeout,
+                    }}
+                if ":" in pinned:
+                    # httpcore constructs an unbracketed CONNECT authority for IPv6.
+                    authority = f"[{pinned}]:443".encode("ascii")
+                    request.url.target = authority
+                    request.headers = [(key, authority if key.lower() == b"host" else value)
+                                       for key, value in request.headers]
+
+        extensions["trace"] = trace
+    request_timeout = httpx.Timeout(timeout, connect=timeout if connect_timeout is None else connect_timeout)
     async with asyncio.timeout(timeout):
-        async with client.stream("GET", url, follow_redirects=False, timeout=timeout, **route) as response:
+        async with client.stream("GET", url, follow_redirects=False, timeout=request_timeout,
+                                 headers=headers, extensions=extensions) as response:
+            if allow_redirect and response.has_redirect_location:
+                raise SourceRedirect(response.headers["Location"])
             response.raise_for_status()
             chunks = bytearray()
             async for chunk in response.aiter_bytes(chunk_size=16384):
@@ -141,33 +196,83 @@ async def limited_get(client: httpx.AsyncClient, url: str | httpx.URL, timeout: 
         raise NodeInputError("来源文件需使用 UTF-8 编码") from exc
 
 
-async def public_get(client: httpx.AsyncClient, url: str, timeout: float, limit: int = MAX_INPUT) -> str:
-    original = httpx.URL(normalize_url(url, https_only=True))
-    host = public_host(str(original))
-    async with asyncio.timeout(timeout):
+async def resolve_over_https(client: httpx.AsyncClient, host: str, timeout: float) -> list[str]:
+    async def lookup(record_type: str, code: int, version: int) -> list[str]:
+        url = PUBLIC_DNS.copy_merge_params({"name": host, "type": record_type})
+        body = await limited_get(client, url, timeout, 16_384, accept="application/dns-json")
         try:
-            addresses = await resolve_public(host)
-        except NodeInputError:
-            if host != "raw.githubusercontent.com":
-                raise
-            # Some local proxies synthesize non-public DNS answers for GitHub.
-            # Re-resolve this fixed public file host without connecting to that answer.
-            body = await limited_get(client, "https://1.1.1.1/dns-query?name=raw.githubusercontent.com&type=A",
-                                     timeout, 16_384, accept="application/dns-json")
+            data = json.loads(body)
+            if data["Status"] != 0 or data.get("TC"):
+                raise ValueError
+            aliases: dict[str, str] = {}
+            records: dict[str, list[str]] = {}
+            for row in data.get("Answer", []):
+                name = row["name"].rstrip(".").lower()
+                if row["type"] == 5:
+                    aliases[name] = row["data"].rstrip(".").lower()
+                elif row["type"] == code:
+                    ip = ipaddress.ip_address(row["data"])
+                    if ip.version != version:
+                        raise ValueError
+                    records.setdefault(name, []).append(str(ip))
+            names = set()
+            current = host
+            while current not in names:
+                names.add(current)
+                current = aliases.get(current)
+                if current is None:
+                    break
+            else:
+                raise ValueError
+            return [address for name, values in records.items() if name in names for address in values]
+        except (ValueError, TypeError, KeyError, AttributeError) as exc:
+            raise NodeInputError("无法读取公网 DNS 响应") from exc
+
+    ipv4, ipv6 = await asyncio.gather(lookup("A", 1, 4), lookup("AAAA", 28, 6))
+    addresses = list(dict.fromkeys(ipv4 + ipv6))
+    if not addresses:
+        raise NodeInputError("无法获取远程来源的公网地址")
+    if not all(map(public_address, addresses)):
+        raise NodeInputError("远程地址解析到非公网地址")
+    return addresses
+
+
+async def public_get(client: httpx.AsyncClient, url: str, timeout: float, limit: int = MAX_INPUT,
+                     *, follow_redirects: bool = True) -> str:
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    deadline = started + timeout
+    async with asyncio.timeout_at(deadline) as budget:
+        for redirect_count in range(MAX_SOURCE_REDIRECTS + 1):
+            original = httpx.URL(normalize_url(url, https_only=True))
+            host = public_host(str(original))
             try:
-                addresses = [row["data"] for row in json.loads(body).get("Answer", [])
-                             if row.get("type") == 1 and row.get("name", "").rstrip(".") == host]
-            except (ValueError, TypeError, KeyError, AttributeError) as exc:
-                raise NodeInputError("无法获取 GitHub 文件的公网地址") from exc
-            if not addresses or not all(map(public_address, addresses)):
-                raise NodeInputError("无法获取 GitHub 文件的公网地址")
-        for index, address in enumerate(addresses):
-            try:
-                # Connect to the checked IP while still verifying the original TLS name.
-                return await limited_get(client, original.copy_with(host=address), timeout, limit, host=host)
-            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadError, httpx.RemoteProtocolError):
-                if index == len(addresses) - 1:
-                    raise
+                addresses = await resolve_public(host)
+            except FakeIPResolution:
+                if follow_redirects:
+                    # Allow time for public DNS separately without extending the file request timeout.
+                    deadline = started + 2 * timeout
+                    budget.reschedule(deadline)
+                addresses = await resolve_over_https(client, host, timeout)
+            for index, address in enumerate(addresses):
+                try:
+                    # Connect to the checked IP while still verifying the original TLS name.
+                    remaining = min(timeout, deadline - loop.time())
+                    connect_timeout = remaining / min(len(addresses) - index, 3)
+                    return await limited_get(client, original.copy_with(host=address), remaining, limit,
+                                             host=host, allow_redirect=follow_redirects, connect_timeout=connect_timeout)
+                except SourceRedirect as redirect:
+                    if redirect_count == MAX_SOURCE_REDIRECTS:
+                        raise NodeInputError("远程来源重定向次数过多") from None
+                    location = str(redirect)
+                    if any(ord(char) < 33 for char in location) or "\\" in location:
+                        raise NodeInputError("远程来源重定向地址无效") from None
+                    url = urljoin(str(original), location)
+                    break
+                except (TimeoutError, httpx.TimeoutException, httpx.ConnectError, httpx.ProxyError,
+                        httpx.ReadError, httpx.RemoteProtocolError):
+                    if index == len(addresses) - 1:
+                        raise
     raise NodeInputError("没有可用的远程地址")
 
 

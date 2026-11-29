@@ -1,6 +1,7 @@
 @echo off
 setlocal
 cd /d "%~dp0"
+if not "%NO_PROXY%"=="*" set "NO_PROXY=127.0.0.1,localhost,127.0.0.0/8,::1,%NO_PROXY%"
 if exist .venv\Scripts\python.exe goto :install
 for %%P in ("py -3.11" "py -3" "python") do (
   call %%~P -c "import sys; sys.exit(sys.version_info < (3, 11))" >nul 2>&1

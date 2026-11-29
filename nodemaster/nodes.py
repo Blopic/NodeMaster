@@ -20,7 +20,11 @@ CLASH_TYPES = ("ss", "vmess", "vless", "trojan", "socks5", "http", "https")
 MAX_INPUT = 2 * 1024 * 1024
 DOMAIN = re.compile(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 TEXT_ENDPOINT = re.compile(r"(?:[\w.-]+:\d+|\[[\da-fA-F:.]+\]:\d+)")
+TEXT_NODE_PART = re.compile(rf"(?:{'|'.join(PROTOCOLS)}):[^\s]+|[^\s,]+", re.IGNORECASE)
 RELAY_COLUMNS = ("中继", "relay", "relay_url", "turn_url")
+CDN_COLUMNS = ("ip 地址", "ip地址", "ip address", "ip", "host", "server", "地址", "address")
+PORT_COLUMNS = ("port", "端口")
+NAME_COLUMNS = ("name", "名称", "remark", "备注", "label")
 
 
 class NodeInputError(ValueError):
@@ -123,6 +127,25 @@ def uri_record(uri: str) -> dict[str, Any]:
                 transport=transport, config=options)
 
 
+def is_ip_literal(text: str) -> bool:
+    try:
+        ipaddress.ip_address(text.removeprefix("[").removesuffix("]"))
+        return "%" not in text
+    except ValueError:
+        return False
+
+
+def cdn_address(text: str) -> tuple[str | None, int | None]:
+    if is_ip_literal(text):
+        return text, None
+    if any(char.isspace() for char in text):
+        raise NodeInputError("CDN 候选应为 IP 或域名，可附端口和名称")
+    address = urlsplit("cdn://" + text)
+    if address.username is not None or address.path or address.query:
+        raise NodeInputError("CDN 候选应为 IP 或域名，可附端口和名称")
+    return address.hostname, address.port
+
+
 def parse_one(value: str | dict[str, Any], kind: str = "nodes", cdn_port: int = 443) -> Node:
     try:
         original = value
@@ -133,15 +156,9 @@ def parse_one(value: str | dict[str, Any], kind: str = "nodes", cdn_port: int = 
             scheme = endpoint.partition(":")[0].lower()
             if text.startswith("{"):
                 record = json.loads(text)
-            elif "://" not in endpoint and (kind == "cdn" or (scheme not in PROTOCOLS and TEXT_ENDPOINT.fullmatch(endpoint))):
-                try:
-                    host = ipaddress.ip_address(endpoint).compressed
-                    port = None
-                except ValueError:
-                    address = urlsplit("cdn://" + endpoint)
-                    if address.username is not None or address.path or address.query:
-                        raise NodeInputError("CDN 候选应为 IP 或域名，可附端口和名称")
-                    host, port = address.hostname, address.port
+            elif "://" not in endpoint and (kind == "cdn" or is_ip_literal(endpoint)
+                                            or (scheme not in PROTOCOLS and TEXT_ENDPOINT.fullmatch(endpoint))):
+                host, port = cdn_address(endpoint)
                 record = {"protocol": "cdn", "host": host, "port": port, "name": unquote(label).strip()}
             else:
                 record = uri_record(text)
@@ -202,14 +219,84 @@ class NodeYamlLoader(yaml.SafeLoader):
 
 
 def guess_format(text: str) -> str:
-    if text.lstrip().startswith("{") or re.match(r'\[\s*(?:["{\[\]]|$)', text):
+    if text.startswith("{"):
+        try:
+            json.loads(text)
+        except json.JSONDecodeError as exc:
+            if exc.msg == "Extra data" and "\n" in text[:exc.pos]:
+                return "txt"
+        return "json"
+    if re.match(r'\[\s*(?:["{\[\]]|$)', text):
         return "json"
     if re.search(r"(?m)^\s*(proxies|nodes):|^\s*-\s*(?:\{|name:|type:)", text):
         return "yaml"
-    header = text.splitlines()[0].lower()
-    if "," in header and any(word in header for word in ("ip", "server", "protocol", "type", "host", "地址", *RELAY_COLUMNS)):
+    header = next((line for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")), "")
+    fields = [name.strip().lower() for name in next(csv.reader([header]))]
+    if len(fields) > 1 and set(fields).intersection((*CDN_COLUMNS, *RELAY_COLUMNS, "protocol", "type")):
         return "csv"
     return "txt"
+
+
+def column_value(row: dict[str, str], columns: tuple[str, ...]) -> str:
+    return next((row[key] for key in columns if row.get(key)), "")
+
+
+def cdn_record(value: str, port: str, name: str) -> dict[str, Any]:
+    endpoint, _, label = value.strip().partition("#")
+    # An explicit column wins, while endpoints such as [IPv6]:443 retain their port otherwise.
+    try:
+        host, inline_port = cdn_address(endpoint.strip())
+    except ValueError:
+        host, inline_port = None, None
+    return {"protocol": "cdn", "host": host, "port": port.strip() or inline_port,
+            "name": name.strip() or unquote(label).strip()}
+
+
+def is_text_endpoint(part: str) -> bool:
+    if part.partition(":")[0].lower() in PROTOCOLS or is_ip_literal(part) or TEXT_ENDPOINT.fullmatch(part):
+        return True
+    if "." not in part:
+        return False
+    try:
+        clean_host(part)
+    except NodeInputError:
+        return False
+    return True
+
+
+def text_records(line: str) -> list[str | dict[str, Any] | None]:
+    if line.startswith("{"):
+        return [line]
+    endpoint, separator, label = line.partition("#")
+    comma = endpoint.find(",")
+    tab = endpoint.find("\t")
+    if tab >= 0 and (comma < 0 or tab < comma):
+        columns = [part for part in endpoint.split("\t") if part.strip()]
+        delimiter = "\t"
+    elif comma >= 0:
+        columns = next(csv.reader([endpoint], skipinitialspace=True))
+        delimiter = ","
+    else:
+        columns = endpoint.split(None, 2)
+        delimiter = " "
+    first = columns[0].strip() if columns else ""
+    if len(columns) > 1 and is_ip_literal(first) and columns[1].strip().isascii() and columns[1].strip().isdigit():
+        name = label if separator else delimiter.join(columns[2:])
+        return [cdn_record(first, columns[1], name)]
+
+    parts = TEXT_NODE_PART.findall(endpoint)
+    suffix = f"#{label}" if separator else ""
+    if len(parts) == 1:
+        return [parts[0] + suffix]
+    candidates = [is_text_endpoint(part) for part in parts]
+    if not any(candidates):
+        return [line]
+    if candidates[0] and not any(candidates[1:]):
+        if parts[0].partition(":")[0].lower() in PROTOCOLS:
+            return [line]
+        if not separator and delimiter in {",", "\t"} and first == parts[0]:
+            return [cdn_record(first, "", delimiter.join(columns[1:]))]
+    return [part + suffix if candidate else None for part, candidate in zip(parts, candidates)]
 
 
 def parse_payload(text: str, fmt: str, kind: str, cdn_port: int = 443) -> tuple[list[Node], list[dict[str, Any]]]:
@@ -220,15 +307,19 @@ def parse_payload(text: str, fmt: str, kind: str, cdn_port: int = 443) -> tuple[
         raise NodeInputError("导入内容为空")
     if fmt == "auto":
         fmt = guess_format(text)
+    row_numbers: list[int] = []
     try:
         if fmt == "csv":
             records = []
-            reader = csv.DictReader(io.StringIO(text, newline=""))
+            lines = text.splitlines(keepends=True)
+            first = next((index for index, line in enumerate(lines) if line.strip() and not line.lstrip().startswith("#")), 0)
+            reader = csv.DictReader(io.StringIO("".join(lines[first:]), newline=""))
             headers = {column.strip().lower() for column in reader.fieldnames or []}
             relay_column = next((column for column in RELAY_COLUMNS if column in headers), None)
             if relay_column:
                 kind = "nodes"
             for row in reader:
+                row_numbers.append(first + reader.line_num)
                 row = {k.strip().lower(): v for k, v in row.items() if k is not None and v not in (None, "")}
                 if relay_column:
                     uri = row.pop(relay_column, "").strip()
@@ -240,8 +331,8 @@ def parse_payload(text: str, fmt: str, kind: str, cdn_port: int = 443) -> tuple[
                     records.append((uri, notes))
                     continue
                 if kind == "cdn":
-                    ip = next((row.get(k) for k in ("ip 地址", "ip地址", "ip address", "ip", "host", "server", "地址") if row.get(k)), "")
-                    row = {"host": ip, "port": row.get("port"), "name": row.get("name"), "protocol": "cdn"}
+                    row = cdn_record(column_value(row, CDN_COLUMNS), column_value(row, PORT_COLUMNS),
+                                     column_value(row, NAME_COLUMNS))
                 records.append(row)
         elif fmt in {"json", "yaml"}:
             records = json.loads(text) if fmt == "json" else yaml.load(text, Loader=NodeYamlLoader)
@@ -259,7 +350,13 @@ def parse_payload(text: str, fmt: str, kind: str, cdn_port: int = 443) -> tuple[
                         text = decoded
                 except (ValueError, UnicodeError, binascii.Error):
                     pass
-            records = [s.strip() for s in text.splitlines() if s.strip() and not s.lstrip().startswith("#")]
+            records = []
+            for number, line in enumerate(text.splitlines(), 1):
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    entries = text_records(line)
+                    records.extend(entries)
+                    row_numbers.extend([number] * len(entries))
     except NodeInputError:
         raise
     except (ValueError, TypeError, yaml.YAMLError, csv.Error, RecursionError) as exc:
@@ -277,7 +374,7 @@ def parse_payload(text: str, fmt: str, kind: str, cdn_port: int = 443) -> tuple[
             else:
                 nodes.append(parse_one(record, kind, cdn_port))
         except NodeInputError as exc:
-            errors.append({"row": i, "message": str(exc)})
+            errors.append({"row": row_numbers[i - 1] if row_numbers else i, "message": str(exc)})
     return nodes, errors
 
 

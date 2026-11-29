@@ -37,8 +37,10 @@ FILTER_NUMBERS = {"min_score", "min_quality_score", "max_latency", "min_speed", 
 FILTER_CHOICES = {"protocol": PROTOCOLS, "status": {"untested", "unsupported", "passed", "partial", "failed"},
                   "country": None, "ip_type": IP_TYPES}
 PRESET_FILTERS = FILTER_NUMBERS | {"q", "protocol", "status", "country", "ip_type", "enabled", "source", "tag", "family", "port", "scope", "sort", "ascending", "recommended"}
+SUGGESTION_FILTERS = {"country", "ip_type", "min_success", "min_quality_score", "max_latency", "min_speed", "per_region_limit"}
 Workspace = Literal["cdn", "turn", "other", "all"]
 SuggestionGroup = Literal["cdn", "turn", "turn_server", "all"]
+SuggestionPresetGroup = Literal["cdn", "turn", "turn_server"]
 SuggestionMode = Literal["combined", "overall", "latency", "stability", "quality"]
 
 
@@ -124,10 +126,16 @@ class RetainBody(NodeSelection):
     token: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
+class SuggestionPreset(NodeSelection):
+    mode: SuggestionMode = "combined"
+
+
 class RecommendationSelection(NodeSelection):
     group: SuggestionGroup = "cdn"
     mode: SuggestionMode = "overall"
     all_matches: bool = False
+    offset: int = Field(default=0, ge=0, le=1_000_000)
+    limit: int | None = Field(default=None, ge=1, le=500)
 
 
 class ExportBody(NodeSelection):
@@ -223,6 +231,40 @@ def check_filters(query: dict[str, Any]) -> dict[str, Any]:
     return values
 
 
+def check_suggestion_filters(filters: dict[str, Any]) -> dict[str, Any]:
+    values = check_filters({key: value for key, value in filters.items() if key in SUGGESTION_FILTERS and value is not None})
+    if any(values.get(key, 0) > 100 for key in ("min_success", "min_quality_score")):
+        raise error(422, "推荐筛选的成功率和 IP 风险参考分须在 0–100 之间")
+    if "per_region_limit" in values:
+        limit = values["per_region_limit"]
+        if isinstance(limit, str):
+            try:
+                limit = int(limit.strip()) if limit.strip() else 0
+            except ValueError:
+                limit = None
+        if type(limit) is not int or limit < 0:
+            raise error(422, "每地区择优数量须为非负整数")
+        values["per_region_limit"] = limit
+    return values
+
+
+def limit_ranked_regions(rows: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+    if not limit:
+        return rows
+    counts: dict[str, int] = {}
+    kept = []
+    for row in rows:
+        location = row.get("location") or {}
+        country = (location.get("country") or "").strip().upper()
+        if country in {"UNKNOWN", "未知", "地区未知"}:
+            country = ""
+        count = counts.get(country, 0)
+        if count < limit:
+            counts[country] = count + 1
+            kept.append(row)
+    return kept
+
+
 def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list[str] | None = None, probe=None) -> FastAPI:
     directory = Path(data_dir or os.environ.get("NODEMASTER_DATA_DIR", Path(__file__).parent.parent / "runtime")).resolve()
     directory.mkdir(parents=True, exist_ok=True)
@@ -230,7 +272,6 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
     store.initialize()
     port = int(os.environ.get("NODEMASTER_PORT", "8765"))
     hostnames = sorted(set(allowed_hosts or ["127.0.0.1", "localhost", "[::1]", f"127.0.0.1:{port}", "testserver"]))
-    # The source downloader pins URLs to checked IPs while retaining each original TLS name.
     http = httpx.AsyncClient(timeout=httpx.Timeout(8), follow_redirects=False, trust_env=False,
                              headers={"User-Agent": "NodeMaster/1"}, limits=httpx.Limits(max_connections=16, max_keepalive_connections=0))
     scheduler = AsyncIOScheduler(timezone=PLAN_ZONE)
@@ -243,10 +284,15 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        # Pinned source connections can share an IP but must always open with their own TLS hostname.
+        source_http = httpx.AsyncClient(
+            timeout=httpx.Timeout(8), trust_env=True, headers={"User-Agent": "NodeMaster/1"},
+            limits=httpx.Limits(max_connections=16, max_keepalive_connections=0),
+        )
         app.state.http = http
         app.state.quality_service = QualityService(store, settings(), http)
         async def refresh(source_id: int, **kwargs):
-            return await refresh_source(store, source_id, settings(), http, **kwargs)
+            return await refresh_source(store, source_id, settings(), source_http, **kwargs)
         app.state.manager = TaskManager(store, probe=detect if probe is None else probe,
                                         quality=quality, source_refresh=refresh, resolve_quality=resolve_quality)
         await app.state.manager.start()
@@ -265,6 +311,7 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
         finally:
             scheduler.shutdown(wait=False)
             await app.state.manager.close()
+            await source_http.aclose()
             await http.aclose()
 
     app = FastAPI(title="NodeMaster", version=__version__, lifespan=lifespan)
@@ -306,6 +353,22 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
             return {}
         except (OSError, ValueError) as exc:
             raise error(500, "无法读取 node-filters.json，请检查文件格式") from exc
+
+    def write_filter_preset(key: str, value: dict[str, Any]) -> None:
+        presets = filter_presets()
+        presets[key] = value
+        temporary = None
+        try:
+            with NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as stream:
+                temporary = Path(stream.name)
+                json.dump(presets, stream, ensure_ascii=False, indent=2, allow_nan=False)
+                stream.write("\n")
+            temporary.replace(directory / "node-filters.json")
+        except OSError as exc:
+            raise error(500, "无法写入 node-filters.json") from exc
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
     async def resolve_quality(host: str) -> str:
         async with asyncio.timeout(min(2, settings().connect_timeout)):
@@ -387,20 +450,7 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
         if body.filters.keys() - PRESET_FILTERS:
             raise error(422, "包含不支持的筛选参数")
         filters = check_filters(body.filters)
-        presets = filter_presets()
-        presets[workspace] = filters
-        temporary = None
-        try:
-            with NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as stream:
-                temporary = Path(stream.name)
-                json.dump(presets, stream, ensure_ascii=False, indent=2, allow_nan=False)
-                stream.write("\n")
-            temporary.replace(directory / "node-filters.json")
-        except OSError as exc:
-            raise error(500, "无法写入 node-filters.json") from exc
-        finally:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
+        write_filter_preset(workspace, filters)
         return {"filters": filters}
 
     @app.post("/api/nodes/retain")
@@ -544,6 +594,20 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
         return {"records": [dict(row) for row in rows],
                 "configured": {key: bool(store.get_setting(key + "_key", "", secret=True)) for key in KEY_PROVIDERS}}
 
+    @app.get("/api/suggestions/filter-preset")
+    async def read_suggestion_preset(group: SuggestionPresetGroup = "cdn"):
+        return filter_presets().get(f"recommendation:{group}", {"mode": "combined", "filters": {}})
+
+    @app.put("/api/suggestions/filter-preset")
+    async def save_suggestion_preset(request: Request, group: SuggestionPresetGroup = "cdn"):
+        body = await get_model(request, SuggestionPreset)
+        allowed = SUGGESTION_FILTERS if group == "cdn" else SUGGESTION_FILTERS - {"min_speed"}
+        if body.filters.keys() - allowed:
+            raise error(422, "包含不支持的推荐筛选参数")
+        preset = {"mode": body.mode, "filters": check_suggestion_filters(body.filters)}
+        write_filter_preset(f"recommendation:{group}", preset)
+        return preset
+
     @app.get("/api/suggestions")
     def suggestions(group: SuggestionGroup = "cdn", mode: SuggestionMode = "overall",
                     country: list[str] | None = Query(default=None), ip_type: list[str] | None = Query(default=None),
@@ -551,12 +615,15 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
                     min_quality_score: float | None = Query(default=None, ge=0, le=100),
                     max_latency: float | None = Query(default=None, ge=0),
                     min_speed: float | None = Query(default=None, ge=0),
-                    limit: int | None = Query(default=None, ge=1, le=500)):
+                    per_region_limit: str | None = Query(default=None, max_length=32),
+                    limit: int | None = Query(default=None, ge=1, le=500),
+                    offset: int = Query(default=0, ge=0, le=1_000_000)):
         filters = {"country": country, "ip_type": ip_type, "min_success": min_success,
-                   "min_quality_score": min_quality_score, "max_latency": max_latency, "min_speed": min_speed}
-        return ranked_nodes(group, mode, filters, limit)
+                   "min_quality_score": min_quality_score, "max_latency": max_latency, "min_speed": min_speed,
+                   "per_region_limit": per_region_limit}
+        return ranked_nodes(group, mode, filters, limit, offset)
 
-    def ranked_nodes(group: SuggestionGroup, mode: SuggestionMode, filters: dict[str, Any], limit: int | None):
+    def ranked_nodes(group: SuggestionGroup, mode: SuggestionMode, filters: dict[str, Any], limit: int | None, offset: int = 0):
         protocols, levels = {
             "cdn": (["cdn"], ("http",)), "turn": (["turn", "turns"], ("full",)),
             "turn_server": (sorted(TURN_TYPES), ("standard", "quick")),
@@ -565,14 +632,18 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
         if mode == "combined" and group == "all":
             raise error(422, "综合推荐请分别选择 CDN、TURN 中继或 TURN 服务")
         config = settings()
-        filters = check_filters({key: filters.get(key) for key in ("country", "ip_type", "min_success",
-                                 "min_quality_score", "max_latency", "min_speed")})
+        page_size = limit or config.top_n
+        filters = check_suggestion_filters(filters)
+        per_region = filters.pop("per_region_limit", 0)
         filters.update(protocols=protocols, enabled=True, status="passed")
         if mode == "quality" and filters.get("min_quality_score") is None:
             filters["min_quality_score"] = 0
         if mode in {"overall", "latency", "quality"}:
             filters.update(sort={"overall": "score", "latency": "latency", "quality": "quality"}[mode], ascending=mode == "latency")
-            return store.list_nodes(filters, limit or config.top_n, result_levels=levels)
+            if not per_region:
+                return store.list_nodes(filters, page_size, offset, result_levels=levels) | {"page_size": page_size}
+            rows = limit_ranked_regions(store.list_nodes(filters, -1, result_levels=levels)["items"], per_region)
+            return {"total": len(rows), "items": rows[offset:offset + page_size], "page_size": page_size}
 
         weights = config.recommendation_weights.model_dump()
         rows = store.list_nodes(filters, -1, result_levels=levels)["items"]
@@ -595,7 +666,8 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
                 scored.append((score, weight, row | {"combined_score": round(score, 2),
                     "recommendation_parts": {key: round(value, 2) for key, value in parts.items()}}))
         scored.sort(key=lambda entry: (-entry[0], -entry[1], entry[2]["id"]))
-        return {"total": len(scored), "items": [row for _, _, row in scored[:limit or config.top_n]], "weights": weights}
+        rows = limit_ranked_regions([row for _, _, row in scored], per_region)
+        return {"total": len(rows), "items": rows[offset:offset + page_size], "page_size": page_size, "weights": weights}
 
     @app.post("/api/turn/echo-check")
     async def turn_echo_check():
@@ -635,8 +707,11 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
         try:
             async with httpx.AsyncClient(timeout=settings().request_timeout, follow_redirects=False,
                  trust_env=False, proxy=proxy if kind == "proxy" else None) as session:
-                getter = limited_get if kind == "proxy" else public_get
-                text = await getter(session, target, settings().request_timeout, 65536)
+                timeout = settings().request_timeout
+                if kind == "proxy":
+                    text = await limited_get(session, target, timeout, 65536)
+                else:
+                    text = await public_get(session, target, timeout, 65536, follow_redirects=False)
             try:
                 content = json.loads(text)
                 value = content.get("ip") if isinstance(content, dict) else text.strip()
@@ -680,7 +755,8 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
                                              limit, result_levels=("full",), result_task=body.task_id)
                 rows, count = selection["items"], selection["total"]
             elif query := body.recommendation:
-                selection = ranked_nodes(query.group, query.mode, query.filters, limit if query.all_matches else None)
+                selection = ranked_nodes(query.group, query.mode, query.filters, limit if query.all_matches else query.limit,
+                                         0 if query.all_matches else query.offset)
                 rows = selection["items"]
                 count = selection["total"] if query.all_matches else len(rows)
             else:
