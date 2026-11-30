@@ -21,6 +21,7 @@ MAX_INPUT = 2 * 1024 * 1024
 DOMAIN = re.compile(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 TEXT_ENDPOINT = re.compile(r"(?:[\w.-]+:\d+|\[[\da-fA-F:.]+\]:\d+)")
 TEXT_NODE_PART = re.compile(rf"(?:{'|'.join(PROTOCOLS)}):[^\s]+|[^\s,]+", re.IGNORECASE)
+PLACEHOLDER_HOST = re.compile(r"^(?:[a-z0-9-]+\.)+list\.updated\.at$", re.IGNORECASE)
 RELAY_COLUMNS = ("中继", "relay", "relay_url", "turn_url")
 CDN_COLUMNS = ("ip 地址", "ip地址", "ip address", "ip", "host", "server", "地址", "address")
 PORT_COLUMNS = ("port", "端口")
@@ -49,6 +50,15 @@ def clean_host(value: str) -> str:
     if not DOMAIN.fullmatch(host):
         raise NodeInputError("IP 地址或域名无效")
     return host
+
+
+def is_placeholder_host(value: str) -> bool:
+    """Return whether a subscription timestamp marker is being used as a host."""
+    try:
+        host = clean_host(value)
+    except NodeInputError:
+        return False
+    return bool(PLACEHOLDER_HOST.fullmatch(host))
 
 
 def defaults(protocol: str) -> tuple[int, str]:
@@ -370,9 +380,11 @@ def parse_payload(text: str, fmt: str, kind: str, cdn_port: int = 443) -> tuple[
                 uri, notes = record
                 node = parse_one(uri, kind, cdn_port)
                 node.notes = notes[:2000]
-                nodes.append(node)
             else:
-                nodes.append(parse_one(record, kind, cdn_port))
+                node = parse_one(record, kind, cdn_port)
+            if node.protocol == "cdn" and is_placeholder_host(node.host):
+                continue
+            nodes.append(node)
         except NodeInputError as exc:
             errors.append({"row": row_numbers[i - 1] if row_numbers else i, "message": str(exc)})
     return nodes, errors

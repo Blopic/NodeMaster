@@ -31,7 +31,8 @@ DATABASE_LOCATION = f"""(SELECT json_object('provider',g.provider,
     ORDER BY (json_extract(g.data,'$.region') IS NOT NULL)+(json_extract(g.data,'$.city') IS NOT NULL) DESC,
       CASE g.provider WHEN 'dbip' THEN 0 WHEN 'ipinfo' THEN 1 WHEN 'ipapi' THEN 2 WHEN 'ipwhois' THEN 3 ELSE 4 END,
       g.id DESC LIMIT 1)"""
-NODE_LOCATION = f"COALESCE(r.edge_location,{DATABASE_LOCATION})"
+EDGE_LOCATION = "CASE WHEN r.edge_location IS NOT NULL AND json_type(r.edge_location,'$.country')='text' AND trim(json_extract(r.edge_location,'$.country'))<>'' THEN r.edge_location END"
+NODE_LOCATION = f"COALESCE({EDGE_LOCATION},{DATABASE_LOCATION},r.edge_location)"
 LOCATION_COUNTRY = f"upper(trim(json_extract({NODE_LOCATION},'$.country')))"
 NODE_COUNTRY = f"CASE WHEN {LOCATION_COUNTRY} NOT IN ('','UNKNOWN','未知','地区未知') THEN {LOCATION_COUNTRY} END"
 NODE_IP_TYPE = "COALESCE(nt.type, CASE WHEN r.edge_location IS NOT NULL THEN 'hosting' END, 'unknown')"
@@ -160,6 +161,31 @@ class Store:
                     for (ip,) in db.execute("SELECT DISTINCT ip FROM quality_checks").fetchall():
                         self.update_network_type(db, ip)
                 db.execute(f"PRAGMA user_version={number}")
+            self._backfill_edge_locations(db)
+
+    @staticmethod
+    def _backfill_edge_locations(db: sqlite3.Connection) -> int:
+        """Fill country data for old CDN results that only stored a CF-Ray colo."""
+        rows = db.execute("SELECT id,data,edge_location FROM results WHERE edge_location IS NULL OR json_type(edge_location,'$.country') IS NULL").fetchall()
+        updates = []
+        for row in rows:
+            try:
+                data = json.loads(row["data"])
+            except (TypeError, json.JSONDecodeError):
+                continue
+            samples = [*data.get("samples", []), *data.get("trials", [])]
+            observed = next((sample for sample in samples if sample.get("success") and sample.get("cdn_colo")), None)
+            if not observed:
+                continue
+            colo = str(observed["cdn_colo"]).strip().upper()
+            country, city = EDGE_CITIES.get(colo, (None, None))
+            if not country:
+                continue
+            updates.append((canonical_json({"country": country, "region": None, "city": city,
+                                             "provider": "cloudflare", "colo": colo}), row["id"]))
+        if updates:
+            db.executemany("UPDATE results SET edge_location=? WHERE id=?", updates)
+        return len(updates)
 
     @contextmanager
     def connect(self, write: bool = False) -> Iterator[sqlite3.Connection]:
@@ -618,7 +644,7 @@ class Store:
 
     def save_result(self, node_id: int, task_id: int, result: dict[str, Any]) -> int:
         fields = ("scope", "level", "status", "latency", "speed", "success_rate", "jitter", "score")
-        samples = result["data"].get("samples", [])
+        samples = [*result["data"].get("samples", []), *result["data"].get("trials", [])]
         observed = next((sample for sample in samples if sample.get("resolved_ip") and sample.get("success") and sample.get("cdn_colo")), None)
         attempts = result["data"].get("trials") or samples
         best = observed or next((sample for sample in samples if sample.get("resolved_ip") and sample.get("success")), None)
@@ -627,7 +653,8 @@ class Store:
         if observed and result.get("status") == "passed" and result.get("level") == "http":
             colo = observed["cdn_colo"]
             country, city = EDGE_CITIES.get(colo, (None, None))
-            edge_location = canonical_json({"country": country, "region": None, "city": city, "provider": "cloudflare", "colo": colo})
+            edge_location = canonical_json({"country": country, "region": None, "city": city,
+                                            "provider": "cloudflare", "colo": colo})
         with self.connect(write=True) as db:
             row = db.execute("""INSERT INTO results(node_id,task_id,scope,level,status,latency,speed,success_rate,jitter,score,data,tested,endpoint_ip,edge_location)
                               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",

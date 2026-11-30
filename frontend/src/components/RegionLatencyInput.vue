@@ -6,7 +6,7 @@ const pattern = String.raw`\s*${rule}(?:\s*[,，]\s*${rule})*\s*`
 </script>
 
 <template>
-  <div class="field span-2 region-latency-field">
+  <div class="field region-latency-field">
     <label class="field">按地区延迟上限（ms）
       <input v-model="value" :pattern="pattern" maxlength="2048" placeholder="HK:100, US:280" spellcheck="false"
         title="按地区代码和毫秒数填写，用逗号分隔，例如 HK:100, US:280" />

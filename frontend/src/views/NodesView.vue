@@ -56,6 +56,10 @@ const advancedKeys = ['enabled', 'source', 'tag', 'family', 'port', 'scope', 'ma
   'min_success', 'max_jitter', 'min_score', 'min_quality_score', 'recommended', 'ascending'] as const
 const presetKeys = [...advancedKeys, 'q', 'sort', 'relay_mode'] as const
 const hasFilter = computed(() => Object.keys(applied.value).some(key => !['workspace', 'sort', 'ascending'].includes(key)))
+const advancedFilterCount = computed(() => advancedKeys.reduce((count, key) => {
+  const value = form[key]
+  return count + (value !== '' && value !== false ? 1 : 0)
+}, 0))
 const retainPreview = ref<RetainPreview>()
 const rowGroups = computed(() => {
   if (applied.value.sort !== 'region') return [{ country: null, rows: rows.value }]
@@ -283,11 +287,7 @@ onMounted(async () => {
         <FilterChoices v-model="choices.status" label="检测状态" :options="statuses.map(value => ({ value, label: stateLabel(value) }))" />
         <FilterChoices v-model="choices.country" label="地区" :options="regionOptions" />
         <FilterChoices v-model="choices.ip_type" label="IP 类型" :options="Object.entries(ipTypes).map(([value, label]) => ({ value, label }))" />
-        <label v-if="workspace === 'turn'"><span class="sr-only">验证模式</span><select v-model="form.relay_mode"><option value="">所有中继验证模式</option><option v-for="(label, mode) in relayModeFilters" :key="mode" :value="mode">{{ label }}</option></select></label>
-        <label><span class="sr-only">排序</span><select v-model="form.sort"><option value="recent">最近导入</option><option value="region">按地区分类</option><option value="name">名称</option><option value="latency">延迟</option><option value="speed">速度</option><option value="score">测速评分</option><option value="quality">IP 风险参考分</option><option value="success">成功率</option><option value="jitter">抖动</option></select></label>
-        <button type="button" class="button quiet" :aria-expanded="advanced" @click="advanced = !advanced"><ListFilter :size="16" aria-hidden="true" /> 高级筛选</button>
-        <button type="submit" class="button">应用筛选</button>
-        <button type="button" class="button quiet" :disabled="busy || loading" @click="saveFilters">保存筛选配置</button>
+        <button type="button" class="button quiet advanced-toggle" :aria-expanded="advanced" @click="advanced = !advanced"><ListFilter :size="16" aria-hidden="true" /> 高级筛选<span v-if="advancedFilterCount" class="filter-count">{{ advancedFilterCount }}</span></button>
       </div>
       <div v-if="advanced" class="form-grid advanced-filters">
         <label class="field">节点启用状态<select v-model="form.enabled"><option value="">所有节点</option><option value="true">已启用</option><option value="false">已停用</option></select></label>
@@ -306,7 +306,10 @@ onMounted(async () => {
         <label class="field">最低成功率（%）<input v-model="form.min_success" type="number" min="0" max="100" step="any" /></label>
         <label class="field">最大抖动（ms）<input v-model="form.max_jitter" type="number" min="0" step="any" /></label>
         <label class="field">检测条件标识<input v-model="form.scope" placeholder="从节点历史中复制" /></label>
+        <label v-if="workspace === 'turn'" class="field"><span>验证模式</span><select v-model="form.relay_mode"><option value="">所有中继验证模式</option><option v-for="(label, mode) in relayModeFilters" :key="mode" :value="mode">{{ label }}</option></select></label>
+        <label class="field"><span>排序</span><select v-model="form.sort"><option value="recent">最近导入</option><option value="region">按地区分类</option><option value="name">名称</option><option value="latency">延迟</option><option value="speed">速度</option><option value="score">测速评分</option><option value="quality">IP 风险参考分</option><option value="success">成功率</option><option value="jitter">抖动</option></select></label>
         <div class="filter-checks"><label class="check"><input v-model="form.ascending" type="checkbox" />升序</label><label class="check"><input v-model="form.recommended" type="checkbox" />仅推荐列表</label></div>
+        <div class="toolbar advanced-actions"><button type="submit" class="button primary">应用筛选</button><button type="button" class="button quiet" :disabled="busy || loading" @click="saveFilters">保存筛选配置</button></div>
       </div>
     </form>
     <p v-if="presetError" class="error-text" role="alert">{{ presetError }}</p>

@@ -108,6 +108,7 @@ export interface Metrics {
 
 export interface Location {
   country: string | null
+  country_name?: string | null
   region: string | null
   city: string | null
   provider: string
@@ -217,8 +218,8 @@ export function countryLabel(country?: string | null) {
 }
 export function locationLabel(location?: Location | null) {
   if (!location) return '—'
-  if (location.colo) return location.city ? location.city + '（' + location.colo + '）' : location.colo
-  const country = countryLabel(location.country)
+  const country = location.country_name || countryLabel(location.country)
+  if (location.colo) return [...new Set([country, location.city ? location.city + '（' + location.colo + '）' : location.colo].filter(Boolean))].join(' · ')
   return [...new Set([country, location.region, location.city].filter(Boolean))].join(' · ')
 }
 const diagnosticLabels: Record<string, string> = {

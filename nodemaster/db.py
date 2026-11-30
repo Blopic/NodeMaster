@@ -78,4 +78,7 @@ SCHEMA = (
     ALTER TABLE results ADD COLUMN edge_location TEXT;
     CREATE TABLE ip_network_types (ip TEXT PRIMARY KEY, type TEXT NOT NULL);
     """,
+    """
+    CREATE INDEX results_edge_location ON results (edge_location);
+    """,
 )
