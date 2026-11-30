@@ -46,10 +46,14 @@ class Settings(BaseModel):
     cdn_port: int = Field(443, ge=1, le=65535)
     cdn_path: str = Field("/__down?bytes=262144", max_length=1500)
     download_bytes: int = Field(262144, ge=1, le=2_097_152)
-    relay_mode: Literal["echo", "stun"] = "echo"
+    relay_mode: Literal["echo", "stun", "tcp"] = "echo"
     relay_host: str = ""
     relay_port: int = Field(9000, ge=1, le=65535)
     relay_echo_timeout: float = Field(1.5, ge=0.05, le=15)
+    relay_tcp_host: str = "cp.cloudflare.com"
+    relay_tcp_port: int = Field(80, ge=1, le=65535)
+    relay_tcp_probe: Literal["auto", "http", "tls", "http_ip"] = "auto"
+    relay_tcp_path: str = Field("/", max_length=1500)
     weights: Weights = Field(default_factory=Weights)
     recommendation_weights: RecommendationWeights = Field(default_factory=RecommendationWeights)
     latency_target: float = Field(200, gt=0, le=5000)
@@ -67,13 +71,14 @@ class Settings(BaseModel):
     quality_ipapi_enabled: bool = False
     quality_ipwhois_enabled: bool = False
     quality_dbip_enabled: bool = True
+    quality_cdn_third_party_enabled: bool = False
     quality_location_fallback: bool = True
     quality_turn_type_fallback: bool = True
     auto_test_new: bool = False
     refresh_mode: Literal["append", "replace"] = "append"
     exit_url: str = Field("https://api64.ipify.org?format=json", max_length=1500)
 
-    @field_validator("cdn_domain", "cdn_sni", "cdn_host", "relay_host")
+    @field_validator("cdn_domain", "cdn_sni", "cdn_host", "relay_host", "relay_tcp_host")
     @classmethod
     def validate_dns_name(cls, value: str) -> str:
         return clean_host(value) if value else value
@@ -85,7 +90,7 @@ class Settings(BaseModel):
             raise ValueError("检测域名不能为空")
         return value
 
-    @field_validator("cdn_path")
+    @field_validator("cdn_path", "relay_tcp_path")
     @classmethod
     def validate_path(cls, value: str) -> str:
         if not value.startswith("/") or value.startswith("//") or "#" in value or any(ord(c) < 33 or ord(c) > 126 for c in value):
@@ -94,6 +99,14 @@ class Settings(BaseModel):
 
     @model_validator(mode="after")
     def validate_relay_host(self):
+        if self.relay_tcp_host:
+            try:
+                tcp_ip = ip_address(self.relay_tcp_host)
+            except ValueError:
+                pass
+            else:
+                if tcp_ip.is_multicast or tcp_ip.is_unspecified or tcp_ip.is_link_local:
+                    raise ValueError("TCP 中继验证端点需要可路由的单播地址")
         if self.relay_host:
             try:
                 ip = ip_address(self.relay_host)

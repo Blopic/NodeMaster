@@ -5,8 +5,10 @@ import Modal from '../components/Modal.vue'
 import NodeDetail from '../components/NodeDetail.vue'
 import FilterChoices from '../components/FilterChoices.vue'
 import ExportDialog from '../components/ExportDialog.vue'
-import { copyText, copyableAddress, countryFilterKey, countryLabel, dateLabel, detectionGroups, detectionLevels, errorMessage, filterParams, ipTypeLabel, ipTypes, locationLabel, metric, protocols, protocolLabel, readFilterPreset, request, send, stateLabel, writeFilterPreset,
-  type DetectionGroup, type DetectionLevel, type Filters, type NetworkNode, type NodeWorkspace, type Source } from '../api'
+import RegionLatencyInput from '../components/RegionLatencyInput.vue'
+import RelayCapabilities from '../components/RelayCapabilities.vue'
+import { copyText, copyableAddress, countryFilterKey, countryLabel, dateLabel, detectionGroups, detectionLevelLabel, errorMessage, filterParams, ipTypeLabel, ipTypes, locationLabel, metric, protocols, protocolLabel, readFilterPreset, relayModeFilters, relayStatusLabel, request, send, stateLabel, writeFilterPreset,
+  type DetectionGroup, type Filters, type NetworkNode, type NodeWorkspace, type Source } from '../api'
 
 type RetainPreview = { kept: number; removed: number; token: string }
 const props = defineProps<{ preset: Record<string, string | boolean>; workspace: NodeWorkspace }>()
@@ -16,7 +18,9 @@ const presetPath = '/api/nodes/filter-preset?workspace=' + props.workspace
 const pageSize = 25
 const rows = ref<NetworkNode[]>([])
 const sources = ref<Source[]>([])
-const regions = ref<{ country: string | null; count: number }[]>([])
+type RegionCount = { country: string | null; count: number }
+const regions = ref<RegionCount[]>([])
+const filteredRegions = ref<RegionCount[]>()
 const total = ref(0)
 const page = ref(1)
 const pages = computed(() => Math.max(1, Math.ceil(total.value / pageSize)))
@@ -35,7 +39,8 @@ const modal = ref<'detect' | 'quality' | 'metadata' | 'retain'>()
 const delivery = ref<'copy' | 'download'>()
 const modalError = ref('')
 const form = reactive({ q: '', enabled: '', source: '', tag: '', family: '', port: '', scope: '',
-  max_latency: '', min_speed: '', min_success: '', max_jitter: '', min_score: '', min_quality_score: '', recommended: false, sort: 'recent', ascending: false })
+  max_latency: '', region_latency_limits: '', per_region_limit: '', relay_mode: '',
+  min_speed: '', min_success: '', max_jitter: '', min_score: '', min_quality_score: '', recommended: false, sort: 'recent', ascending: false })
 const choiceKeys = ['protocol', 'status', 'country', 'ip_type'] as const
 const choices = reactive({ protocol: [] as string[], status: [] as string[], country: [] as string[], ip_type: [] as string[] })
 for (const key of choiceKeys) {
@@ -47,9 +52,9 @@ if (typeof props.preset.min_quality_score === 'string') {
   form.min_quality_score = props.preset.min_quality_score; form.sort = 'quality'; advanced.value = true
 }
 const applied = ref<Filters>(makeFilters())
-const advancedKeys = ['enabled', 'source', 'tag', 'family', 'port', 'scope', 'max_latency', 'min_speed',
+const advancedKeys = ['enabled', 'source', 'tag', 'family', 'port', 'scope', 'max_latency', 'region_latency_limits', 'per_region_limit', 'min_speed',
   'min_success', 'max_jitter', 'min_score', 'min_quality_score', 'recommended', 'ascending'] as const
-const presetKeys = [...advancedKeys, 'q', 'sort'] as const
+const presetKeys = [...advancedKeys, 'q', 'sort', 'relay_mode'] as const
 const hasFilter = computed(() => Object.keys(applied.value).some(key => !['workspace', 'sort', 'ascending'].includes(key)))
 const retainPreview = ref<RetainPreview>()
 const rowGroups = computed(() => {
@@ -70,8 +75,8 @@ const isTurn = (protocol: unknown) => ['turn', 'turns', 'stun'].includes(String(
 const visibleProtocols = protocols.filter(protocol => props.workspace === 'all' ||
   (props.workspace === 'cdn' ? protocol === 'cdn' : props.workspace === 'turn' ? isTurn(protocol) : protocol !== 'cdn' && !isTurn(protocol)))
 const regionOptions = computed(() => {
-  const counts = new Map(regions.value.map(row => [row.country ?? 'unknown', row.count]))
-  const values = new Set([...counts.keys(), ...choices.country])
+  const counts = new Map((filteredRegions.value ?? regions.value).map(row => [countryFilterKey(row.country), row.count]))
+  const values = new Set([...regions.value.map(row => countryFilterKey(row.country)), ...counts.keys(), ...choices.country])
   return [...values].map(value => ({ value, label: countryLabel(value === 'unknown' ? null : value) + '（' + (counts.get(value) ?? 0) + '）' }))
 })
 const statuses = ['untested', 'passed', 'partial', 'failed', 'unsupported']
@@ -102,6 +107,8 @@ function makeFilters(): Filters {
   const filters: Filters = { workspace: props.workspace, sort, ascending }
   for (const [key, value] of Object.entries(fields)) {
     const text = String(value).trim()
+    if (key === 'relay_mode' && props.workspace !== 'turn') continue
+    if (['region_latency_limits', 'per_region_limit'].includes(key) && !['cdn', 'all'].includes(props.workspace)) continue
     if (text) filters[key] = text
   }
   for (const key of choiceKeys) if (choices[key].length) filters[key] = [...choices[key]]
@@ -114,10 +121,11 @@ async function load() {
   loading.value = true
   const params = filterParams({ ...applied.value, limit: pageSize, offset: (page.value - 1) * pageSize })
   try {
-    const data = await request<{ items: NetworkNode[]; total: number }>('/api/nodes?' + params)
+    const data = await request<{ items: NetworkNode[]; total: number; regions?: RegionCount[] }>('/api/nodes?' + params)
     if (requestId !== version) return
     rows.value = data.items
     total.value = data.total
+    filteredRegions.value = data.regions
     if (page.value > pages.value) page.value = pages.value
   } catch (e) { if (requestId === version) error.value = errorMessage(e) }
   finally { if (requestId === version) loading.value = false }
@@ -152,7 +160,7 @@ function presetFilters() {
     (key !== 'ascending' || current[key]) && (key !== 'sort' || current[key] !== 'recent')).map(key => [key, current[key]!]))
 }
 watch(presetFilters, async filters => {
-  if (props.workspace !== 'turn' || restoringPreset.value || !filterForm.value?.checkValidity()) return
+  if (!['cdn', 'turn'].includes(props.workspace) || restoringPreset.value || !filterForm.value?.checkValidity()) return
   presetError.value = ''
   try { await writeFilterPreset(presetPath, { filters }) }
   catch (e) { presetError.value = errorMessage(e) }
@@ -275,6 +283,7 @@ onMounted(async () => {
         <FilterChoices v-model="choices.status" label="检测状态" :options="statuses.map(value => ({ value, label: stateLabel(value) }))" />
         <FilterChoices v-model="choices.country" label="地区" :options="regionOptions" />
         <FilterChoices v-model="choices.ip_type" label="IP 类型" :options="Object.entries(ipTypes).map(([value, label]) => ({ value, label }))" />
+        <label v-if="workspace === 'turn'"><span class="sr-only">验证模式</span><select v-model="form.relay_mode"><option value="">所有中继验证模式</option><option v-for="(label, mode) in relayModeFilters" :key="mode" :value="mode">{{ label }}</option></select></label>
         <label><span class="sr-only">排序</span><select v-model="form.sort"><option value="recent">最近导入</option><option value="region">按地区分类</option><option value="name">名称</option><option value="latency">延迟</option><option value="speed">速度</option><option value="score">测速评分</option><option value="quality">IP 风险参考分</option><option value="success">成功率</option><option value="jitter">抖动</option></select></label>
         <button type="button" class="button quiet" :aria-expanded="advanced" @click="advanced = !advanced"><ListFilter :size="16" aria-hidden="true" /> 高级筛选</button>
         <button type="submit" class="button">应用筛选</button>
@@ -289,6 +298,10 @@ onMounted(async () => {
         <label class="field">最低测速评分<input v-model="form.min_score" type="number" min="0" max="100" step="any" /></label>
         <label class="field">最低 IP 风险参考分<input v-model="form.min_quality_score" type="number" min="0" max="100" step="any" /></label>
         <label class="field">最大延迟（ms）<input v-model="form.max_latency" type="number" min="0" step="any" /></label>
+        <template v-if="workspace === 'cdn' || workspace === 'all'">
+          <label class="field">每地区择优数量<input v-model="form.per_region_limit" type="number" min="0" step="1" placeholder="不限" /></label>
+          <RegionLatencyInput v-model="form.region_latency_limits" />
+        </template>
         <label v-if="workspace === 'cdn' || workspace === 'all'" class="field">最低下载速度（Mbps）<input v-model="form.min_speed" type="number" min="0" step="any" /></label>
         <label class="field">最低成功率（%）<input v-model="form.min_success" type="number" min="0" max="100" step="any" /></label>
         <label class="field">最大抖动（ms）<input v-model="form.max_jitter" type="number" min="0" step="any" /></label>
@@ -319,7 +332,10 @@ onMounted(async () => {
           </button>
           <small v-if="row.tags.length" class="muted block">{{ row.tags.join(' · ') }}</small></td>
         <td>{{ protocolLabel(row.protocol) }}<small class="muted block">{{ row.transport.toUpperCase() }}</small></td>
-        <td><span class="state-chip" :data-state="row.enabled ? row.status : 'untested'">{{ row.enabled ? stateLabel(row.status) : '已停用' }}</span><small v-if="row.level" class="muted block">{{ detectionLevels[row.level as DetectionLevel] ?? 'HTTP 测速' }}</small></td>
+        <td><span class="state-chip" :data-state="row.enabled ? row.status : 'untested'">{{ row.enabled ? relayStatusLabel(row.status, row.relay_error) : '已停用' }}</span>
+          <small v-if="row.level" class="muted block">{{ detectionLevelLabel(row.level, row.relay_mode) }}</small>
+          <RelayCapabilities v-if="row.protocol === 'turn' || row.protocol === 'turns'" :capabilities="row.relay_capabilities" />
+        </td>
         <td>{{ metric(row.latency, ' ms') }}</td><td v-if="workspace === 'cdn' || workspace === 'all'">{{ metric(row.speed, ' Mbps') }}</td>
         <td>{{ locationLabel(row.location) }}<small class="muted block">{{ row.location?.colo ? '实测边缘 · ' : '' }}{{ ipTypeLabel(row.ip_type) }}</small><small v-if="row.quality_score != null" class="muted block">风险参考分 {{ metric(row.quality_score) }}</small></td><td>{{ dateLabel(row.tested) }}</td>
         <td><div class="toolbar"><button type="button" class="button quiet" :aria-label="'查看 ' + row.name + ' 详情'" @click="detail = row.id">详情</button>
@@ -344,7 +360,7 @@ onMounted(async () => {
       <template v-if="modal === 'detect'">
         <label v-if="allowedSpeedGroups.length > 1" class="field">测试项目<select v-model="detection.group"><option v-for="group in allowedSpeedGroups" :key="group" :value="group">{{ detectionGroups[group] }}</option></select></label>
         <label class="field">测速方式<select v-model="detection.fast"><option :value="true">快速测速（单次采样）</option><option :value="false">按设置测速</option></select></label>
-        <p v-if="detection.group === 'turn_relay'" class="muted">中继测试使用设置中保存的 STUN 服务或 UDP 原样回显端点。</p>
+        <p v-if="detection.group === 'turn_relay'" class="muted">中继测试使用「设置 → 检测目标」中保存的验证方式和目标。</p>
         <p v-else-if="!singleTarget" class="muted">只测试已启用且支持所选项目的节点。</p>
       </template>
       <label v-else class="check"><input v-model="detection.onlyExpired" type="checkbox" /> 仅更新过期或缺少的结果</label>

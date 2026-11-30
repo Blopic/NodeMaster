@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import Modal from './Modal.vue'
-import { dateLabel, detectionLevels, diagnosticLabel, endpoint, errorMessage, ipTypeLabel, locationLabel, metric, protocolLabel, qualityProviderLabel, request, send, stateLabel,
+import RelayCapabilities from './RelayCapabilities.vue'
+import { dateLabel, detectionLevelLabel, detectionLevels, diagnosticLabel, endpoint, errorMessage, ipTypeLabel, locationLabel, metric, protocolLabel, qualityProviderLabel, relayStatusLabel, request, send, stateLabel,
   type DetectionLevel, type NodeDetail, type QualityCheck, type QualityProfile } from '../api'
 
 const props = defineProps<{ id: number }>()
@@ -25,7 +26,7 @@ const labels: Record<string, string> = {
   dns_ms: 'DNS 解析（ms）', tcp_ms: 'TCP 建连（ms）', tls_ms: 'TLS 握手（ms）', ttfb_ms: '首字节（ms）',
   http_ms: 'HTTP 请求（ms）', protocol_ms: '协议响应（ms）', allocate_ms: 'Allocate（ms）', relay_ms: '中继验证（ms）',
   http_status: 'HTTP 状态码', download_bytes: '已下载字节数', speed_mbps: '下载速度（Mbps）',
-  cdn_colo: 'Cloudflare 边缘机房',
+  cdn_colo: 'Cloudflare 边缘机房', relay_exit_ip: '中继出口对外 IP', relay_exit_matches_entry: '中继出口与入口 IP 一致',
   error: '失败原因', binding_error: 'Binding 失败原因', turn_error: 'TURN 错误码', channel_error: '通道绑定错误码',
   country: '国家或地区', region: '省区', city: '城市', asn: 'ASN', isp: 'ISP', organization: '组织',
   network_type: '网络属性', abuse_risk: '滥用风险', total_reports: '报告次数', datacenter: '数据中心',
@@ -93,7 +94,7 @@ onMounted(() => void load())
     <p v-if="error" class="error-text" role="alert">{{ error }}</p>
     <p v-if="loading" class="empty-state" role="status">正在读取节点详情…</p>
     <div v-if="node" class="stack detail-stack">
-      <div class="toolbar"><span class="state-chip" :data-state="node.status">{{ stateLabel(node.status) }}</span><span>{{ protocolLabel(node.protocol) }} / {{ node.transport.toUpperCase() }}</span><code>{{ endpoint(node.host, node.port) }}</code></div>
+      <div class="toolbar"><span class="state-chip" :data-state="node.status">{{ relayStatusLabel(node.status, node.relay_error) }}</span><span>{{ protocolLabel(node.protocol) }} / {{ node.transport.toUpperCase() }}</span><code>{{ endpoint(node.host, node.port) }}</code><RelayCapabilities v-if="node.protocol === 'turn' || node.protocol === 'turns'" :capabilities="node.relay_capabilities" /></div>
       <div class="segmented" aria-label="详情类别">
         <button type="button" :aria-pressed="tab === 'result'" @click="tab = 'result'">检测结果</button>
         <button type="button" :aria-pressed="tab === 'history'" @click="tab = 'history'">历史</button>
@@ -102,14 +103,14 @@ onMounted(() => void load())
       <section v-if="tab === 'result'" class="stack">
         <p v-if="!latest" class="muted">暂无测速结果。可在节点列表点击「测速」。</p>
         <template v-else>
-          <p>{{ dateLabel(latest.tested) }} · {{ levelLabel(latest.level) }}</p>
+          <p>{{ dateLabel(latest.tested) }} · {{ detectionLevelLabel(latest.level, latest.data.target?.relay_mode) }}</p>
           <dl class="details-grid">
             <div><dt>延迟</dt><dd>{{ metric(latest.latency, ' ms') }}</dd></div>
             <div v-if="node.protocol === 'cdn'"><dt>下载速度</dt><dd>{{ metric(latest.speed, ' Mbps') }}</dd></div>
             <div><dt>成功率</dt><dd>{{ metric(latest.success_rate, '%') }}</dd></div>
             <div><dt>评分</dt><dd>{{ metric(latest.score) }}</dd></div>
             <template v-if="latestSample">
-              <div v-for="key in ['http_status', 'cdn_colo', 'allocate_ok', 'relay_ok', 'resolved_ip', 'error', 'binding_error']" v-show="latestSample[key] != null" :key="key"><dt>{{ labels[key] }}</dt><dd>{{ valueLabel(latestSample[key]) }}</dd></div>
+              <div v-for="key in ['http_status', 'cdn_colo', 'allocate_ok', 'relay_ok', 'relay_exit_ip', 'relay_exit_matches_entry', 'resolved_ip', 'error', 'binding_error']" v-show="latestSample[key] != null" :key="key"><dt>{{ labels[key] }}</dt><dd>{{ valueLabel(latestSample[key]) }}</dd></div>
             </template>
           </dl>
         </template>

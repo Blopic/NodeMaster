@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { Save, Shield, Route } from 'lucide-vue-next'
-import { diagnosticLabel, errorMessage, metric, recommendationLabels, request, send, type RecommendationWeights } from '../api'
+import { diagnosticLabel, errorMessage, metric, recommendationLabels, relayModes, request, send, type RecommendationWeights, type RelayMode } from '../api'
 
 type Section = 'cdn' | 'execution' | 'ranking' | 'quality'
 type Numeric = { key: string; label: string; min: number; max: number; step?: number }
@@ -34,7 +34,18 @@ const qualityOptions: Numeric[] = [
 ]
 const weights = { latency: '延迟权重', speed: '下载权重', success: '成功率权重', jitter: '抖动权重' }
 type Provider = 'ipinfo' | 'abuseipdb' | 'ipapi'
-type Settings = Record<string, string | number | boolean> & { weights: Record<keyof typeof weights, number>; recommendation_weights: RecommendationWeights }
+type Settings = Record<string, string | number | boolean> & {
+  weights: Record<keyof typeof weights, number>
+  recommendation_weights: RecommendationWeights
+  relay_mode: RelayMode
+  relay_host: string
+  relay_port: number
+  relay_echo_timeout: number
+  relay_tcp_host: string
+  relay_tcp_port: number
+  relay_tcp_probe: 'auto' | 'http' | 'tls' | 'http_ip'
+  relay_tcp_path: string
+}
 type SettingsResponse = Omit<Settings, 'provider_keys'> & { provider_keys: Record<Provider, boolean> }
 type ExitResult = { ip: string; family: number; latency_ms: number }
 const tab = ref<Section>(location.hash === '#settings-ranking' ? 'ranking' : 'cdn')
@@ -52,16 +63,29 @@ const exitError = ref('')
 const directExit = ref<ExitResult>()
 const proxyExit = ref<ExitResult>()
 const providers = { ipinfo: 'IPinfo', abuseipdb: 'AbuseIPDB', ipapi: 'ipapi.is（可选）' }
-const echoBusy = ref(false)
-const echoMessage = ref('')
-const savedEcho = ref<{ host: string; port: number; timeout: number; mode: string }>()
+const targetBusy = ref(false)
+const targetMessage = ref('')
+const savedTarget = ref('')
+const target = computed(() => targetSettings(settings.value))
+const canCheckTarget = computed(() => Boolean(target.value?.host) && JSON.stringify(target.value) === savedTarget.value)
+
+function targetSettings(options?: Settings) {
+  if (!options) return
+  const mode = options.relay_mode
+  if (mode === 'tcp') {
+    return { mode, host: options.relay_tcp_host, port: options.relay_tcp_port, probe: options.relay_tcp_probe,
+      path: options.relay_tcp_path, connect: options.connect_timeout, timeout: options.relay_echo_timeout }
+  }
+  return { mode, host: options.relay_host, port: options.relay_port, timeout: options.relay_echo_timeout }
+}
+watch(target, () => { targetMessage.value = '' })
 
 function receive(value: SettingsResponse) {
   const { provider_keys, ...options } = value
   configured.value = provider_keys
   settings.value = options as Settings
-  savedEcho.value = { host: String(options.relay_host), port: Number(options.relay_port), timeout: Number(options.relay_echo_timeout), mode: String(options.relay_mode) }
-  echoMessage.value = ''
+  savedTarget.value = JSON.stringify(targetSettings(settings.value))
+  targetMessage.value = ''
 }
 async function load() {
   error.value = ''
@@ -96,14 +120,25 @@ async function checkExit(kind: 'direct' | 'proxy') {
   } catch (e) { exitError.value = errorMessage(e) }
   finally { exitBusy.value = false }
 }
-async function checkEcho() {
-  echoBusy.value = true; echoMessage.value = ''
+async function checkTarget() {
+  if (!canCheckTarget.value || targetBusy.value) return
+  const checked = target.value
+  const checkedKey = JSON.stringify(checked)
+  targetBusy.value = true
+  targetMessage.value = ''
   try {
-    const result = await send<{ status: string; latency_ms?: number }>('/api/turn/echo-check')
-    echoMessage.value = result.status === 'passed' ?
-      (savedEcho.value?.mode === 'stun' ? '本机收到 STUN 响应 · ' : '本机收到 UDP 原样回显 · ') + metric(result.latency_ms, ' ms') : diagnosticLabel(result.status)
-  } catch (e) { echoMessage.value = errorMessage(e) }
-  finally { echoBusy.value = false }
+    const result = await send<{ status: string; latency_ms?: number; tcp_reachable?: boolean }>('/api/turn/echo-check')
+    if (checkedKey !== JSON.stringify(target.value)) return
+    if (result.status === 'passed' && checked) {
+      const messages = { echo: '本机收到 UDP 原样回显', stun: '本机收到 STUN 响应', tcp: '本机收到有效 TCP 目标响应' }
+      targetMessage.value = messages[checked.mode] + ' · ' + metric(result.latency_ms, ' ms')
+    } else if (checked?.mode === 'echo' && result.tcp_reachable) {
+      targetMessage.value = '该端口 TCP 可连但未返回 UDP 原样回显，可能是仅支持 TCP 的反代或业务端口。若需验证通过 TURN 访问此端口，请切换为「TCP 中继 (RFC 6062)」。'
+    } else {
+      targetMessage.value = diagnosticLabel(result.status)
+    }
+  } catch (e) { if (checkedKey === JSON.stringify(target.value)) targetMessage.value = errorMessage(e) }
+  finally { targetBusy.value = false }
 }
 function useStunTarget() {
   if (!settings.value) return
@@ -111,7 +146,14 @@ function useStunTarget() {
   settings.value.relay_host = 'stun.cloudflare.com'
   settings.value.relay_port = 3478
   settings.value.relay_echo_timeout = Math.max(Number(settings.value.relay_echo_timeout), 3)
-  echoMessage.value = ''
+}
+function useTcpTarget(host: string) {
+  if (!settings.value) return
+  settings.value.relay_mode = 'tcp'
+  settings.value.relay_tcp_host = host
+  settings.value.relay_tcp_port = 80
+  settings.value.relay_tcp_probe = 'http'
+  settings.value.relay_tcp_path = '/'
 }
 onMounted(load)
 </script>
@@ -135,13 +177,34 @@ onMounted(load)
             <label class="field span-2">请求路径<input v-model="settings.cdn_path" maxlength="1500" required /></label>
           </div>
         </div>
-        <div class="settings-block"><h3>TURN 中继验证</h3><p class="muted">选择 STUN 服务，或填写可从 TURN 服务器访问的 UDP 原样回显端点。保存后可先从本机验证目标。</p>
+        <div class="settings-block"><h3>TURN 中继验证</h3>
+          <p v-if="settings.relay_mode === 'echo'" class="muted">请填写会原样回复 UDP 数据的公网靶机 IP。仅开放 TCP 或 HTTPS 的 CDN 优选 IP、反代 IP 不适用。没有 UDP 回显靶机时，可切换到 Cloudflare STUN。</p>
+          <p v-else-if="settings.relay_mode === 'tcp'" class="muted">通过 TURN 的 TCP 数据连接验证 HTTP 响应或 TLS 握手。可填写可从 TURN 服务器访问的域名或 IP。</p>
+          <p v-else class="muted">请填写可从 TURN 服务器访问的 STUN 服务。</p>
           <div class="form-grid">
-            <label class="field">验证方式<select v-model="settings.relay_mode"><option value="echo">UDP 原样回显</option><option value="stun">STUN Binding 响应</option></select></label>
-            <label class="field">{{ settings.relay_mode === 'stun' ? 'STUN 域名或 IP' : 'UDP 回显 IP' }}<input v-model="settings.relay_host" spellcheck="false" /></label>
-            <label class="field">{{ settings.relay_mode === 'stun' ? 'STUN 端口' : 'UDP 回显端口' }}<input v-model.number="settings.relay_port" type="number" min="1" max="65535" required /></label>
-            <label class="field">响应等待上限（秒）<input v-model.number="settings.relay_echo_timeout" type="number" min="0.05" max="15" step="0.05" required /></label></div>
-          <div class="toolbar"><button type="button" class="button" :disabled="echoBusy || busy" @click="useStunTarget">使用 Cloudflare STUN</button><button type="button" class="button" :disabled="echoBusy || busy || !savedEcho?.host || settings.relay_host !== savedEcho.host || settings.relay_port !== savedEcho.port || settings.relay_echo_timeout !== savedEcho.timeout || settings.relay_mode !== savedEcho.mode" @click="checkEcho">{{ echoBusy ? '正在验证…' : '从本机验证目标' }}</button><span v-if="echoMessage" role="status">{{ echoMessage }}</span></div>
+            <label class="field">验证方式<select v-model="settings.relay_mode"><option v-for="(label, mode) in relayModes" :key="mode" :value="mode">{{ label }}</option></select></label>
+            <template v-if="settings.relay_mode === 'tcp'">
+              <label class="field">TCP 目标域名或 IP<input v-model.trim="settings.relay_tcp_host" spellcheck="false" required /></label>
+              <label class="field">TCP 目标端口<input v-model.number="settings.relay_tcp_port" type="number" min="1" max="65535" required /></label>
+              <label class="field">TCP 探测类型<select v-model="settings.relay_tcp_probe"><option value="auto">自动（按端口选择 HTTP / TLS）</option><option value="http">HTTP HEAD</option><option value="tls">TLS 握手</option><option value="http_ip">HTTP GET · 回显出口 IP</option></select></label>
+              <label v-if="settings.relay_tcp_probe !== 'tls'" class="field span-2">TCP 目标 HTTP 路径<input v-model="settings.relay_tcp_path" spellcheck="false" maxlength="1500" required /></label>
+            </template>
+            <template v-else>
+              <label class="field">{{ settings.relay_mode === 'stun' ? 'STUN 域名或 IP' : 'UDP 回显 IP' }}<input v-model.trim="settings.relay_host" spellcheck="false" /></label>
+              <label class="field">{{ settings.relay_mode === 'stun' ? 'STUN 端口' : 'UDP 回显端口' }}<input v-model.number="settings.relay_port" type="number" min="1" max="65535" required /></label>
+            </template>
+            <label class="field">目标响应超时（秒）<input v-model.number="settings.relay_echo_timeout" type="number" min="0.05" max="15" step="0.05" required /></label>
+          </div>
+          <div class="toolbar">
+            <template v-if="settings.relay_mode === 'tcp'">
+              <button type="button" class="button" :disabled="targetBusy || busy" @click="useTcpTarget('cp.cloudflare.com')">使用 cp.cloudflare.com:80</button>
+              <button type="button" class="button" :disabled="targetBusy || busy" @click="useTcpTarget('1.1.1.1')">使用 1.1.1.1:80</button>
+            </template>
+            <button v-else type="button" class="button" :disabled="targetBusy || busy" @click="useStunTarget">使用 Cloudflare STUN</button>
+            <button type="button" class="button" :disabled="targetBusy || busy || !canCheckTarget" @click="checkTarget">{{ targetBusy ? '正在验证…' : '从本机验证目标' }}</button>
+            <small v-if="!canCheckTarget && target?.host" class="muted">保存设置后可验证目标。</small>
+          </div>
+          <p v-if="targetMessage" role="status">{{ targetMessage }}</p>
         </div>
       </template>
       <template v-else-if="tab === 'execution'">
@@ -163,6 +226,8 @@ onMounted(load)
       </template>
       <template v-else>
         <div class="settings-block"><h3><Shield :size="17" aria-hidden="true" /> 查询服务</h3><p class="muted">公网 IP 会发送给已启用的查询服务。已保存的密钥不会回显。</p>
+          <label class="check"><input v-model="settings.quality_cdn_third_party_enabled" type="checkbox" /> CDN 优选节点测速时查询第三方 IP 质量</label>
+          <p class="muted">关闭后，CDN 测速通过响应头和基础地区数据识别边缘位置。可在节点详情手动查询 IP 质量。</p>
           <div class="toolbar">
             <label class="check"><input v-model="settings.quality_dbip_enabled" type="checkbox" /> DB-IP（地区，无需密钥）</label>
             <label class="check"><input v-model="settings.quality_ipapi_enabled" type="checkbox" /> ipapi.is</label>

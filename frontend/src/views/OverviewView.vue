@@ -4,7 +4,9 @@ import { Activity, ArrowDownToLine, ArrowRight, ChevronLeft, ChevronRight, Circl
 import FilterChoices from '../components/FilterChoices.vue'
 import ExportDialog from '../components/ExportDialog.vue'
 import NodeDetail from '../components/NodeDetail.vue'
-import { copyText, copyableAddress, countryFilterKey, countryLabel, dateLabel, detectionLevels, errorMessage, filterParams, ipTypeLabel, ipTypes, isActive, locationLabel, metric, readFilterPreset, recommendationLabels, request, stateLabel, taskKinds, writeFilterPreset, type DetectionLevel, type Filters, type NetworkNode, type RecommendationWeights, type SuggestionGroup, type SuggestionMode, type Summary, type Task } from '../api'
+import RegionLatencyInput from '../components/RegionLatencyInput.vue'
+import RelayCapabilities from '../components/RelayCapabilities.vue'
+import { copyText, copyableAddress, countryFilterKey, countryLabel, dateLabel, detectionLevelLabel, detectionLevels, errorMessage, filterParams, ipTypeLabel, ipTypes, isActive, locationLabel, metric, readFilterPreset, recommendationLabels, relayModeFilters, request, stateLabel, taskKinds, writeFilterPreset, type DetectionLevel, type Filters, type NetworkNode, type RecommendationWeights, type SuggestionGroup, type SuggestionMode, type Summary, type Task } from '../api'
 
 const emit = defineEmits<{ nodes: [filters?: Record<string, string | boolean>]; task: [id: number]; import: [] }>()
 const stats = ref<Summary>()
@@ -21,7 +23,7 @@ const restoringPresets = ref(true)
 const newPreset = () => ({
   mode: 'combined' as SuggestionMode,
   filters: { country: [] as string[], ip_type: [] as string[], max_latency: '', min_speed: '',
-    min_success: '', min_quality_score: '', per_region_limit: '' },
+    min_success: '', min_quality_score: '', per_region_limit: '', region_latency_limits: '', relay_mode: '' },
 })
 const presets = reactive({ cdn: newPreset(), turn: newPreset(), turn_server: newPreset() })
 const groups = Object.keys(presets) as SuggestionGroup[]
@@ -158,7 +160,7 @@ async function restorePreset(current: SuggestionGroup) {
     const choices = Array.isArray(value) ? value : typeof value === 'string' ? [value] : []
     fields[key] = key === 'country' ? [...new Set(choices.map(countryFilterKey))] : choices
   }
-  for (const key of ['max_latency', 'min_speed', 'min_success', 'min_quality_score', 'per_region_limit'] as const) {
+  for (const key of ['max_latency', 'min_speed', 'min_success', 'min_quality_score', 'per_region_limit', 'region_latency_limits', 'relay_mode'] as const) {
     const value = saved.filters[key]
     if (typeof value === 'number' || typeof value === 'string') fields[key] = String(value)
   }
@@ -211,6 +213,7 @@ onUnmounted(() => window.clearInterval(timer))
         <label class="field">排序方式<select v-model="mode" @change="applyRecommendations"><option value="combined">综合候选推荐</option><option value="overall">基础测速评分</option><option value="latency">最低延迟</option><option value="stability">最高稳定性</option><option value="quality">IP 风险参考分</option></select></label>
         <FilterChoices v-model="filters.country" label="地区" :options="availableRegions" />
         <FilterChoices v-model="filters.ip_type" label="IP 类型" :options="Object.entries(ipTypes).map(([value, label]) => ({ value, label }))" />
+        <label v-if="group !== 'cdn'" class="field">中继验证方式<select v-model="filters.relay_mode"><option value="">所有验证方式</option><option v-for="(label, mode) in relayModeFilters" :key="mode" :value="mode">{{ label }}</option></select></label>
         <button type="submit" class="button primary" :disabled="suggestionBusy">筛选推荐</button>
         <button type="button" class="button" :disabled="suggestionBusy || !suggestions.length" @click="delivery = 'copy'"><Copy :size="15" aria-hidden="true" /> 批量复制</button>
         <button type="button" class="button" :disabled="suggestionBusy || !suggestions.length" @click="delivery = 'download'"><ArrowDownToLine :size="16" aria-hidden="true" /> 批量导出</button>
@@ -218,6 +221,7 @@ onUnmounted(() => window.clearInterval(timer))
       <details><summary>性能门槛与地区择优</summary><div class="form-grid advanced-filters">
         <label class="field">最大延迟（ms）<input v-model="filters.max_latency" type="number" min="0" step="any" /></label>
         <label v-if="group === 'cdn'" class="field">最低下载速度（Mbps）<input v-model="filters.min_speed" type="number" min="0" step="any" /></label>
+        <RegionLatencyInput v-if="group === 'cdn'" v-model="filters.region_latency_limits" />
         <label class="field">最低成功率（%）<input v-model="filters.min_success" type="number" min="0" max="100" step="any" /></label>
         <label class="field">最低 IP 风险参考分<input v-model="filters.min_quality_score" type="number" min="0" max="100" step="any" /></label>
         <label class="field">每地区择优数量<input v-model="filters.per_region_limit" type="number" min="0" step="1" placeholder="不限" />
@@ -232,7 +236,7 @@ onUnmounted(() => window.clearInterval(timer))
     <template v-else-if="suggestions.length">
       <p class="muted" role="status">已显示 {{ suggestions.length }} 个，共 {{ suggestionTotal }} 个符合条件</p>
       <div class="table-wrap"><table class="data-table"><thead><tr><th>排名</th><th>节点</th><th>地区 / IP 类型</th><th>延迟</th><th v-if="applied.group === 'cdn'">下载速度</th><th>成功率</th><th>{{ { combined: '综合分', overall: '测速评分', stability: '稳定性分', latency: '检测等级', quality: 'IP 风险参考分' }[applied.mode] }}</th></tr></thead>
-        <tbody><tr v-for="(row, index) in suggestions" :key="row.id"><td>{{ applied.offset + index + 1 }}</td><td><button type="button" class="text-button" @click="detail = row.id">{{ row.name }}</button><button type="button" class="address-copy mono" title="复制节点地址" :aria-label="'复制 ' + copyableAddress(row)" @click="copyAddress(row)">{{ copyableAddress(row) }}<Copy :size="13" aria-hidden="true" /></button></td><td>{{ row.location ? locationLabel(row.location) : '地区未知' }}<small class="muted block">{{ ipTypeLabel(row.ip_type) }}</small></td><td>{{ metric(row.latency, ' ms') }}</td><td v-if="applied.group === 'cdn'">{{ metric(row.speed, ' Mbps') }}</td><td>{{ metric(row.success_rate, '%') }}</td>
+        <tbody><tr v-for="(row, index) in suggestions" :key="row.id"><td>{{ applied.offset + index + 1 }}</td><td><button type="button" class="text-button" @click="detail = row.id">{{ row.name }}</button><button type="button" class="address-copy mono" title="复制节点地址" :aria-label="'复制 ' + copyableAddress(row)" @click="copyAddress(row)">{{ copyableAddress(row) }}<Copy :size="13" aria-hidden="true" /></button><RelayCapabilities v-if="row.protocol === 'turn' || row.protocol === 'turns'" :capabilities="row.relay_capabilities" /></td><td>{{ row.location ? locationLabel(row.location) : '地区未知' }}<small class="muted block">{{ ipTypeLabel(row.ip_type) }}</small></td><td>{{ metric(row.latency, ' ms') }}</td><td v-if="applied.group === 'cdn'">{{ metric(row.speed, ' Mbps') }}</td><td>{{ metric(row.success_rate, '%') }}</td>
           <td v-if="applied.mode === 'combined'"><strong>{{ metric(row.combined_score) }}</strong><small v-for="([key, label]) in scores" v-show="key !== 'speed' || applied.group === 'cdn'" :key="key" class="muted block">{{ label }} {{ row.recommendation_parts?.[key] == null ? '暂无数据' : metric(row.recommendation_parts[key]) }}</small></td>
           <td v-else>{{ applied.mode === 'latency' ? levelLabel(row.level) : metric(applied.mode === 'quality' ? row.quality_score : applied.mode === 'stability' ? row.combined_score : row.score) }}</td></tr></tbody>
       </table></div>

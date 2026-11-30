@@ -131,14 +131,19 @@ class QualityService:
         self.rate_locks = {p: asyncio.Lock() for p in sources}
         self.keys = {p: store.get_setting(p + "_key", "", secret=True) for p in KEY_PROVIDERS}
 
-    async def check(self, ip: str, *, force: bool = False, turn_type: bool = False) -> dict[str, Any]:
+    async def check(self, ip: str, *, force: bool = False, turn_type: bool = False,
+                    manual: bool = False, cdn_type: bool = False) -> dict[str, Any]:
         if not public_address(ip):
             return {"status": "non_public_ip", "calls": 0}
         ip = ipaddress.ip_address(ip).compressed
-        enabled = {name: self.keys[name] for name in PROVIDERS if self.keys[name]}
-        enabled.update({name: self.keys.get(name, "") for name in PUBLIC_PROVIDERS
-                        if getattr(self.settings, "quality_" + name + "_enabled")})
         settings = self.settings
+        allow_third_party = not cdn_type or turn_type or manual or settings.quality_cdn_third_party_enabled
+        if allow_third_party:
+            enabled = {name: self.keys[name] for name in PROVIDERS if self.keys[name]}
+            enabled.update({name: self.keys.get(name, "") for name in PUBLIC_PROVIDERS
+                            if getattr(self.settings, "quality_" + name + "_enabled")})
+        else:
+            enabled = {"dbip": ""} if settings.quality_dbip_enabled else {}
         type_fallback = turn_type and settings.quality_turn_type_fallback
         if not enabled and not type_fallback:
             return {"status": "no_providers", "calls": 0}
@@ -168,7 +173,8 @@ class QualityService:
         states = {name: state for name, (state, _) in zip(enabled, results, strict=True)}
         calls = sum(count for _, count in results)
         rows = self.store.quality_profile_rows(ip) if calls else rows
-        if settings.quality_dbip_enabled and settings.quality_location_fallback and "ipwhois" not in enabled and not any(map(fresh_location, rows)):
+        if (allow_third_party and settings.quality_dbip_enabled and settings.quality_location_fallback
+                and "ipwhois" not in enabled and not any(map(fresh_location, rows))):
             states["ipwhois"], count = await check_provider("ipwhois", "", for_location=True)
             calls += count
             if count:

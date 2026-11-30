@@ -7,6 +7,8 @@ export type Filters = Record<string, string | number | boolean | string[]>
 export type RecommendationWeights = Record<'stability' | 'speed' | 'latency' | 'quality', number>
 export type SuggestionGroup = 'cdn' | 'turn' | 'turn_server'
 export type SuggestionMode = 'combined' | 'overall' | 'latency' | 'stability' | 'quality'
+export type RelayMode = 'echo' | 'stun' | 'tcp'
+export type RelayCapability = { status: string; mode: RelayMode; error?: string | null; tested?: string | null }
 export type ExportSelection = { filters: Filters | { workspace: NodeWorkspace; ids: number[] } } |
   { recommendation: { group: SuggestionGroup; mode: SuggestionMode; filters: Filters; offset?: number; limit?: number; all_matches?: boolean } } |
   { task_id: number }
@@ -137,6 +139,9 @@ export interface NetworkNode extends Metrics {
   location: Location | null
   database_location: Location | null
   ip_type: string
+  relay_mode?: RelayMode | null
+  relay_error?: string | null
+  relay_capabilities?: Partial<Record<'udp' | 'tcp', RelayCapability>>
 }
 
 export interface DetectionResult extends Metrics {
@@ -195,6 +200,8 @@ export const ipTypeLabel = (value?: string) => ipTypes[value ?? 'unknown'] ?? ip
 export const taskKinds: Record<TaskKind, string> = { detect: '节点检测', refresh: '来源刷新', quality: 'IP 质量查询', workflow: '完整流程', watch: '直链变更检测' }
 export const detectionLevels: Record<DetectionLevel, string> = { quick: '基础连通', standard: 'TURN 服务测试', full: 'TURN 代理中继测试' }
 export const detectionGroups: Record<DetectionGroup, string> = { all: '所有可测速节点', cdn: 'CDN IP 测速', turn: 'TURN / STUN（按等级）', turn_server: 'TURN 服务测试', turn_relay: 'TURN 代理中继测试' }
+export const relayModes: Record<RelayMode, string> = { echo: 'UDP 原样回显', stun: 'STUN Binding 响应', tcp: 'TCP 中继 (RFC 6062)' }
+export const relayModeFilters = { udp: 'UDP 中继（两种验证方式）', ...relayModes }
 export const stateLabel = (value?: string | null) => value ? states[value] ?? value : '—'
 export const qualityProviderLabel = (provider: string) => ({ ipinfo: 'IPinfo', abuseipdb: 'AbuseIPDB',
   ipapi: 'ipapi.is', ipwhois: 'IPWhois', ipquery: 'IPQuery', dbip: 'DB-IP', cloudflare: 'Cloudflare 边缘机房' } as Record<string, string>)[provider] ?? provider
@@ -227,12 +234,36 @@ const diagnosticLabels: Record<string, string> = {
   echo_timeout: '未收到 UDP 原样回显',
   stun_peer_timeout: '未收到中继目标的 STUN 响应',
   relay_peer_unresolved: '中继验证目标未解析到与中继地址同版本的 IP',
+  tcp_relay_unsupported: '不支持 RFC 6062 TCP 中继',
+  tcp_allocate_rejected: 'TURN 服务器拒绝分配 TCP 中继地址',
+  tcp_permission_rejected: 'TURN 服务器拒绝 TCP 目标权限',
+  tcp_connect_rejected: 'TURN 服务器拒绝连接 TCP 中继目标',
+  tcp_peer_unreachable: 'TURN 服务器无法连接 TCP 中继目标',
+  tcp_bind_rejected: 'TURN 服务器拒绝绑定 TCP 数据连接',
+  tcp_relay_probe_timeout: '等待 TCP 中继目标响应超时',
+  tcp_relay_probe_invalid: 'TCP 中继目标未返回有效响应',
+  tcp_relay_peer_tls_certificate: 'TCP 中继目标的 TLS 证书校验失败',
+  proxy_config_invalid: '代理地址配置无效',
+  proxy_connect_failed: '无法连接本机代理',
+  proxy_connect_rejected: '代理拒绝建立到目标的连接',
+  udp_proxy_required: '代理不支持转发 UDP',
+  udp_proxy_failed: '代理无法转发 UDP 数据',
   no_providers: '未配置查询服务', non_public_ip: '非公网 IP', cancelled: '任务已取消',
   no_eligible_nodes: '没有匹配的已启用可测速节点。请检查协议、筛选条件和启用状态。',
   no_public_addresses: '没有可查询的公网 IP。请检查节点地址和域名解析。',
   no_remote_sources: '没有已启用的 HTTPS 直链来源。', no_sources: '没有已启用的来源。', not_remote_source: '不是 HTTPS 直链来源',
 }
 export const diagnosticLabel = (value: string) => diagnosticLabels[value] ?? stateLabel(value)
+export function relayStatusLabel(status: string, error?: string | null) {
+  return status === 'unsupported' && error ? diagnosticLabel(error) : stateLabel(status)
+}
+export function detectionLevelLabel(level: string | null, relayMode?: unknown) {
+  if (level === 'full') {
+    if (relayMode === 'tcp') return relayModes.tcp
+    return relayMode === 'stun' ? 'UDP 中继（STUN）' : 'UDP 中继（原样回显）'
+  }
+  return level ? detectionLevels[level as DetectionLevel] ?? 'HTTP 测速' : '—'
+}
 export const protocolLabel = (value: string) => value === 'cdn' ? 'CDN 候选' : value.toUpperCase()
 export const isActive = (value: Task | string) => ['queued', 'running'].includes(typeof value === 'string' ? value : value.state)
 export const errorMessage = (value: unknown) => value instanceof Error ? value.message : '无法完成请求，请重试。'

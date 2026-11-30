@@ -12,12 +12,15 @@ from functools import lru_cache
 from struct import error as StructError
 from time import perf_counter
 from typing import Any
+from urllib.request import getproxies_environment
 
 import h11
 from aioice import stun, turn
 
 from .config import Settings
 from .nodes import TURN_TYPES, Node, canonical_json, clean_host
+from .probe_proxy import direct_probe, open_probe_stream, open_udp_probe
+from .turn_tcp import probe_tcp_peer, turn_tcp_sample
 
 # These library loggers can include protocol attributes. Use our staged diagnostics instead.
 logging.getLogger("aioice.turn").setLevel(logging.WARNING)
@@ -41,8 +44,11 @@ def scope_for(node: Node, settings: Settings, level: str) -> tuple[str, dict[str
     else:
         spec = {"protocol": node.protocol, "transport": node.transport, "port": node.port, "level": level,
                 "echo": [settings.relay_host, settings.relay_port] if level == "full" and settings.relay_host else None}
-        if level == "full" and settings.relay_mode == "stun":
-            spec["relay_mode"] = "stun"
+        if level == "full":
+            spec["relay_mode"] = settings.relay_mode
+            if settings.relay_mode == "tcp":
+                spec["tcp"] = [settings.relay_tcp_host, settings.relay_tcp_port, settings.relay_tcp_probe,
+                               settings.relay_tcp_path]
     return node.protocol + ":" + hashlib.sha256(canonical_json(spec).encode()).hexdigest()[:20], spec
 
 
@@ -68,8 +74,16 @@ async def cdn_sample(node: Node, settings: Settings, row: dict[str, Any], contex
         row["stage"] = "tcp"
         start = perf_counter()
         async with asyncio.timeout(settings.connect_timeout):
-            reader, writer = await asyncio.open_connection(node.host, node.port, happy_eyeballs_delay=0.25)
-        row.update(tcp_ms=milliseconds(start), endpoint_reachable=True, resolved_ip=writer.get_extra_info("peername")[0])
+            reader, writer = await open_probe_stream(node.host, node.port)
+        resolved = None
+        with suppress(ValueError):
+            resolved = ipaddress.ip_address(node.host).compressed
+        if resolved is None and direct_probe(node.host, node.port, getproxies_environment()):
+            peer = writer.get_extra_info("peername")
+            if peer:
+                with suppress(ValueError):
+                    resolved = ipaddress.ip_address(peer[0]).compressed
+        row.update(tcp_ms=milliseconds(start), endpoint_reachable=True, resolved_ip=resolved)
         if settings.cdn_scheme == "https":
             row["stage"] = "tls"
             start = perf_counter()
@@ -253,7 +267,7 @@ async def check_udp_echo(host: str, port: int, timeout: float, mode: str = "echo
         peer = await relay_peer(host, port, timeout)
         receiver = RelayReceiver(peer, mode)
         async with asyncio.timeout(timeout):
-            transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(lambda: receiver, remote_addr=peer)
+            transport, _ = await open_udp_probe(lambda: receiver, peer)
             transport.sendto(receiver.payload)
             if response := await receiver.received:
                 result = {"status": "passed", "latency_ms": milliseconds(start), "peer_ip": peer[0]}
@@ -268,6 +282,53 @@ async def check_udp_echo(host: str, port: int, timeout: float, mode: str = "echo
     finally:
         if transport is not None:
             transport.close()
+
+
+async def check_relay_target(settings: Settings) -> dict[str, Any]:
+    """Validate the saved local verification target without touching a TURN node."""
+    if settings.relay_mode == "tcp":
+        start = perf_counter()
+        reader = writer = None
+        try:
+            reader, writer = await open_probe_stream(settings.relay_tcp_host, settings.relay_tcp_port)
+            result = await probe_tcp_peer(reader, writer, settings)
+            result.update(status="passed", latency_ms=milliseconds(start))
+            return result
+        except TimeoutError:
+            return {"status": "timeout"}
+        except ssl.SSLCertVerificationError:
+            return {"status": "tls_certificate"}
+        except ssl.SSLError:
+            return {"status": "tls_failed"}
+        except h11.ProtocolError:
+            return {"status": "protocol_error"}
+        except (OSError, ValueError):
+            return {"status": "network_error"}
+        finally:
+            if writer is not None:
+                await close_stream(writer)
+
+    result = await check_udp_echo(settings.relay_host, settings.relay_port,
+                                  settings.relay_echo_timeout, settings.relay_mode)
+    if result.get("status") == "echo_timeout":
+        reader = writer = None
+        try:
+            reader, writer = await open_probe_stream(settings.relay_host, settings.relay_port)
+        except (OSError, TimeoutError):
+            pass
+        else:
+            result["tcp_reachable"] = True
+            writer.close()
+            with suppress(OSError, TimeoutError):
+                await writer.wait_closed()
+    return result
+
+
+async def close_stream(writer: asyncio.StreamWriter) -> None:
+    writer.close()
+    with suppress(OSError, TimeoutError):
+        async with asyncio.timeout(0.3):
+            await writer.wait_closed()
 
 
 async def wait_relay_response(protocol: ObservedTurn, receiver: RelayReceiver, timeout: float,
@@ -303,6 +364,19 @@ async def turn_sample(node: Node, settings: Settings, level: str, row: dict[str,
     ip = address[0]
     row.update(dns_ms=milliseconds(start), resolved_ip=ip, address_family=6 if family == socket.AF_INET6 else 4,
                resolved_addresses=list(dict.fromkeys(item[1][0] for item in choices)), transport=node.transport)
+    if level == "full" and settings.relay_mode == "tcp":
+        target_family = socket.AF_UNSPEC
+        target_addresses = await loop.getaddrinfo(settings.relay_tcp_host, settings.relay_tcp_port,
+                                                  family=target_family, type=socket.SOCK_STREAM)
+        target = target_addresses[attempt % len(target_addresses)][4]
+        target_peer = (target[0], settings.relay_tcp_port)
+        async def connect():
+            reader, writer = await open_probe_stream(ip, node.port)
+            if node.transport == "tls" or node.protocol == "turns":
+                await writer.start_tls(context or default_tls_context(), server_hostname=clean_host(
+                    node.config.get("sni") or node.config.get("servername") or node.host))
+            return reader, writer
+        return await turn_tcp_sample(node, settings, row, (ip, node.port), target_peer, connect, context)
     observed = ObservedUdp if udp else ObservedTcp
     protocol = observed((ip, node.port), node.config.get("username"), node.config.get("password"), 60, 30, observed=row)
     transport = None
@@ -310,7 +384,7 @@ async def turn_sample(node: Node, settings: Settings, level: str, row: dict[str,
     try:
         if udp:
             row["stage"] = "udp"
-            transport, _ = await loop.create_datagram_endpoint(lambda: protocol, remote_addr=(ip, node.port), family=family)
+            transport, _ = await open_udp_probe(lambda: protocol, (ip, node.port), family)
         else:
             row["stage"] = "tcp"
             sock = socket.socket(family, socket.SOCK_STREAM)

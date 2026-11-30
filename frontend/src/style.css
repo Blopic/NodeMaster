@@ -152,6 +152,9 @@ input[type=file] { width: 100%; color: var(--muted); }
 .state-chip[data-state=partial], .state-chip[data-state=queued] { background: #fff1d9; color: #785014; }
 .state-chip[data-state=failed], .state-chip[data-state=interrupted] { background: #fbe9ee; color: #932440; }
 .state-chip[data-state=running] { background: #eae6fc; color: #463397; }
+.relay-capabilities { display: grid; gap: 4px; margin-top: 4px; }
+.relay-capabilities > div { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 6px; }
+.region-latency-field .toolbar { margin: 0; }
 progress { width: min(110px, 80%); vertical-align: middle; }
 
 dialog { color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: 13px; padding: 0; width: min(570px, calc(100% - 26px)); max-height: calc(100% - 28px); box-shadow: 0 24px 86px #18152a40; }

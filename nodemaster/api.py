@@ -25,19 +25,19 @@ from .config import Settings
 from .jobs import TaskManager
 from .network_info import IP_TYPES
 from .nodes import MAX_INPUT, PROTOCOLS, TURN_TYPES, NodeInputError, TEXT_ENDPOINT, endpoint, parse_one, parse_payload, render_export
-from .probes import check_udp_echo, detect
+from .probes import check_relay_target, detect
 from .quality import KEY_PROVIDERS, QualityService, quality_profile
 from .sources import limited_get, normalize_url, pasted_source_url, public_address, public_get, public_host, refresh_source, resolve_public
-from .store import Store
+from .store import Store, parse_region_latency_limits
 
 LOG = logging.getLogger("nodemaster")
 WEB_ROOT = Path(__file__).parent / "static"
 PLAN_ZONE = timezone(timedelta(hours=8))
 FILTER_NUMBERS = {"min_score", "min_quality_score", "max_latency", "min_speed", "min_success", "max_jitter"}
 FILTER_CHOICES = {"protocol": PROTOCOLS, "status": {"untested", "unsupported", "passed", "partial", "failed"},
-                  "country": None, "ip_type": IP_TYPES}
-PRESET_FILTERS = FILTER_NUMBERS | {"q", "protocol", "status", "country", "ip_type", "enabled", "source", "tag", "family", "port", "scope", "sort", "ascending", "recommended"}
-SUGGESTION_FILTERS = {"country", "ip_type", "min_success", "min_quality_score", "max_latency", "min_speed", "per_region_limit"}
+                  "country": None, "ip_type": IP_TYPES, "relay_mode": {"udp", "echo", "stun", "tcp"}}
+PRESET_FILTERS = FILTER_NUMBERS | {"q", "protocol", "status", "country", "ip_type", "enabled", "source", "tag", "family", "port", "scope", "sort", "ascending", "recommended", "region_latency_limits", "per_region_limit", "relay_mode"}
+SUGGESTION_FILTERS = {"country", "ip_type", "min_success", "min_quality_score", "max_latency", "min_speed", "per_region_limit", "region_latency_limits", "relay_mode"}
 Workspace = Literal["cdn", "turn", "other", "all"]
 SuggestionGroup = Literal["cdn", "turn", "turn_server", "all"]
 SuggestionPresetGroup = Literal["cdn", "turn", "turn_server"]
@@ -196,9 +196,18 @@ def check_filters(query: dict[str, Any]) -> dict[str, Any]:
                 values[key] = float(values[key]) if key in FILTER_NUMBERS else int(values[key])
                 if not isfinite(values[key]) or values[key] < 0:
                     raise ValueError
-        for key in ("q", "transport", "tag", "scope", "sort", "group", "workspace"):
+        for key in ("q", "transport", "tag", "scope", "sort", "group", "workspace", "region_latency_limits"):
             if values.get(key) is not None and not isinstance(values[key], str):
                 raise ValueError
+        if values.get("region_latency_limits") is not None:
+            parse_region_latency_limits(values["region_latency_limits"])
+        if values.get("per_region_limit") is not None:
+            limit = values["per_region_limit"]
+            if isinstance(limit, str):
+                limit = int(limit.strip() or 0)
+            if type(limit) is not int or limit < 0:
+                raise ValueError
+            values["per_region_limit"] = limit
         for key, choices in FILTER_CHOICES.items():
             value = values.get(key)
             if value is None:
@@ -272,7 +281,7 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
     store.initialize()
     port = int(os.environ.get("NODEMASTER_PORT", "8765"))
     hostnames = sorted(set(allowed_hosts or ["127.0.0.1", "localhost", "[::1]", f"127.0.0.1:{port}", "testserver"]))
-    http = httpx.AsyncClient(timeout=httpx.Timeout(8), follow_redirects=False, trust_env=False,
+    http = httpx.AsyncClient(timeout=httpx.Timeout(8), follow_redirects=False, trust_env=True,
                              headers={"User-Agent": "NodeMaster/1"}, limits=httpx.Limits(max_connections=16, max_keepalive_connections=0))
     scheduler = AsyncIOScheduler(timezone=PLAN_ZONE)
 
@@ -423,6 +432,9 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
         min_quality_score: float | None = Query(default=None, ge=0, le=100),
         min_speed: float | None = Query(default=None, ge=0), min_success: float | None = Query(default=None, ge=0, le=100),
         max_jitter: float | None = Query(default=None, ge=0), scope: str | None = None,
+        relay_mode: Literal["udp", "echo", "stun", "tcp"] | None = None,
+        region_latency_limits: str | None = Query(default=None, max_length=1000),
+        per_region_limit: str | None = Query(default=None, max_length=32),
         sort: str = "recent", ascending: bool = False,
         limit: int = Query(default=50, ge=1, le=250), offset: int = Query(default=0, ge=0, le=1_000_000)):
         filters = check_filters(locals())
@@ -558,16 +570,16 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
 
     @app.post("/api/ip-quality/{address}")
     async def check_ip_quality(address: str, force: bool = False):
-        return await lookup_quality(address, force=force)
+        return await lookup_quality(address, force=force, manual=True)
 
-    async def lookup_quality(address: str, *, force: bool, turn_type: bool = False):
+    async def lookup_quality(address: str, *, force: bool, turn_type: bool = False, manual: bool = False):
         try:
             parsed = ipaddress.ip_address(address)
         except ValueError as exc:
             raise error(422, "IP 地址无效") from exc
         if not parsed.is_global:
             return {"status": "non_public_ip", "calls": 0, "history": []}
-        result = await quality(parsed.compressed, force=force, turn_type=turn_type)
+        result = await quality(parsed.compressed, force=force, turn_type=turn_type, manual=manual)
         return {**result, "history": store.quality(parsed.compressed)}
 
     @app.post("/api/nodes/{ident}/ip-quality")
@@ -582,7 +594,7 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
                 store.save_quality_address(ident, address)
             except (OSError, TimeoutError, NodeInputError) as exc:
                 raise error(422, "节点域名未解析到可查询的公网 IP") from exc
-        result = await lookup_quality(address, force=force, turn_type=node.protocol in TURN_TYPES)
+        result = await lookup_quality(address, force=force, turn_type=node.protocol in TURN_TYPES, manual=True)
         rows = store.list_nodes({"ids": [ident]}, 1)["items"]
         return {"address": address, **result, **({"ip_type": rows[0]["ip_type"]} if rows else {})}
 
@@ -616,11 +628,14 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
                     max_latency: float | None = Query(default=None, ge=0),
                     min_speed: float | None = Query(default=None, ge=0),
                     per_region_limit: str | None = Query(default=None, max_length=32),
+                    region_latency_limits: str | None = Query(default=None, max_length=1000),
+                    relay_mode: Literal["udp", "echo", "stun", "tcp"] | None = None,
                     limit: int | None = Query(default=None, ge=1, le=500),
                     offset: int = Query(default=0, ge=0, le=1_000_000)):
         filters = {"country": country, "ip_type": ip_type, "min_success": min_success,
                    "min_quality_score": min_quality_score, "max_latency": max_latency, "min_speed": min_speed,
-                   "per_region_limit": per_region_limit}
+                   "per_region_limit": per_region_limit, "region_latency_limits": region_latency_limits,
+                   "relay_mode": relay_mode}
         return ranked_nodes(group, mode, filters, limit, offset)
 
     def ranked_nodes(group: SuggestionGroup, mode: SuggestionMode, filters: dict[str, Any], limit: int | None, offset: int = 0):
@@ -672,9 +687,11 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
     @app.post("/api/turn/echo-check")
     async def turn_echo_check():
         config = settings()
-        if not config.relay_host:
+        if config.relay_mode == "tcp" and not config.relay_tcp_host:
+            return {"status": "tcp_unconfigured"}
+        if config.relay_mode != "tcp" and not config.relay_host:
             return {"status": "echo_unconfigured"}
-        return await check_udp_echo(config.relay_host, config.relay_port, config.relay_echo_timeout, config.relay_mode)
+        return await check_relay_target(config)
 
     @app.post("/api/exit-ip")
     async def exit_ip(request: Request):

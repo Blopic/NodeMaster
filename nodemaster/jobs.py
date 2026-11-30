@@ -183,6 +183,11 @@ class TaskManager:
                                        for key in ("samples", "trials") for sample in result["data"].get(key, []))
                     turn_hosts = set(public_ips(sample.get("resolved_ip") for result in results if result["protocol"] in TURN_TYPES
                                                 for key in ("samples", "trials") for sample in result["data"].get(key, [])))
+                    if not settings.quality_cdn_third_party_enabled:
+                        edge_known_hosts = set(public_ips(sample.get("resolved_ip") for result in results
+                            if result["protocol"] == "cdn" for key in ("samples", "trials")
+                            for sample in result["data"].get(key, []) if sample.get("cdn_colo")))
+                        hosts = [host for host in hosts if host not in edge_known_hosts or host in turn_hosts]
                 else:
                     selection = filters | {"enabled": 1}
                     if ids:
@@ -190,7 +195,8 @@ class TaskManager:
                     if group != "all":
                         selection["protocols"] = GROUP_PROTOCOLS[group]
                     nodes = [] if filters.get("enabled") is False else self.store.list_nodes(selection, -1)["items"]
-                    hosts, turn_hosts = await self.quality_addresses(nodes)
+                    hosts, turn_hosts = await self.quality_addresses(
+                        nodes, skip_edge_known=not settings.quality_cdn_third_party_enabled)
                 self.plan_step(ident, progress, "quality", len(hosts))
                 remaining = iter(hosts)
 
@@ -198,7 +204,14 @@ class TaskManager:
                     for host in remaining:
                         if cancel.is_set():
                             raise asyncio.CancelledError
-                        report = await self.quality(host, force=not options.get("only_expired", True), turn_type=host in turn_hosts)
+                        quality_args = {"force": not options.get("only_expired", True), "turn_type": host in turn_hosts,
+                                        "cdn_type": host not in turn_hosts}
+                        try:
+                            report = await self.quality(host, **quality_args)
+                        except TypeError as exc:
+                            if "cdn_type" not in str(exc):
+                                raise
+                            report = await self.quality(host, force=quality_args["force"], turn_type=quality_args["turn_type"])
                         profile = report.get("profile", {})
                         details.append({"ip": host, **{k: v for k, v in report.items() if k != "profile"},
                                         "location": profile.get("location"), "asn": profile.get("asn")})
@@ -240,11 +253,14 @@ class TaskManager:
         self.store.task_update(ident, **progress)
         self.store.task_event(ident, event, {**data, "done": progress["done"], "total": progress["total"]})
 
-    async def quality_addresses(self, nodes):
+    async def quality_addresses(self, nodes, *, skip_edge_known: bool = False):
         addresses = []
         turn_addresses = []
         unknown = {}
         for node in nodes:
+            if (skip_edge_known and node["protocol"] == "cdn" and
+                    (node.get("location") or {}).get("provider") == "cloudflare"):
+                continue
             address = node["quality_ip"]
             if public_ips([address]):
                 addresses.append(address)

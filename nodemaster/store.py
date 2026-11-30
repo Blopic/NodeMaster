@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -35,6 +36,7 @@ LOCATION_COUNTRY = f"upper(trim(json_extract({NODE_LOCATION},'$.country')))"
 NODE_COUNTRY = f"CASE WHEN {LOCATION_COUNTRY} NOT IN ('','UNKNOWN','未知','地区未知') THEN {LOCATION_COUNTRY} END"
 NODE_IP_TYPE = "COALESCE(nt.type, CASE WHEN r.edge_location IS NOT NULL THEN 'hosting' END, 'unknown')"
 NODE_STATUS = "COALESCE(r.status,CASE WHEN n.protocol IN ('cdn','turn','turns','stun') THEN 'untested' ELSE 'unsupported' END)"
+REGION_LIMIT_RE = re.compile(r"^([A-Za-z]{2})\s*:\s*(\d+(?:\.\d+)?)$")
 
 
 def now() -> str:
@@ -49,6 +51,71 @@ def unpack(row: sqlite3.Row | None, *fields: str) -> dict[str, Any] | None:
         if value.get(field) is not None:
             value[field] = json.loads(value[field])
     return value
+
+
+def parse_region_latency_limits(value: Any) -> dict[str, float]:
+    if value is None or value == "":
+        return {}
+    if not isinstance(value, str):
+        raise ValueError("地区延迟规则格式无效")
+    rules: dict[str, float] = {}
+    for item in re.split(r"[,，;\n\r]+", value):
+        item = item.strip()
+        if not item:
+            continue
+        match = REGION_LIMIT_RE.fullmatch(item)
+        if not match:
+            raise ValueError("地区延迟规则需使用 CC:毫秒，多个规则用逗号分隔")
+        country, raw_limit = match.groups()
+        if country.upper() in rules:
+            raise ValueError("地区延迟规则不能重复")
+        limit = float(raw_limit)
+        if not limit >= 0:
+            raise ValueError("地区延迟上限须为非负数")
+        rules[country.upper()] = limit
+    return rules
+
+
+def _region_key(row: dict[str, Any]) -> str:
+    location = row.get("location") or {}
+    value = str(location.get("country") or "").strip().upper()
+    return value if re.fullmatch(r"[A-Z]{2}", value) else "UNKNOWN"
+
+
+def filter_region_rows(rows: list[dict[str, Any]], filters: dict[str, Any]) -> list[dict[str, Any]]:
+    rules = parse_region_latency_limits(filters.get("region_latency_limits"))
+    per_region = filters.get("per_region_limit")
+    if isinstance(per_region, str):
+        per_region = int(per_region.strip() or 0)
+    if not rules and not per_region:
+        return rows
+    selected: list[dict[str, Any]] = []
+    global_limit = filters.get("max_latency")
+    for row in rows:
+        if row.get("protocol") == "cdn" and rules:
+            country = _region_key(row)
+            if country in rules:
+                latency = row.get("latency")
+                if row.get("status") != "passed" or latency is None or latency > rules[country]:
+                    continue
+            elif global_limit is not None:
+                latency = row.get("latency")
+                if latency is None or latency > global_limit:
+                    continue
+        selected.append(row)
+    if not per_region:
+        return selected
+    by_region: dict[str, list[dict[str, Any]]] = {}
+    for row in selected:
+        if row.get("protocol") == "cdn":
+            by_region.setdefault(_region_key(row), []).append(row)
+    kept = {id(row) for row in selected if row.get("protocol") != "cdn"}
+    for rows_in_region in by_region.values():
+        ranked = sorted(rows_in_region, key=lambda row: (
+            -(row["score"] if row.get("score") is not None else -1),
+            row["latency"] if row.get("latency") is not None else float("inf"), row["id"]))
+        kept.update(id(row) for row in ranked[:per_region])
+    return [row for row in selected if id(row) in kept]
 
 
 class Store:
@@ -200,6 +267,8 @@ class Store:
                 params.append(filters[key])
         for key, column in (("protocol", "n.protocol"), ("status", NODE_STATUS),
                             ("country", f"COALESCE({NODE_COUNTRY},'unknown') COLLATE NOCASE"), ("ip_type", NODE_IP_TYPE)):
+            if key == "status" and filters.get("relay_mode"):
+                continue
             if values := filters.get(key):
                 where.append(f"{column} IN (SELECT value FROM json_each(?))")
                 params.append(canonical_json(values if isinstance(values, list) else [values]))
@@ -237,10 +306,39 @@ class Store:
             ("min_success", "r.success_rate", ">="), ("max_jitter", "r.jitter", "<="), ("scope", "r.scope", "="),
             ("min_quality_score", "q.score", ">="),
         ):
+            if key == "max_latency" and filters.get("region_latency_limits"):
+                continue
             if filters.get(key) is not None:
                 where.append(f"{column}{operator}?")
                 params.append(filters[key])
         return " AND ".join(where), params
+
+    def relay_capabilities(self, node_ids: list[int]) -> dict[int, dict[str, dict[str, Any]]]:
+        if not node_ids:
+            return {}
+        with self.connect() as db:
+            rows = db.execute("""SELECT r.id,r.node_id,r.level,r.status,r.data,r.tested
+                                 FROM results r JOIN tasks t ON t.id=r.task_id
+                                 WHERE t.state='completed' AND r.node_id IN (SELECT value FROM json_each(?))
+                                 ORDER BY r.id DESC""", (canonical_json(node_ids),)).fetchall()
+        result: dict[int, dict[str, dict[str, Any]]] = {}
+        for row in rows:
+            data = json.loads(row["data"])
+            target = data.get("target") or {}
+            mode = target.get("relay_mode")
+            if row["level"] == "full" and mode not in {"echo", "stun", "tcp"}:
+                mode = "echo"
+            if mode not in {"echo", "stun", "tcp"}:
+                continue
+            key = "tcp" if mode == "tcp" else "udp"
+            capabilities = result.setdefault(row["node_id"], {})
+            if key in capabilities:
+                continue
+            samples = data.get("samples") or []
+            error = next((sample.get("error") or sample.get("binding_error") for sample in samples
+                          if sample.get("error") or sample.get("binding_error")), None)
+            capabilities[key] = {"status": row["status"], "mode": mode, "error": error, "tested": row["tested"]}
+        return result
 
     def list_nodes(self, filters: dict[str, Any], limit: int = 50, offset: int = 0, *,
                    result_levels: tuple[str, ...] = (), result_task: int | None = None) -> dict[str, Any]:
@@ -259,11 +357,15 @@ class Store:
                 ORDER BY sample.id DESC LIMIT 1)""")
             params[:0] = [canonical_json(result_levels), result_task, result_task]
         base = f"{joins} WHERE {where}"
+        post_filter = bool(filters.get("region_latency_limits") or filters.get("per_region_limit")
+                           or filters.get("relay_mode"))
         with self.connect() as db:
+            query_limit, query_offset = (-1, 0) if post_filter else (limit, offset)
             count = db.execute("SELECT count(*) " + base, params).fetchone()[0]
             rows = db.execute(f"""SELECT n.id,n.name,n.protocol,n.host,n.port,n.transport,n.notes,n.tags,n.created,n.enabled,
                       {NODE_STATUS} AS status,
                       r.level,r.scope,r.score,r.latency,r.speed,r.success_rate,r.jitter,r.tested,q.score AS quality_score,
+                      json_extract(r.data,'$.target.relay_mode') AS relay_mode,
                       COALESCE(r.endpoint_ip,n.host) AS test_address,
                       COALESCE(n.quality_address,r.endpoint_ip,CASE WHEN instr(n.host, ':')>0 OR
                         (instr(n.host,'.')>0 AND n.host NOT GLOB '*[^0-9.]*') THEN n.host END) AS quality_ip,
@@ -274,8 +376,41 @@ class Store:
                       (SELECT MAX(a.tested) FROM results a JOIN tasks t ON t.id=a.task_id
                        WHERE a.node_id=n.id AND a.status='passed' AND t.state='completed') AS last_available,
                       (SELECT p.ranking FROM recommendations p WHERE p.node_id=n.id AND p.result_id=r.id) AS rank
-                    {base} ORDER BY {order} LIMIT ? OFFSET ?""", (*params, limit, offset))
-            return {"total": count, "items": [unpack(row, "tags", "source_names", "location", "database_location") for row in rows]}
+                    {base} ORDER BY {order} LIMIT ? OFFSET ?""", (*params, query_limit, query_offset))
+            items = [unpack(row, "tags", "source_names", "location", "database_location") for row in rows]
+        capabilities = self.relay_capabilities([row["id"] for row in items])
+        for item in items:
+            item["relay_capabilities"] = capabilities.get(item["id"], {})
+            if not item.get("relay_mode") and item["relay_capabilities"]:
+                latest = next(iter(item["relay_capabilities"].values()))
+                item["relay_mode"] = latest.get("mode")
+        if filters.get("relay_mode"):
+            mode = filters["relay_mode"]
+            def mode_passes(item: dict[str, Any]) -> bool:
+                values = item.get("relay_capabilities") or {}
+                if mode == "udp":
+                    return values.get("udp", {}).get("status") == "passed"
+                key = "tcp" if mode == "tcp" else "udp"
+                return values.get(key, {}).get("status") == "passed" and values.get(key, {}).get("mode") == mode
+            items = [item for item in items if mode_passes(item)]
+        all_items = items
+        if post_filter:
+            items = filter_region_rows(items, filters)
+            all_items = items
+            total = len(items)
+            if limit >= 0:
+                items = items[offset:offset + limit]
+        else:
+            total = count
+        result = {"total": total, "items": items}
+        if filters.get("region_latency_limits") or filters.get("per_region_limit"):
+            counts: dict[str, int] = {}
+            for item in all_items:
+                country = _region_key(item)
+                counts[country] = counts.get(country, 0) + 1
+            result["regions"] = [{"country": None if key == "UNKNOWN" else key, "count": counts[key]}
+                                 for key in sorted(counts)]
+        return result
 
     def node_regions(self, workspace: str | None = None) -> list[dict[str, Any]]:
         where, params = self.filters({"workspace": workspace})
@@ -286,10 +421,8 @@ class Store:
             return [dict(row) for row in rows]
 
     def node_addresses(self, filters: dict[str, Any]) -> list[dict[str, Any]]:
-        where, params = self.filters(filters)
-        with self.connect() as db:
-            rows = db.execute(f"SELECT n.host,n.port,n.protocol,n.transport {NODE_JOINS} WHERE {where} ORDER BY n.id DESC", params)
-            return [dict(row) for row in rows]
+        return [{key: row[key] for key in ("host", "port", "protocol", "transport")}
+                for row in self.list_nodes(filters, -1)["items"]]
 
     def retain_nodes(self, filters: dict[str, Any], token: str | None) -> dict[str, Any]:
         where, params = self.filters(filters)
@@ -298,7 +431,7 @@ class Store:
             if token is None:
                 # Read both sets from the same snapshot.
                 db.execute("BEGIN")
-            kept = [row[0] for row in db.execute(f"SELECT n.id {NODE_JOINS} WHERE {where} ORDER BY n.id", params)]
+            kept = [row["id"] for row in self.list_nodes(filters, -1)["items"]]
             active = [row[0] for row in db.execute(f"SELECT n.id FROM nodes n WHERE {scope} ORDER BY n.id", scope_params)]
             keep_set = set(kept)
             removed = [node_id for node_id in active if node_id not in keep_set]
