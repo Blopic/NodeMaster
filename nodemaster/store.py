@@ -21,7 +21,7 @@ QUALITY_IP = "COALESCE(n.quality_address,r.endpoint_ip,n.host)"
 NODE_JOINS = ("FROM nodes n LEFT JOIN results r ON r.id=n.latest_id "
               f"LEFT JOIN ip_quality_scores q ON q.ip={QUALITY_IP} "
               f"LEFT JOIN ip_network_types nt ON nt.ip={QUALITY_IP}")
-VALID_COUNTRY = "json_type(data,'$.country')='text' AND trim(json_extract(data,'$.country'))<>''"
+VALID_COUNTRY = "json_type(data,'$.country')='text' AND upper(trim(json_extract(data,'$.country'))) GLOB '[A-Z][A-Z]'"
 DATABASE_LOCATION = f"""(SELECT json_object('provider',g.provider,
     'country',upper(trim(json_extract(g.data,'$.country'))), 'region',json_extract(g.data,'$.region'),
     'city',json_extract(g.data,'$.city')) FROM quality_checks g
@@ -31,7 +31,7 @@ DATABASE_LOCATION = f"""(SELECT json_object('provider',g.provider,
     ORDER BY (json_extract(g.data,'$.region') IS NOT NULL)+(json_extract(g.data,'$.city') IS NOT NULL) DESC,
       CASE g.provider WHEN 'dbip' THEN 0 WHEN 'ipinfo' THEN 1 WHEN 'ipapi' THEN 2 WHEN 'ipwhois' THEN 3 ELSE 4 END,
       g.id DESC LIMIT 1)"""
-EDGE_LOCATION = "CASE WHEN r.edge_location IS NOT NULL AND json_type(r.edge_location,'$.country')='text' AND trim(json_extract(r.edge_location,'$.country'))<>'' THEN r.edge_location END"
+EDGE_LOCATION = "CASE WHEN r.edge_location IS NOT NULL AND json_type(r.edge_location,'$.country')='text' AND upper(trim(json_extract(r.edge_location,'$.country'))) NOT IN ('','UNKNOWN','未知','地区未知') THEN r.edge_location END"
 NODE_LOCATION = f"COALESCE({EDGE_LOCATION},{DATABASE_LOCATION},r.edge_location)"
 LOCATION_COUNTRY = f"upper(trim(json_extract({NODE_LOCATION},'$.country')))"
 NODE_COUNTRY = f"CASE WHEN {LOCATION_COUNTRY} NOT IN ('','UNKNOWN','未知','地区未知') THEN {LOCATION_COUNTRY} END"
@@ -166,7 +166,9 @@ class Store:
     @staticmethod
     def _backfill_edge_locations(db: sqlite3.Connection) -> int:
         """Fill country data for old CDN results that only stored a CF-Ray colo."""
-        rows = db.execute("SELECT id,data,edge_location FROM results WHERE edge_location IS NULL OR json_type(edge_location,'$.country') IS NULL").fetchall()
+        rows = db.execute("""SELECT id,data,edge_location FROM results WHERE edge_location IS NULL
+            OR json_type(edge_location,'$.country') IS NOT 'text'
+            OR upper(trim(json_extract(edge_location,'$.country'))) IN ('','UNKNOWN','未知','地区未知')""").fetchall()
         updates = []
         for row in rows:
             try:
@@ -175,9 +177,8 @@ class Store:
                 continue
             samples = [*data.get("samples", []), *data.get("trials", [])]
             observed = next((sample for sample in samples if sample.get("success") and sample.get("cdn_colo")), None)
-            if not observed:
-                continue
-            colo = str(observed["cdn_colo"]).strip().upper()
+            edge = json.loads(row["edge_location"]) if row["edge_location"] else {}
+            colo = str(edge.get("colo") or (observed or {}).get("cdn_colo") or "").strip().upper()
             country, city = EDGE_CITIES.get(colo, (None, None))
             if not country:
                 continue
@@ -651,7 +652,7 @@ class Store:
         endpoint_ip = best["resolved_ip"] if best else next((sample["resolved_ip"] for sample in attempts if sample.get("resolved_ip")), None)
         edge_location = None
         if observed and result.get("status") == "passed" and result.get("level") == "http":
-            colo = observed["cdn_colo"]
+            colo = str(observed["cdn_colo"]).strip().upper()
             country, city = EDGE_CITIES.get(colo, (None, None))
             edge_location = canonical_json({"country": country, "region": None, "city": city,
                                             "provider": "cloudflare", "colo": colo})

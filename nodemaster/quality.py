@@ -21,7 +21,8 @@ FLAG_COST = {"vpn": 15, "proxy": 15, "tor": 30, "relay": 10}
 
 
 def country_code(value: Any) -> str | None:
-    return value.strip().upper() if isinstance(value, str) and value.strip() else None
+    value = value.strip().upper() if isinstance(value, str) else ""
+    return value if len(value) == 2 and value.isascii() and value.isalpha() else None
 
 
 def normalize_quality(provider: str, raw: dict[str, Any]) -> dict[str, Any]:
@@ -186,7 +187,14 @@ class QualityService:
                 rows = self.store.quality_profile_rows(ip)
         succeeded = sum(state in {"passed", "cached"} for state in states.values())
         status = "passed" if succeeded == len(states) else "partial" if succeeded else "failed"
-        return {"status": status, "calls": calls, "providers": states, "profile": quality_profile(rows)}
+        current = {}
+        for row in rows:
+            current.setdefault(row["provider"], row)
+        location_updated = any(states.get(name) == "passed" and row["status"] == "passed"
+                               and bool(country_code(row["data"].get("country")))
+                               for name, row in current.items())
+        return {"status": status, "calls": calls, "providers": states, "profile": quality_profile(rows),
+                "location_updated": location_updated}
 
     async def query(self, ip: str, name: str, key: str, settings: Settings) -> tuple[str, int]:
         data: dict[str, Any] = {}
@@ -231,17 +239,22 @@ class QualityService:
                 candidate = response.json()
                 if not isinstance(candidate, dict):
                     raise ValueError
-                data = normalize_quality(name, candidate)
-                if ipaddress.ip_address(data.get("ip", "")).compressed != ip:
-                    raise ValueError
-                raw = candidate
-                status = "no_location" if name == "dbip" and not data.get("country") else "passed"
+                if name == "dbip" and candidate.get("errorCode") == "OVER_QUERY_LIMIT":
+                    raw = {"errorCode": "OVER_QUERY_LIMIT", "error": "maximum number of queries per day exceeded"}
+                    self.cooldown[name] = monotonic() + 3600
+                    status = "rate_limited"
+                else:
+                    data = normalize_quality(name, candidate)
+                    if ipaddress.ip_address(data.get("ip", "")).compressed != ip:
+                        raise ValueError
+                    raw = candidate
+                    status = "no_location" if name == "dbip" and not data.get("country") else "passed"
         except httpx.HTTPStatusError as exc:
             status = "provider_auth" if exc.response.status_code in {401, 403} else "http_error"
         except (TimeoutError, httpx.TimeoutException):
             status = "timeout"
-        except httpx.HTTPError:
-            status = "network_error"
+        except httpx.HTTPError as exc:
+            status = "tls_failed" if "ssl" in str(exc).lower() or "tls" in str(exc).lower() else "network_error"
         except (ValueError, TypeError, OverflowError):
             status = "invalid_data"
             data = {}

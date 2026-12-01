@@ -127,7 +127,7 @@ async function checkTarget() {
   targetBusy.value = true
   targetMessage.value = ''
   try {
-    const result = await send<{ status: string; latency_ms?: number; tcp_reachable?: boolean }>('/api/turn/echo-check')
+    const result = await send<{ status: string; latency_ms?: number; tcp_reachable?: boolean; peer_ip?: string; peer_dns_source?: string; peer_dns_warning?: string }>('/api/turn/echo-check')
     if (checkedKey !== JSON.stringify(target.value)) return
     if (result.status === 'passed' && checked) {
       const messages = { echo: '本机收到 UDP 原样回显', stun: '本机收到 STUN 响应', tcp: '本机收到有效 TCP 目标响应' }
@@ -137,6 +137,8 @@ async function checkTarget() {
     } else {
       targetMessage.value = diagnosticLabel(result.status)
     }
+    if (result.peer_ip) targetMessage.value += ' · 实际目标 IP：' + result.peer_ip + (result.peer_dns_source === 'doh' ? '（公网 DoH）' : '')
+    if (result.peer_dns_warning) targetMessage.value += ' · ' + diagnosticLabel(result.peer_dns_warning)
   } catch (e) { if (checkedKey === JSON.stringify(target.value)) targetMessage.value = errorMessage(e) }
   finally { targetBusy.value = false }
 }
@@ -198,7 +200,7 @@ onMounted(load)
           <div class="toolbar">
             <template v-if="settings.relay_mode === 'tcp'">
               <button type="button" class="button" :disabled="targetBusy || busy" @click="useTcpTarget('cp.cloudflare.com')">使用 cp.cloudflare.com:80</button>
-              <button type="button" class="button" :disabled="targetBusy || busy" @click="useTcpTarget('1.1.1.1')">使用 1.1.1.1:80</button>
+              <button type="button" class="button" :disabled="targetBusy || busy" @click="useTcpTarget('1.1.1.1')">使用公网 IP 1.1.1.1:80（无需 DNS）</button>
             </template>
             <button v-else type="button" class="button" :disabled="targetBusy || busy" @click="useStunTarget">使用 Cloudflare STUN</button>
             <button type="button" class="button" :disabled="targetBusy || busy || !canCheckTarget" @click="checkTarget">{{ targetBusy ? '正在验证…' : '从本机验证目标' }}</button>

@@ -2,7 +2,7 @@
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import ExportDialog from '../components/ExportDialog.vue'
 import { dateLabel, detectionGroups, detectionLevels, diagnosticLabel, endpoint, isActive, locationLabel, metric, protocolLabel,
-  qualityProviderLabel, request, send, stateLabel, taskKinds,
+  qualityProviderLabel, request, send, stateLabel, taskKinds, tcpStepLabel,
   type DetectionGroup, type DetectionLevel, type Location, type Task, type TaskEvent, type TaskKind } from '../api'
 
 const props = defineProps<{ focusId?: number; revealTask?: boolean }>()
@@ -31,7 +31,8 @@ const number = (value: unknown) => typeof value === 'number' ? value : null
 const phase = (row: Record<string, unknown>) => detectionLevels[row.level as DetectionLevel] ?? 'HTTP 测速'
 const events: Record<string, string> = { progress: '进度', queued: '进入队列', started: '开始', diagnostic: '检测诊断', failed: '失败',
   cancelled: '已取消', finished: '结束', source_refresh: '来源刷新', quality: 'IP 质量', node_error: '节点错误',
-  stage: '进入下一阶段', selection_limit: '已达到本轮处理上限' }
+  stage: '进入下一阶段', selection_limit: '已达到本轮处理上限', tcp_target: 'TCP 实际目标',
+  tcp_step: 'TURN TCP 阶段', tcp_probe: '中继目标响应' }
 const form = reactive({ kind: 'detect' as TaskKind, group: 'all' as DetectionGroup, level: 'standard' as DetectionLevel, only_expired: true, fast: true })
 const stages: Record<string, string> = { detect: '节点测速', turn_relay: 'TURN 分配与 UDP 中继验证', refresh: '读取来源', quality: 'IP 质量查询', ranking: '更新历史对比与推荐' }
 const value = (data: Record<string, unknown>, key: string) => String(data[key] ?? '—')
@@ -61,7 +62,15 @@ function eventSummary(event: TaskEvent) {
     case 'diagnostic': return ['节点 #' + value(d, 'node_id'), state, ...new Set(Array.isArray(d.failures)
       ? d.failures.filter((reason): reason is string => typeof reason === 'string').map(diagnosticLabel) : [])].join(' · ')
     case 'source_refresh': return (d.source_name ?? '来源 #' + value(d, 'source')) + ' · ' + state
-    case 'quality': return value(d, 'ip') + ' · ' + state
+    case 'quality': return [d.ip ?? d.host ?? '—', state, ...Object.entries((d.providers ?? {}) as Record<string, string>).map(
+      ([provider, status]) => qualityProviderLabel(provider) + '：' + diagnosticLabel(status))].join(' · ')
+    case 'tcp_target': return ['节点 #' + value(d, 'node_id'), Array.isArray(d.relay_peer) ? d.relay_peer.join(':') : '',
+      d.peer_dns_source === 'doh' ? '公网 DoH' : 'IP / 系统解析',
+      typeof d.peer_dns_warning === 'string' ? diagnosticLabel(d.peer_dns_warning) : '',
+      typeof d.peer_dns_error === 'string' ? diagnosticLabel(d.peer_dns_error) : ''].filter(Boolean).join(' · ')
+    case 'tcp_step': return '节点 #' + value(d, 'node_id') + ' · ' + tcpStepLabel(d)
+    case 'tcp_probe': return ['节点 #' + value(d, 'node_id'), d.http_status ? 'HTTP ' + d.http_status : '',
+      d.tls_server_hello ? 'TLS ServerHello' : '', typeof d.error === 'string' ? diagnosticLabel(d.error) : ''].filter(Boolean).join(' · ')
     case 'finished': return '已处理 ' + value(d, 'count') + ' 项'
     case 'selection_limit': return '匹配 ' + value(d, 'matched') + ' 项，已处理 ' + value(d, 'processed') + ' 项'
     case 'node_error': return '节点 #' + value(d, 'node_id') + ' 检测异常'
@@ -150,6 +159,10 @@ onUnmounted(() => window.clearInterval(timer))
   <section v-if="detail" id="task-detail" class="panel">
     <div class="toolbar"><h2>任务 #{{ detail.id }} · {{ stateLabel(detail.state) }}</h2><button class="button quiet" @click="closeDetail">关闭详情</button></div>
     <p>{{ detail.done }} / {{ detail.total }} 项已处理 · {{ detail.succeeded }} 项成功 · {{ detail.failed }} 项失败</p>
+    <template v-if="detail.report?.quality_summary">
+      <p>IP 质量：共处理 {{ detail.report.quality_summary.processed }} 个地址，成功更新地区 {{ detail.report.quality_summary.updated }} 个，使用本地缓存 {{ detail.report.quality_summary.cached }} 个，发起查询 {{ detail.report.quality_summary.calls }} 次。</p>
+      <ul v-if="detail.report.quality_summary.warnings.length" class="plain-list error-text" role="status"><li v-for="(warning, index) in detail.report.quality_summary.warnings" :key="index">{{ warning.ip ?? warning.host }} · {{ warning.provider ? qualityProviderLabel(warning.provider) + ' · ' : '' }}{{ diagnosticLabel(warning.status) }}</li></ul>
+    </template>
     <div v-if="relayPassed" class="toolbar">
       <button type="button" class="button" @click="delivery = 'copy'">复制通过的中继</button>
       <button type="button" class="button" @click="delivery = 'download'">导出通过的中继</button>
@@ -193,7 +206,7 @@ onUnmounted(() => window.clearInterval(timer))
     <div v-if="detail.report?.details?.length" class="table-wrap"><table class="data-table"><caption>来源刷新与 IP 质量</caption>
       <thead><tr><th>对象</th><th>结果</th><th>说明</th></tr></thead>
       <tbody><tr v-for="(item, index) in detail.report.details" :key="index">
-        <td>{{ item.source ? (item.source_name ?? '来源 #' + item.source) : item.ip }}<small v-if="item.location" class="muted block">{{ locationLabel(item.location as Location) }}{{ item.asn ? ' · ' + item.asn : '' }}</small></td><td>{{ diagnosticLabel(value(item, 'status')) }}</td>
+        <td>{{ item.source ? (item.source_name ?? '来源 #' + item.source) : item.ip ?? item.host }}<small v-if="item.location" class="muted block">{{ locationLabel(item.location as Location) }}{{ item.asn ? ' · ' + item.asn : '' }}</small></td><td>{{ diagnosticLabel(value(item, 'status')) }}</td>
         <td>{{ reportSummary(item) }}
           <ul v-if="item.providers && typeof item.providers === 'object'" class="plain-list">
             <li v-for="(status, provider) in item.providers" :key="provider">{{ qualityProviderLabel(String(provider)) }} · {{ diagnosticLabel(String(status)) }}</li>

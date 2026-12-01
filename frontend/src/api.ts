@@ -66,7 +66,8 @@ export interface Task {
   done: number
   succeeded: number
   failed: number
-  report: { comparison?: ChangeSummary[]; results?: Record<string, unknown>[]; details?: Record<string, unknown>[]; auto_disabled?: number[]; message?: string; reason?: string } | null
+  report: { comparison?: ChangeSummary[]; results?: Record<string, unknown>[]; details?: Record<string, unknown>[]; auto_disabled?: number[]; message?: string; reason?: string;
+    quality_summary?: { processed: number; updated: number; cached: number; calls: number; warnings: { ip?: string; host?: string; provider?: string; status: string }[] } } | null
   events?: TaskEvent[]
 }
 
@@ -219,7 +220,8 @@ export function countryLabel(country?: string | null) {
 export function locationLabel(location?: Location | null) {
   if (!location) return '—'
   const country = location.country_name || countryLabel(location.country)
-  if (location.colo) return [...new Set([country, location.city ? location.city + '（' + location.colo + '）' : location.colo].filter(Boolean))].join(' · ')
+  if (location.colo) return [location.city && location.city !== country ? country : '',
+    (location.city || country) + ' (' + location.colo + ')'].filter(Boolean).join(' · ')
   return [...new Set([country, location.region, location.city].filter(Boolean))].join(' · ')
 }
 const diagnosticLabels: Record<string, string> = {
@@ -229,6 +231,17 @@ const diagnosticLabels: Record<string, string> = {
   http_error: '查询服务返回错误', invalid_config: '检测配置无效', invalid_source: '来源内容或地址无效',
   source_disabled: '来源已暂停', invalid_data: '查询服务返回的数据无效', provider_auth: '查询服务拒绝认证',
   no_location: '服务未返回地区',
+  relay_peer_non_public: 'TCP 中继目标是非公网地址，已阻止发送给 TURN',
+  relay_peer_dns_failed: '无法解析 TCP 中继目标的真实公网 IP',
+  non_public_dns_answer: '本地 DNS 返回 Fake-IP 或非公网地址，已改用公网 DoH',
+  local_dns_failed: '本地 DNS 解析失败，已改用公网 DoH',
+  dns_timeout: '节点域名解析超时',
+  tcp_peer_dns_timeout: '解析 TCP 中继目标公网 IP 超时',
+  tcp_control_connect_timeout: '建立 TURN TCP 控制连接超时',
+  tcp_allocate_timeout: '等待 TURN TCP Allocate 响应超时',
+  tcp_permission_timeout: '等待 TURN CreatePermission 响应超时',
+  tcp_connect_peer_timeout: '等待 TURN Connect 响应超时（未收到 STUN 错误码）',
+  tcp_bind_timeout: '等待 TURN ConnectionBind 响应超时',
   allocate_timeout: 'TURN 分配中继地址超时',
   channel_timeout: 'TURN 通道绑定超时',
   channel_rejected: 'TURN 服务器拒绝绑定通道',
@@ -255,6 +268,10 @@ const diagnosticLabels: Record<string, string> = {
   no_remote_sources: '没有已启用的 HTTPS 直链来源。', no_sources: '没有已启用的来源。', not_remote_source: '不是 HTTPS 直链来源',
 }
 export const diagnosticLabel = (value: string) => diagnosticLabels[value] ?? stateLabel(value)
+export function tcpStepLabel(step: Record<string, unknown>) {
+  const status = ({ rejected: '拒绝', no_response: '未收到完整响应', protocol_error: '协议响应无效' } as Record<string, string>)[String(step.status)] ?? stateLabel(String(step.status))
+  return [step.method, status, typeof step.turn_error === 'number' ? 'STUN ' + step.turn_error : '', step.turn_reason].filter(Boolean).join(' · ')
+}
 export function relayStatusLabel(status: string, error?: string | null) {
   return status === 'unsupported' && error ? diagnosticLabel(error) : stateLabel(status)
 }

@@ -20,7 +20,7 @@ from aioice import stun, turn
 from .config import Settings
 from .nodes import TURN_TYPES, Node, canonical_json, clean_host
 from .probe_proxy import direct_probe, open_probe_stream, open_udp_probe
-from .turn_tcp import probe_tcp_peer, turn_tcp_sample
+from .turn_tcp import probe_tcp_peer, resolve_tcp_target, turn_tcp_sample
 
 # These library loggers can include protocol attributes. Use our staged diagnostics instead.
 logging.getLogger("aioice.turn").setLevel(logging.WARNING)
@@ -289,21 +289,27 @@ async def check_relay_target(settings: Settings) -> dict[str, Any]:
     if settings.relay_mode == "tcp":
         start = perf_counter()
         reader = writer = None
+        observed: dict[str, Any] = {}
         try:
-            reader, writer = await open_probe_stream(settings.relay_tcp_host, settings.relay_tcp_port)
+            addresses = await resolve_tcp_target(settings.relay_tcp_host, settings.relay_tcp_port,
+                                                 settings.connect_timeout, observed)
+            peer = (addresses[0], settings.relay_tcp_port)
+            observed.update(relay_peer=list(peer), peer_ip=peer[0])
+            async with asyncio.timeout(settings.connect_timeout):
+                reader, writer = await open_probe_stream(*peer)
             result = await probe_tcp_peer(reader, writer, settings)
-            result.update(status="passed", latency_ms=milliseconds(start))
+            result.update(observed, status="passed", latency_ms=milliseconds(start))
             return result
         except TimeoutError:
-            return {"status": "timeout"}
+            return {**observed, "status": "timeout"}
         except ssl.SSLCertVerificationError:
-            return {"status": "tls_certificate"}
+            return {**observed, "status": "tls_certificate"}
         except ssl.SSLError:
-            return {"status": "tls_failed"}
-        except h11.ProtocolError:
-            return {"status": "protocol_error"}
+            return {**observed, "status": "tls_failed"}
+        except h11.ProtocolError as exc:
+            return {**observed, "status": "protocol_error", "protocol_detail": str(exc)}
         except (OSError, ValueError):
-            return {"status": "network_error"}
+            return {**observed, "status": observed.get("peer_dns_error", "network_error")}
         finally:
             if writer is not None:
                 await close_stream(writer)
@@ -365,17 +371,26 @@ async def turn_sample(node: Node, settings: Settings, level: str, row: dict[str,
     row.update(dns_ms=milliseconds(start), resolved_ip=ip, address_family=6 if family == socket.AF_INET6 else 4,
                resolved_addresses=list(dict.fromkeys(item[1][0] for item in choices)), transport=node.transport)
     if level == "full" and settings.relay_mode == "tcp":
-        target_family = socket.AF_UNSPEC
-        target_addresses = await loop.getaddrinfo(settings.relay_tcp_host, settings.relay_tcp_port,
-                                                  family=target_family, type=socket.SOCK_STREAM)
-        target = target_addresses[attempt % len(target_addresses)][4]
-        target_peer = (target[0], settings.relay_tcp_port)
+        try:
+            target_addresses = await resolve_tcp_target(settings.relay_tcp_host, settings.relay_tcp_port,
+                                                        settings.connect_timeout, row)
+        except ValueError:
+            row["error"] = row.get("peer_dns_error", "relay_peer_dns_failed")
+            return False
+        target_peer = (target_addresses[attempt % len(target_addresses)], settings.relay_tcp_port)
         async def connect():
-            reader, writer = await open_probe_stream(ip, node.port)
-            if node.transport == "tls" or node.protocol == "turns":
-                await writer.start_tls(context or default_tls_context(), server_hostname=clean_host(
-                    node.config.get("sni") or node.config.get("servername") or node.host))
-            return reader, writer
+            writer = None
+            try:
+                async with asyncio.timeout(settings.connect_timeout):
+                    reader, writer = await open_probe_stream(ip, node.port)
+                    if node.transport == "tls" or node.protocol == "turns":
+                        await writer.start_tls(context or default_tls_context(), server_hostname=clean_host(
+                            node.config.get("sni") or node.config.get("servername") or node.host))
+                return reader, writer
+            except BaseException:
+                if writer is not None:
+                    writer.close()
+                raise
         return await turn_tcp_sample(node, settings, row, (ip, node.port), target_peer, connect, context)
     observed = ObservedUdp if udp else ObservedTcp
     protocol = observed((ip, node.port), node.config.get("username"), node.config.get("password"), 60, 30, observed=row)
@@ -525,8 +540,10 @@ async def detect(node: Node, settings: Settings, level: str = "standard", *, ssl
                 success = False
                 row["error"] = classify(exc)
                 if row["error"] == "timeout":
-                    row["error"] = {"allocate": "allocate_timeout", "channel_bind": "channel_timeout",
-                                    "echo": "echo_timeout", "stun_peer": "stun_peer_timeout"}.get(row.get("stage"), "timeout")
+                    stage = row.get("stage", "")
+                    row["error"] = f"{stage}_timeout" if stage.startswith("tcp_") else {
+                        "allocate": "allocate_timeout", "channel_bind": "channel_timeout",
+                        "echo": "echo_timeout", "stun_peer": "stun_peer_timeout"}.get(stage, "timeout")
                 if isinstance(exc, stun.TransactionFailed) and row.get("turn_error") in {401, 441}:
                     row["error"] = "authentication"
             row["success"] = success

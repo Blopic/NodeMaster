@@ -178,6 +178,8 @@ class TaskManager:
                 results = await self.detect(ident, filters, group, level, probe_settings, cancel, ids, progress,
                                             fast=bool(options.get("fast")))
             if "quality" in steps:
+                manual_quality = kind == "quality"
+                resolution_failures: list[dict[str, Any]] = []
                 if "detect" in steps:
                     hosts = public_ips(sample.get("resolved_ip") for result in results
                                        for key in ("samples", "trials") for sample in result["data"].get(key, []))
@@ -196,8 +198,12 @@ class TaskManager:
                         selection["protocols"] = GROUP_PROTOCOLS[group]
                     nodes = [] if filters.get("enabled") is False else self.store.list_nodes(selection, -1)["items"]
                     hosts, turn_hosts = await self.quality_addresses(
-                        nodes, skip_edge_known=not settings.quality_cdn_third_party_enabled)
-                self.plan_step(ident, progress, "quality", len(hosts))
+                        nodes, skip_edge_known=not manual_quality and not settings.quality_cdn_third_party_enabled,
+                        failures=resolution_failures)
+                self.plan_step(ident, progress, "quality", len(hosts) + len(resolution_failures))
+                for failure in resolution_failures:
+                    details.append(failure)
+                    self.advance(ident, progress, False, "quality", failure)
                 remaining = iter(hosts)
 
                 async def query_worker():
@@ -205,18 +211,19 @@ class TaskManager:
                         if cancel.is_set():
                             raise asyncio.CancelledError
                         quality_args = {"force": not options.get("only_expired", True), "turn_type": host in turn_hosts,
-                                        "cdn_type": host not in turn_hosts}
+                                        "cdn_type": host not in turn_hosts, "manual": manual_quality}
                         try:
                             report = await self.quality(host, **quality_args)
                         except TypeError as exc:
-                            if "cdn_type" not in str(exc):
+                            if not any(f"unexpected keyword argument '{name}'" in str(exc) for name in ("cdn_type", "manual")):
                                 raise
                             report = await self.quality(host, force=quality_args["force"], turn_type=quality_args["turn_type"])
                         profile = report.get("profile", {})
                         details.append({"ip": host, **{k: v for k, v in report.items() if k != "profile"},
                                         "location": profile.get("location"), "asn": profile.get("asn")})
                         self.advance(ident, progress, report["status"] in {"passed", "partial"},
-                                     "quality", {"ip": host, "status": report["status"]})
+                                     "quality", {"ip": host, "status": report["status"],
+                                                 "calls": report.get("calls", 0), "providers": report.get("providers", {})})
 
                 async with asyncio.TaskGroup() as workers:
                     for _ in range(min(8, len(hosts))):
@@ -230,11 +237,28 @@ class TaskManager:
                                         key=lambda r: (r["status"] == "passed", r["node_id"])),
                       "comparison": comparison, "recommendations": rankings,
                       "recommendation_scopes": updated, "details": details, "auto_disabled": auto_disabled}
+            state = "completed"
+            if "quality" in steps:
+                checks = [item for item in details if "ip" in item]
+                warnings = [{"ip": item["ip"], "provider": provider, "status": status}
+                            for item in checks for provider, status in item.get("providers", {}).items()
+                            if status not in {"passed", "cached"}]
+                warnings.extend({"ip": item["ip"], "status": item["status"]} for item in checks
+                                if not item.get("providers") and item["status"] not in {"passed", "partial"})
+                warnings.extend(resolution_failures)
+                report["quality_summary"] = {
+                    "processed": len(checks) + len(resolution_failures),
+                    "updated": sum(bool(item.get("location_updated")) for item in checks),
+                    "cached": sum(any(status == "cached" for status in item.get("providers", {}).values()) for item in checks),
+                    "calls": sum(item.get("calls", 0) for item in checks), "warnings": warnings,
+                }
+                if manual_quality and not any(item["status"] in {"passed", "partial"} for item in checks):
+                    state = "failed"
             if not progress["total"]:
                 report["reason"] = {"detect": "no_eligible_nodes", "quality": "no_public_addresses",
                                     "watch": "no_remote_sources", "refresh": "no_sources"}.get(kind, "no_eligible_nodes")
-            self.store.finish_task(ident, "completed", report, updates)
-            self.store.task_event(ident, "finished", {"state": "completed", "count": progress["done"]})
+            self.store.finish_task(ident, state, report, updates)
+            self.store.task_event(ident, "finished", {"state": state, "count": progress["done"]})
         except asyncio.CancelledError:
             self.store.finish_task(ident, "cancelled", {"reason": "cancelled"})
             self.store.task_event(ident, "cancelled", {})
@@ -253,7 +277,7 @@ class TaskManager:
         self.store.task_update(ident, **progress)
         self.store.task_event(ident, event, {**data, "done": progress["done"], "total": progress["total"]})
 
-    async def quality_addresses(self, nodes, *, skip_edge_known: bool = False):
+    async def quality_addresses(self, nodes, *, skip_edge_known: bool = False, failures=None):
         addresses = []
         turn_addresses = []
         unknown = {}
@@ -274,7 +298,10 @@ class TaskManager:
             for host, entries in pending:
                 try:
                     address = await self.resolve_quality(host)
-                except (OSError, TimeoutError, NodeInputError):
+                except (OSError, TimeoutError, NodeInputError) as exc:
+                    if failures is not None:
+                        failures.append({"host": host, "status": "dns_timeout" if isinstance(exc, TimeoutError) else "dns_failed",
+                                         "node_ids": [node["id"] for node in entries]})
                     continue
                 for node in entries:
                     self.store.save_quality_address(node["id"], address)
@@ -357,6 +384,17 @@ class TaskManager:
                     result["scope"] += ":fast"
                 result.update(node_id=node.id, node_name=node.name, host=node.host, port=node.port, protocol=node.protocol)
                 samples = result["data"].get("samples", [])
+                for sample in samples:
+                    if sample.get("relay_peer_addresses") or sample.get("peer_dns_error"):
+                        self.store.task_event(ident, "tcp_target", {"node_id": node.id,
+                            **{key: sample[key] for key in ("relay_peer", "peer_dns_source", "peer_local_addresses",
+                               "peer_dns_warning", "peer_dns_error") if key in sample}})
+                    for step in sample.get("tcp_steps", []):
+                        self.store.task_event(ident, "tcp_step", {"node_id": node.id, **step})
+                    if sample.get("connection_bind_ok"):
+                        self.store.task_event(ident, "tcp_probe", {"node_id": node.id,
+                            **{key: sample[key] for key in ("probe", "http_status", "tls_server_hello",
+                               "relay_ok", "error") if key in sample}})
                 if node.protocol == "cdn":
                     response = next((sample for sample in samples if sample.get("success")), samples[0] if samples else {})
                     result["http_status"] = response.get("http_status")

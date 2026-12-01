@@ -4,6 +4,7 @@ import asyncio
 import ipaddress
 import json
 import secrets
+import socket
 import ssl
 import struct
 from collections.abc import Awaitable, Callable
@@ -11,13 +12,17 @@ from contextlib import suppress
 from functools import lru_cache
 from time import perf_counter
 from typing import Any
+from urllib.request import getproxies_environment
 
 import h11
+import httpx
 from aioice import stun
 from aioice.turn import TCP_TRANSPORT, make_integrity_key
 
 from .config import Settings
 from .nodes import Node
+from .probe_proxy import http_proxy
+from .sources import public_address, resolve_over_https
 
 
 CONNECT = 0x000A
@@ -36,9 +41,53 @@ class TurnTcpProtocolError(ValueError):
 
 
 class TurnTcpRejected(Exception):
-    def __init__(self, code: int) -> None:
+    def __init__(self, code: int, reason: str = "") -> None:
         self.code = code
+        self.reason = reason
         super().__init__(code)
+
+
+async def resolve_tcp_target(host: str, port: int, timeout: float, row: dict[str, Any]) -> list[str]:
+    """Only public addresses may be encoded into a remote TURN XOR-PEER-ADDRESS."""
+    row["stage"] = "tcp_peer_dns"
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        literal = None
+    if literal is not None:
+        if not public_address(host):
+            row["peer_dns_error"] = "relay_peer_non_public"
+            raise ValueError("TCP relay target is not a public address")
+        addresses = [literal.compressed]
+        row["peer_dns_source"] = "literal"
+    else:
+        local = []
+        try:
+            async with asyncio.timeout(min(1, timeout / 2)):
+                entries = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
+                local = list(dict.fromkeys(entry[4][0] for entry in entries))
+        except (OSError, TimeoutError):
+            row["peer_dns_warning"] = "local_dns_failed"
+        row["peer_local_addresses"] = local
+        if local and not all(map(public_address, local)):
+            row["peer_dns_warning"] = "non_public_dns_answer"
+        if local and all(map(public_address, local)) and not http_proxy(getproxies_environment()):
+            addresses = local
+            row["peer_dns_source"] = "system"
+        else:
+            row["peer_dns_source"] = "doh"
+            try:
+                async with asyncio.timeout(timeout):
+                    async with httpx.AsyncClient(trust_env=True, follow_redirects=False) as client:
+                        addresses = await resolve_over_https(client, host, timeout)
+            except (OSError, TimeoutError, ValueError, httpx.HTTPError):
+                row["peer_dns_error"] = "relay_peer_dns_failed"
+                raise ValueError("Public DNS could not resolve the TCP relay target") from None
+    # TCP Allocate defaults to IPv4. Prefer A answers; do not randomly mix address families.
+    ipv4 = [address for address in addresses if ipaddress.ip_address(address).version == 4]
+    addresses = ipv4 or addresses
+    row["relay_peer_addresses"] = addresses
+    return addresses
 
 
 def encode_request(method: int, attributes: dict[str, Any], key: bytes | None) -> tuple[bytes, bytes]:
@@ -48,6 +97,8 @@ def encode_request(method: int, attributes: dict[str, Any], key: bytes | None) -
     for name, value in attributes.items():
         if name == "CONNECTION-ID":
             attr_type, encoded = CONNECTION_ID, struct.pack("!I", value)
+        elif name == "REQUESTED-ADDRESS-FAMILY":
+            attr_type, encoded = 0x0017, bytes([value, 0, 0, 0])
         else:
             attr_type, _, pack, _ = stun.ATTRIBUTES_BY_NAME[name]
             encoded = pack(value, transaction_id) if pack is stun.pack_xor_address else pack(value)
@@ -117,12 +168,13 @@ async def read_response(reader: asyncio.StreamReader, method: int, transaction_i
 
 
 class TurnTcpCredentials:
-    def __init__(self, node: Node) -> None:
+    def __init__(self, node: Node, steps: list[dict[str, Any]] | None = None) -> None:
         self.username = node.config.get("username")
         self.password = node.config.get("password")
         self.realm: str | None = None
         self.nonce: bytes | None = None
         self.key: bytes | None = None
+        self.steps = steps if steps is not None else []
 
     async def request(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, timeout: float,
                       method: int, attributes: dict[str, Any]) -> dict[str, Any]:
@@ -134,16 +186,30 @@ class TurnTcpCredentials:
                 packet, transaction_id = encode_request(method, request, self.key)
                 writer.write(packet)
                 await writer.drain()
-                rejected, response = await read_response(reader, method, transaction_id, self.key)
+                step = {"method": {3: "Allocate", 4: "Refresh", 8: "CreatePermission",
+                                   CONNECT: "Connect", CONNECTION_BIND: "ConnectionBind"}[method],
+                        "attempt": attempt + 1, "transaction_id": transaction_id.hex()}
+                self.steps.append(step)
+                try:
+                    rejected, response = await read_response(reader, method, transaction_id, self.key)
+                except asyncio.CancelledError:
+                    step["status"] = "no_response"
+                    raise
+                except TurnTcpProtocolError as exc:
+                    step.update(status="protocol_error", reason=str(exc))
+                    raise
+                step["status"] = "rejected" if rejected else "passed"
                 if not rejected:
                     return response
-                code = response["ERROR-CODE"][0]
+                code, reason = response["ERROR-CODE"]
+                reason = " ".join(reason.split())[:256]
+                step.update(turn_error=code, turn_reason=reason)
                 realm = response.get("REALM") or self.realm
                 nonce = response.get("NONCE")
                 new_challenge = (code == 401 and self.key is None) or (code == 438 and nonce != self.nonce)
                 if not (new_challenge and realm and nonce and self.username is not None
                         and self.password is not None and attempt < 2):
-                    raise TurnTcpRejected(code)
+                    raise TurnTcpRejected(code, reason)
                 self.realm, self.nonce = realm, nonce
                 self.key = make_integrity_key(self.username, realm, self.password)
         raise AssertionError("TURN authentication retry loop exited unexpectedly")
@@ -156,26 +222,40 @@ def default_tls_context() -> ssl.SSLContext:
 
 async def tls_peer_handshake(reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
                              host: str, context: ssl.SSLContext) -> None:
-    # The outer TURN stream may itself be TLS. A BIO handles both cases and keeps any buffered peer bytes.
+    # Generate a real ClientHello even when the outer TURN connection is itself TLS.
+    # Reachability requires a ServerHello, not a full authenticated HTTPS session.
     incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
     connection = context.wrap_bio(incoming, outgoing, server_hostname=host)
-    while True:
-        try:
-            connection.do_handshake()
-        except ssl.SSLWantReadError:
-            complete = False
-        else:
-            complete = True
-        if pending := outgoing.read():
-            writer.write(pending)
-            await writer.drain()
-        if complete:
-            return
-        data = await reader.read(16384)
-        if not data:
-            incoming.write_eof()
-        else:
-            incoming.write(data)
+    with suppress(ssl.SSLWantReadError):
+        connection.do_handshake()
+    writer.write(outgoing.read())
+    await writer.drain()
+    handshake = bytearray()
+    try:
+        while len(handshake) <= 65536:
+            header = await reader.readexactly(5)
+            kind, major, minor, size = struct.unpack('!BBBH', header)
+            if major != 3 or minor > 4 or not 0 < size <= 18432 or kind not in {20, 22}:
+                raise ValueError('TLS peer did not return a ServerHello')
+            payload = await reader.readexactly(size)
+            if kind == 20:
+                if payload != b'\x01':
+                    raise ValueError('Invalid TLS ChangeCipherSpec')
+                continue
+            handshake.extend(payload)
+            if len(handshake) < 4:
+                continue
+            length = int.from_bytes(handshake[1:4], 'big')
+            if handshake[0] != 2 or not 38 <= length <= 65532:
+                raise ValueError('Invalid TLS ServerHello')
+            if len(handshake) >= length + 4:
+                body = handshake[4:length + 4]
+                if body[0] != 3 or body[1] > 3 or body[34] > 32 or len(body) < 38 + body[34]:
+                    raise ValueError('Invalid TLS ServerHello body')
+                return
+        raise ValueError('TLS ServerHello is too large')
+    except asyncio.IncompleteReadError as exc:
+        raise ValueError('TLS peer closed before ServerHello') from exc
 
 
 async def probe_tcp_peer(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, settings: Settings,
@@ -186,7 +266,7 @@ async def probe_tcp_peer(reader: asyncio.StreamReader, writer: asyncio.StreamWri
     async with asyncio.timeout(settings.relay_echo_timeout):
         if mode == "tls":
             await tls_peer_handshake(reader, writer, host, context or default_tls_context())
-            return {"probe": mode}
+            return {"probe": mode, "tls_server_hello": True}
 
         authority = f"[{host}]" if ":" in host else host
         if port != 80:
@@ -242,15 +322,18 @@ async def turn_tcp_sample(node: Node, settings: Settings, row: dict[str, Any], s
                           peer: tuple[str, int], connect: OpenConnection,
                           context: ssl.SSLContext | None = None) -> bool:
     control = data = None
-    credentials = TurnTcpCredentials(node)
+    steps = row.setdefault("tcp_steps", [])
+    credentials = TurnTcpCredentials(node, steps)
     timeout = settings.request_timeout
     try:
+        row["stage"] = "tcp_control_connect"
         control_reader, control = await connect()
         row.update(stage="tcp_allocate", endpoint_reachable=True, relay_peer=list(peer))
         start = perf_counter()
-        response = await credentials.request(control_reader, control, timeout, stun.Method.ALLOCATE, {
-            "REQUESTED-TRANSPORT": TCP_TRANSPORT, "LIFETIME": 60,
-        })
+        allocation = {"REQUESTED-TRANSPORT": TCP_TRANSPORT, "LIFETIME": 60}
+        if ipaddress.ip_address(peer[0]).version == 6:
+            allocation["REQUESTED-ADDRESS-FAMILY"] = 2
+        response = await credentials.request(control_reader, control, timeout, stun.Method.ALLOCATE, allocation)
         if not all(name in response for name in ("XOR-RELAYED-ADDRESS", "XOR-MAPPED-ADDRESS", "LIFETIME")):
             raise TurnTcpProtocolError("Incomplete TCP allocation response")
         relay = response["XOR-RELAYED-ADDRESS"]
@@ -266,7 +349,9 @@ async def turn_tcp_sample(node: Node, settings: Settings, row: dict[str, Any], s
 
         row["stage"] = "tcp_connect_peer"
         start = perf_counter()
-        response = await credentials.request(control_reader, control, timeout, CONNECT, {"XOR-PEER-ADDRESS": peer})
+        connect_timeout = max(timeout, settings.relay_echo_timeout)
+        row["tcp_connect_timeout"] = connect_timeout
+        response = await credentials.request(control_reader, control, connect_timeout, CONNECT, {"XOR-PEER-ADDRESS": peer})
         if "CONNECTION-ID" not in response:
             raise TurnTcpProtocolError("CONNECT response has no CONNECTION-ID")
         row["tcp_connect_ok"] = True
@@ -285,7 +370,7 @@ async def turn_tcp_sample(node: Node, settings: Settings, row: dict[str, Any], s
         return True
     except TurnTcpRejected as rejected:
         stage, code = row["stage"], rejected.code
-        row.update(protocol_response=True, turn_response=True, turn_error=code)
+        row.update(protocol_response=True, turn_response=True, turn_error=code, turn_reason=rejected.reason)
         if code in {401, 438, 441}:
             row["auth"] = "required" if credentials.key is None and code == 401 else "rejected"
             row["error"] = "authentication"
@@ -299,8 +384,8 @@ async def turn_tcp_sample(node: Node, settings: Settings, row: dict[str, Any], s
                 "tcp_connect_peer": "tcp_connect_rejected", "tcp_bind": "tcp_bind_rejected",
             }[stage]
         return False
-    except TurnTcpProtocolError:
-        row["error"] = "tcp_relay_protocol"
+    except TurnTcpProtocolError as error:
+        row.update(error="tcp_relay_protocol", protocol_detail=str(error))
         return False
     except (TimeoutError, OSError, ValueError, KeyError, TypeError, h11.ProtocolError, ssl.SSLError) as error:
         if row.get("stage") != "tcp_relay_probe":

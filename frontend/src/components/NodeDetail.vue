@@ -2,7 +2,7 @@
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import Modal from './Modal.vue'
 import RelayCapabilities from './RelayCapabilities.vue'
-import { dateLabel, detectionLevelLabel, detectionLevels, diagnosticLabel, endpoint, errorMessage, ipTypeLabel, locationLabel, metric, protocolLabel, qualityProviderLabel, relayStatusLabel, request, send, stateLabel,
+import { dateLabel, detectionLevelLabel, detectionLevels, diagnosticLabel, endpoint, errorMessage, ipTypeLabel, locationLabel, metric, protocolLabel, qualityProviderLabel, relayStatusLabel, request, send, stateLabel, tcpStepLabel,
   type DetectionLevel, type NodeDetail, type QualityCheck, type QualityProfile } from '../api'
 
 const props = defineProps<{ id: number }>()
@@ -19,6 +19,10 @@ const selectedResult = ref<number>()
 const activeScope = ref('')
 const config = ref<{ config: unknown; original: unknown }>()
 const labels: Record<string, string> = {
+  peer_local_addresses: '本地 DNS 结果', relay_peer_addresses: '公网目标地址', peer_dns_source: '目标解析方式',
+  peer_dns_warning: 'DNS 诊断', turn_reason: 'TURN 错误原因', protocol_detail: '协议错误详情',
+  tcp_allocate_ok: 'TCP Allocate', permission_ok: 'CreatePermission', tcp_connect_ok: 'Connect',
+  connection_bind_ok: 'ConnectionBind', tls_server_hello: '收到 TLS ServerHello',
   endpoint_reachable: '端点可达', protocol_response: '协议响应', binding_ok: 'STUN Binding',
   turn_response: 'TURN 响应', auth: '认证状态',
   allocate_ok: '已分配中继地址', channel_ok: '已绑定通道', relay_ok: '双向中继已验证',
@@ -110,9 +114,10 @@ onMounted(() => void load())
             <div><dt>成功率</dt><dd>{{ metric(latest.success_rate, '%') }}</dd></div>
             <div><dt>评分</dt><dd>{{ metric(latest.score) }}</dd></div>
             <template v-if="latestSample">
-              <div v-for="key in ['http_status', 'cdn_colo', 'allocate_ok', 'relay_ok', 'relay_exit_ip', 'relay_exit_matches_entry', 'resolved_ip', 'error', 'binding_error']" v-show="latestSample[key] != null" :key="key"><dt>{{ labels[key] }}</dt><dd>{{ valueLabel(latestSample[key]) }}</dd></div>
+              <div v-for="key in ['http_status', 'cdn_colo', 'allocate_ok', 'relay_ok', 'relay_exit_ip', 'relay_exit_matches_entry', 'resolved_ip', 'relay_peer', 'peer_local_addresses', 'peer_dns_source', 'peer_dns_warning', 'turn_error', 'turn_reason', 'error', 'binding_error']" v-show="latestSample[key] != null" :key="key"><dt>{{ labels[key] }}</dt><dd>{{ valueLabel(latestSample[key]) }}</dd></div>
             </template>
           </dl>
+          <ol v-if="Array.isArray(latestSample?.tcp_steps)" class="plain-list"><li v-for="(step, index) in latestSample.tcp_steps" :key="index">{{ tcpStepLabel(step) }}</li></ol>
         </template>
         <details><summary>节点信息与配置</summary>
           <dl class="details-grid"><div><dt>来源</dt><dd>{{ node.source_names.join('、') || '手动或未命名导入' }}</dd></div><div><dt>标签</dt><dd>{{ node.tags.join('、') || '—' }}</dd></div></dl>
@@ -140,6 +145,7 @@ onMounted(() => void load())
           <p class="muted">平均延迟 {{ metric(result.data.average_ms as number | null, ' ms') }} · 波动 {{ metric(result.jitter, ' ms') }} · 超时 {{ result.data.timeouts ?? 0 }} 次</p>
           <div v-for="(sample, index) in samples" :key="index" class="sample"><strong>第 {{ index + 1 }} 次 · {{ sample.success ? '通过' : '未通过' }}</strong>
             <dl class="details-grid"><template v-for="(value, key) in sample" :key="key"><div v-if="labels[key]"><dt>{{ labels[key] }}</dt><dd>{{ valueLabel(value) }}</dd></div></template></dl>
+            <ol v-if="Array.isArray(sample.tcp_steps)" class="plain-list"><li v-for="(step, stepIndex) in sample.tcp_steps" :key="stepIndex">{{ tcpStepLabel(step) }}</li></ol>
           </div>
         </details>
       </section>

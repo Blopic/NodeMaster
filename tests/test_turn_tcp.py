@@ -21,7 +21,7 @@ KEY = make_integrity_key("tester", "turn-fixture", "password")
 
 
 class TurnTcpServer:
-    def __init__(self, target, *, reject=None, signed=True):
+    def __init__(self, target, *, reject=None, signed=True, stale_connect=False):
         self.target = target
         self.reject = reject
         self.signed = signed
@@ -32,6 +32,8 @@ class TurnTcpServer:
         self.permitted = False
         self.connected = False
         self.bind_challenged = False
+        self.stale_connect = stale_connect
+        self.connect_challenged = False
 
     async def serve(self, reader, writer):
         done = asyncio.get_running_loop().create_future()
@@ -72,6 +74,15 @@ class TurnTcpServer:
                     await self.respond(writer, method, ident, signed=True)
                 elif method == CONNECT:
                     assert self.permitted and has_auth and message.attributes["XOR-PEER-ADDRESS"] == self.target
+                    if self.stale_connect:
+                        if not self.connect_challenged:
+                            self.connect_challenged = True
+                            await self.respond(writer, method, ident, code=438, nonce=b"connect")
+                            continue
+                        assert message.attributes["NONCE"] == b"connect"
+                    if isinstance(self.reject, int):
+                        await self.respond(writer, method, ident, code=self.reject, signed=True)
+                        continue
                     if self.reject in {"connect", "peer"}:
                         await self.respond(writer, method, ident, code=501 if self.reject == "connect" else 447, signed=True)
                         continue
@@ -161,7 +172,7 @@ class TurnTcpServer:
 
 
 async def use_tcp_fixture(response, *, reject=None, signed=True, probe="http", context=None, target_ssl=None,
-                          server_ssl=None):
+                          server_ssl=None, stale_connect=False):
     from nodemaster.turn_tcp import turn_tcp_sample
 
     requests = []
@@ -173,7 +184,13 @@ async def use_tcp_fixture(response, *, reject=None, signed=True, probe="http", c
                 writer.write(response)
                 await writer.drain()
             else:
-                await reader.read()
+                if target_ssl is None:
+                    header = await reader.readexactly(5)
+                    requests.append(header + await reader.readexactly(int.from_bytes(header[3:], 'big')))
+                    writer.write(response)
+                    await writer.drain()
+                else:
+                    await reader.read()
         finally:
             writer.close()
             with suppress(OSError):
@@ -182,7 +199,7 @@ async def use_tcp_fixture(response, *, reject=None, signed=True, probe="http", c
     async with AsyncExitStack() as stack:
         target = await stack.enter_async_context(await asyncio.start_server(peer, "127.0.0.1", 0, ssl=target_ssl))
         target_address = target.sockets[0].getsockname()[:2]
-        relay = TurnTcpServer(target_address, reject=reject, signed=signed)
+        relay = TurnTcpServer(target_address, reject=reject, signed=signed, stale_connect=stale_connect)
         relay_server = await stack.enter_async_context(await asyncio.start_server(relay.serve, "127.0.0.1", 0,
                                                                                    ssl=server_ssl))
         relay_address = relay_server.sockets[0].getsockname()[:2]
@@ -259,3 +276,56 @@ async def test_turn_tcp_verifies_public_http_ip_echo():
     passed, row, _, requests = await use_tcp_fixture(response, probe="http_ip")
     assert passed and row["relay_exit_ip"] == "1.1.1.1"
     assert row["http_status"] == 200 and requests[0].startswith(b"GET /probe HTTP/1.1")
+
+
+@pytest.mark.parametrize('code', [403, 440, 447, 508])
+async def test_connect_stun_error_keeps_code_reason_and_stage(code):
+    passed, row, _, _ = await use_tcp_fixture(b'', reject=code)
+    assert not passed
+    assert row['stage'] == 'tcp_connect_peer'
+    assert row['turn_error'] == code
+    assert row['turn_reason'] == 'Fixture response'
+    assert not row['error'].endswith('timeout')
+    step = next(step for step in row['tcp_steps'] if step['method'] == 'Connect')
+    assert step['turn_error'] == code and step['status'] == 'rejected'
+
+
+async def test_connect_refreshes_stale_nonce_before_binding_second_stream():
+    passed, row, relay, _ = await use_tcp_fixture(
+        b'HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n', stale_connect=True)
+    assert passed and row['connection_bind_ok']
+    assert [step['status'] for step in row['tcp_steps'] if step['method'] == 'Connect'] == ['rejected', 'passed']
+    assert len([method for method, *_ in relay.requests if method == CONNECT]) == 2
+
+
+async def test_tcp_reader_handles_fragmentation_coalescing_and_buffered_peer_bytes():
+    from nodemaster.turn_tcp import read_response
+
+    reader = asyncio.StreamReader()
+    ident = b'expected-tid'
+    earlier = bytes(stun.Message(stun.Method.BINDING, stun.Class.RESPONSE, b'previous-tid'))
+    packet = bytes(stun.Message(stun.Method.ALLOCATE, stun.Class.RESPONSE, ident, {'LIFETIME': 60}))
+    wire = earlier + packet + b'HTTP/1.1 204 No Content\r\n\r\n'
+
+    async def feed():
+        for start in range(0, len(wire), 3):
+            reader.feed_data(wire[start:start + 3])
+            await asyncio.sleep(0)
+        reader.feed_eof()
+
+    producer = asyncio.create_task(feed())
+    rejected, attrs = await read_response(reader, ALLOCATE, ident, None)
+    assert not rejected and attrs['LIFETIME'] == 60
+    assert await reader.readexactly(4) == b'HTTP'
+    await producer
+
+
+async def test_tls_probe_accepts_server_hello_without_sending_plaintext_http():
+    # A TLS 1.2 ServerHello is enough to establish peer reachability; no certificate is required.
+    body = b'\x03\x03' + bytes(range(32)) + b'\x00\xc0\x2f\x00'
+    handshake = b'\x02' + len(body).to_bytes(3, 'big') + body
+    response = b'\x16\x03\x03' + len(handshake).to_bytes(2, 'big') + handshake
+    passed, row, _, requests = await use_tcp_fixture(response, probe='tls')
+    assert passed and row['probe'] == 'tls'
+    assert requests[0][0] == 22 and requests[0][5] == 1
+    assert b'HEAD ' not in requests[0]

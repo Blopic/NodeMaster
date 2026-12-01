@@ -27,7 +27,8 @@ from .network_info import IP_TYPES
 from .nodes import MAX_INPUT, PROTOCOLS, TURN_TYPES, NodeInputError, TEXT_ENDPOINT, endpoint, parse_one, parse_payload, render_export
 from .probes import check_relay_target, detect
 from .quality import KEY_PROVIDERS, QualityService, quality_profile
-from .sources import limited_get, normalize_url, pasted_source_url, public_address, public_get, public_host, refresh_source, resolve_public
+from .sources import FakeIPResolution, limited_get, normalize_url, pasted_source_url, public_address, public_get, public_host, refresh_source, resolve_public
+from .turn_tcp import resolve_tcp_target
 from .store import Store, parse_region_latency_limits
 
 LOG = logging.getLogger("nodemaster")
@@ -380,8 +381,14 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
                 temporary.unlink(missing_ok=True)
 
     async def resolve_quality(host: str) -> str:
-        async with asyncio.timeout(min(2, settings().connect_timeout)):
-            return (await resolve_public(host))[0]
+        try:
+            async with asyncio.timeout(min(2, settings().connect_timeout)):
+                return (await resolve_public(host))[0]
+        except FakeIPResolution:
+            try:
+                return (await resolve_tcp_target(host, 443, settings().connect_timeout, {}))[0]
+            except ValueError as exc:
+                raise NodeInputError(str(exc)) from exc
 
     def attach_schedule(row: dict[str, Any]) -> None:
         async def submit():
