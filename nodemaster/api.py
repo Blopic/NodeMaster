@@ -27,6 +27,7 @@ from .network_info import IP_TYPES
 from .nodes import MAX_INPUT, PROTOCOLS, TURN_TYPES, NodeInputError, TEXT_ENDPOINT, endpoint, parse_one, parse_payload, render_export
 from .probes import check_relay_target, detect
 from .quality import KEY_PROVIDERS, QualityService, quality_profile
+from .offline_geo import OfflineGeoDatabase, database_status, update_databases
 from .sources import FakeIPResolution, limited_get, normalize_url, pasted_source_url, public_address, public_get, public_host, refresh_source, resolve_public
 from .turn_tcp import resolve_tcp_target
 from .store import Store, parse_region_latency_limits
@@ -165,6 +166,7 @@ class TaskBody(Body):
     filters: dict[str, Any] = Field(default_factory=dict, max_length=24)
     subtasks: list[Literal["refresh", "detect", "quality"]] = Field(default_factory=list, max_length=3)
     eliminate: int = Field(default=0, ge=0)
+    only_passed: bool = False
 
 
 class ScheduleBody(Body):
@@ -356,15 +358,20 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
     def filter_presets() -> dict[str, Any]:
         try:
             data = json.loads((directory / "node-filters.json").read_text(encoding="utf-8"))
-            if not isinstance(data, dict) or any(not isinstance(value, dict) for value in data.values()):
+            if not isinstance(data, dict):
                 raise ValueError
+            for key, value in data.items():
+                region_presets = (key == "region-latency-presets" and isinstance(value, list)
+                                  and all(isinstance(item, dict) for item in value))
+                if not isinstance(value, dict) and not region_presets:
+                    raise ValueError
             return data
         except FileNotFoundError:
             return {}
         except (OSError, ValueError) as exc:
             raise error(500, "无法读取 node-filters.json，请检查文件格式") from exc
 
-    def write_filter_preset(key: str, value: dict[str, Any]) -> None:
+    def write_filter_preset(key: str, value: Any) -> None:
         presets = filter_presets()
         presets[key] = value
         temporary = None
@@ -613,6 +620,68 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
         return {"records": [dict(row) for row in rows],
                 "configured": {key: bool(store.get_setting(key + "_key", "", secret=True)) for key in KEY_PROVIDERS}}
 
+    def offline_geo_info() -> dict[str, Any]:
+        status = database_status(directory / "geo")
+        paths = [Path(value) for value in (status.get("country_path"), status.get("asn_path")) if value]
+        updated = max((path.stat().st_mtime for path in paths if path.is_file()), default=None)
+        return {**status, "source_label": "DB-IP Lite MMDB", "country_count": None,
+                "asn_available": status["asn"], "path": status.get("country_path"),
+                "updated": datetime.fromtimestamp(updated, UTC).isoformat() if updated else None,
+                "message": None if status["available"] else "未安装离线库，地区查询将按现有服务降级"}
+
+    @app.get("/api/quality/offline-geo")
+    async def offline_geo_status():
+        return offline_geo_info()
+
+    @app.post("/api/quality/offline-geo/update")
+    async def offline_geo_update():
+        geo_dir = directory / "geo"
+        service = getattr(app.state, "quality_service", None)
+        try:
+            result = await asyncio.to_thread(update_databases, geo_dir,
+                database=service.offline_geo if service is not None else None)
+        except (OSError, ValueError, RuntimeError, httpx.HTTPError) as exc:
+            raise error(502, "离线库下载失败，请检查网络或代理设置") from exc
+        if not result.get("updated"):
+            raise error(502, "离线库更新失败，现有有效库已保留")
+        info = offline_geo_info()
+        info["update"] = {"updated": result.get("updated", {}),
+                              "errors": result.get("errors", {})}
+        return info
+
+    @app.get("/api/region-latency-presets")
+    async def read_region_latency_presets():
+        presets = filter_presets().get("region-latency-presets", [])
+        return {"presets": presets if isinstance(presets, list) else []}
+
+    @app.put("/api/region-latency-presets")
+    async def save_region_latency_presets(request: Request):
+        try:
+            body = json.loads(await request.body())
+        except (ValueError, TypeError) as exc:
+            raise error(422, "地区延迟预设需要使用 JSON 对象") from exc
+        presets = body.get("presets") if isinstance(body, dict) else None
+        if not isinstance(presets, list) or len(presets) > 12:
+            raise error(422, "常用预设最多保存 12 条")
+        cleaned = []
+        seen = set()
+        for item in presets:
+            if not isinstance(item, dict) or not isinstance(item.get("name"), str) or not isinstance(item.get("value"), str):
+                raise error(422, "地区延迟预设格式无效")
+            name, value = item["name"].strip(), item["value"].strip()
+            if not 1 <= len(name) <= 40 or len(value) > 2048 or not value:
+                raise error(422, "地区延迟预设长度无效")
+            try:
+                parse_region_latency_limits(value)
+            except ValueError as exc:
+                raise error(422, "地区延迟预设规则无效") from exc
+            if name in seen:
+                continue
+            seen.add(name)
+            cleaned.append({"name": name, "value": value})
+        write_filter_preset("region-latency-presets", cleaned)
+        return {"presets": cleaned}
+
     @app.get("/api/suggestions/filter-preset")
     async def read_suggestion_preset(group: SuggestionPresetGroup = "cdn"):
         return filter_presets().get(f"recommendation:{group}", {"mode": "combined", "filters": {}})
@@ -664,11 +733,16 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
             filters.update(sort={"overall": "score", "latency": "latency", "quality": "quality"}[mode], ascending=mode == "latency")
             if not per_region:
                 return store.list_nodes(filters, page_size, offset, result_levels=levels) | {"page_size": page_size}
-            rows = limit_ranked_regions(store.list_nodes(filters, -1, result_levels=levels)["items"], per_region)
-            return {"total": len(rows), "items": rows[offset:offset + page_size], "page_size": page_size}
+            listing = store.list_nodes(filters, -1, result_levels=levels)
+            rows = limit_ranked_regions(listing["items"], per_region)
+            response = {"total": len(rows), "items": rows[offset:offset + page_size], "page_size": page_size}
+            if "filter_diagnostics" in listing:
+                response["filter_diagnostics"] = listing["filter_diagnostics"]
+            return response
 
         weights = config.recommendation_weights.model_dump()
-        rows = store.list_nodes(filters, -1, result_levels=levels)["items"]
+        listing = store.list_nodes(filters, -1, result_levels=levels)
+        rows = listing["items"]
         scored = []
         for row in rows:
             parts = {}
@@ -689,7 +763,10 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
                     "recommendation_parts": {key: round(value, 2) for key, value in parts.items()}}))
         scored.sort(key=lambda entry: (-entry[0], -entry[1], entry[2]["id"]))
         rows = limit_ranked_regions([row for _, _, row in scored], per_region)
-        return {"total": len(rows), "items": rows[offset:offset + page_size], "page_size": page_size, "weights": weights}
+        response = {"total": len(rows), "items": rows[offset:offset + page_size], "page_size": page_size, "weights": weights}
+        if "filter_diagnostics" in listing:
+            response["filter_diagnostics"] = listing["filter_diagnostics"]
+        return response
 
     @app.post("/api/turn/echo-check")
     async def turn_echo_check():
@@ -935,6 +1012,7 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
     async def read_settings():
         values = settings().model_dump()
         values["provider_keys"] = {key: bool(store.get_setting(key + "_key", "", secret=True)) for key in KEY_PROVIDERS}
+        values["offline_geo"] = offline_geo_info()
         return values
 
     @app.put("/api/settings")

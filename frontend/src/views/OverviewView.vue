@@ -6,7 +6,7 @@ import ExportDialog from '../components/ExportDialog.vue'
 import NodeDetail from '../components/NodeDetail.vue'
 import RegionLatencyInput from '../components/RegionLatencyInput.vue'
 import RelayCapabilities from '../components/RelayCapabilities.vue'
-import { copyText, copyableAddress, countryFilterKey, countryLabel, dateLabel, detectionLevelLabel, detectionLevels, errorMessage, filterParams, ipTypeLabel, ipTypes, isActive, locationLabel, metric, readFilterPreset, recommendationLabels, relayModeFilters, request, stateLabel, taskKinds, writeFilterPreset, type DetectionLevel, type Filters, type NetworkNode, type RecommendationWeights, type SuggestionGroup, type SuggestionMode, type Summary, type Task } from '../api'
+import { copyText, copyableAddress, countryFilterKey, countryLabel, dateLabel, detectionLevelLabel, detectionLevels, errorMessage, filterParams, ipTypeLabel, ipTypes, isActive, locationLabel, metric, readFilterPreset, recommendationLabels, regionFilterDiagnosticsLabel, suggestionEmptyMessage, relayModeFilters, request, stateLabel, taskKinds, writeFilterPreset, type DetectionLevel, type Filters, type NetworkNode, type RecommendationWeights, type RegionFilterDiagnostics, type SuggestionGroup, type SuggestionMode, type Summary, type Task } from '../api'
 
 const emit = defineEmits<{ nodes: [filters?: Record<string, string | boolean>]; task: [id: number]; import: [] }>()
 const stats = ref<Summary>()
@@ -16,6 +16,7 @@ type Suggestion = NetworkNode & { combined_score?: number; recommendation_parts?
 const suggestions = ref<Suggestion[]>([])
 const suggestionTotal = ref(0)
 const suggestionError = ref('')
+const filterDiagnostics = ref<RegionFilterDiagnostics>()
 const presetError = ref('')
 const group = ref<SuggestionGroup>('cdn')
 const filterForm = ref<HTMLFormElement>()
@@ -91,7 +92,7 @@ async function reload() {
 }
 function makeQuery() {
   const fields = Object.entries(filters.value)
-    .filter(([key, value]) => (Array.isArray(value) ? value.length : value !== '') && (key !== 'min_speed' || group.value === 'cdn'))
+    .filter(([key, value]) => (Array.isArray(value) ? value.length : value !== '') && (key !== 'min_speed' || group.value === 'cdn') && !(group.value === 'cdn' && key === 'ip_type'))
     .map(([key, value]) => [key, Array.isArray(value) ? [...value] : value])
   return { group: group.value, mode: mode.value, filters: Object.fromEntries(fields) as Filters }
 }
@@ -102,7 +103,7 @@ async function recommend(query: typeof applied.value, nextPage: number) {
   deliveryMessage.value = ''
   try {
     const params = filterParams({ group: query.group, mode: query.mode, offset: query.offset, ...query.filters })
-    const data = await request<{ total: number; items: Suggestion[]; page_size: number; weights?: RecommendationWeights }>('/api/suggestions?' + params)
+    const data = await request<{ total: number; items: Suggestion[]; page_size: number; weights?: RecommendationWeights; filter_diagnostics?: RegionFilterDiagnostics }>('/api/suggestions?' + params)
     if (latestRequest === suggestionRequest) {
       const lastPage = Math.max(1, Math.ceil(data.total / data.page_size))
       if (nextPage > lastPage) {
@@ -114,6 +115,7 @@ async function recommend(query: typeof applied.value, nextPage: number) {
       page.value = nextPage
       pageSize.value = data.page_size
       weights.value = data.weights
+      filterDiagnostics.value = data.filter_diagnostics
       applied.value = query
     }
   } catch (e) { if (latestRequest === suggestionRequest) { suggestionError.value = errorMessage(e); suggestions.value = [] } }
@@ -212,7 +214,7 @@ onUnmounted(() => window.clearInterval(timer))
         <label class="field">推荐范围<select v-model="group"><option value="cdn">CDN / 优选节点</option><option value="turn">TURN 中继</option><option value="turn_server">TURN / STUN 服务</option></select></label>
         <label class="field">排序方式<select v-model="mode" @change="applyRecommendations"><option value="combined">综合候选推荐</option><option value="overall">基础测速评分</option><option value="latency">最低延迟</option><option value="stability">最高稳定性</option><option value="quality">IP 风险参考分</option></select></label>
         <FilterChoices v-model="filters.country" label="地区" :options="availableRegions" />
-        <FilterChoices v-model="filters.ip_type" label="IP 类型" :options="Object.entries(ipTypes).map(([value, label]) => ({ value, label }))" />
+        <FilterChoices v-if="group !== 'cdn'" v-model="filters.ip_type" label="IP 类型" :options="Object.entries(ipTypes).map(([value, label]) => ({ value, label }))" />
         <label v-if="group !== 'cdn'" class="field">中继验证方式<select v-model="filters.relay_mode"><option value="">所有验证方式</option><option v-for="(label, mode) in relayModeFilters" :key="mode" :value="mode">{{ label }}</option></select></label>
         <button type="submit" class="button primary" :disabled="suggestionBusy">筛选推荐</button>
         <button type="button" class="button" :disabled="suggestionBusy || !suggestions.length" @click="delivery = 'copy'"><Copy :size="15" aria-hidden="true" /> 批量复制</button>
@@ -235,8 +237,8 @@ onUnmounted(() => window.clearInterval(timer))
     <div v-if="suggestionBusy" class="empty-state" role="status">正在加载推荐…</div>
     <template v-else-if="suggestions.length">
       <p class="muted" role="status">已显示 {{ suggestions.length }} 个，共 {{ suggestionTotal }} 个符合条件</p>
-      <div class="table-wrap"><table class="data-table"><thead><tr><th>排名</th><th>节点</th><th>地区 / IP 类型</th><th>延迟</th><th v-if="applied.group === 'cdn'">下载速度</th><th>成功率</th><th>{{ { combined: '综合分', overall: '测速评分', stability: '稳定性分', latency: '检测等级', quality: 'IP 风险参考分' }[applied.mode] }}</th></tr></thead>
-        <tbody><tr v-for="(row, index) in suggestions" :key="row.id"><td>{{ applied.offset + index + 1 }}</td><td><button type="button" class="text-button" @click="detail = row.id">{{ row.name }}</button><button type="button" class="address-copy mono" title="复制节点地址" :aria-label="'复制 ' + copyableAddress(row)" @click="copyAddress(row)">{{ copyableAddress(row) }}<Copy :size="13" aria-hidden="true" /></button><RelayCapabilities v-if="row.protocol === 'turn' || row.protocol === 'turns'" :capabilities="row.relay_capabilities" /></td><td>{{ row.location ? locationLabel(row.location) : '地区未知' }}<small class="muted block">{{ ipTypeLabel(row.ip_type) }}</small></td><td>{{ metric(row.latency, ' ms') }}</td><td v-if="applied.group === 'cdn'">{{ metric(row.speed, ' Mbps') }}</td><td>{{ metric(row.success_rate, '%') }}</td>
+      <div class="table-wrap"><table class="data-table"><thead><tr><th>排名</th><th>节点</th><th>地区<span v-if="applied.group !== 'cdn'"> / IP 类型</span></th><th>延迟</th><th v-if="applied.group === 'cdn'">下载速度</th><th>成功率</th><th>{{ { combined: '综合分', overall: '测速评分', stability: '稳定性分', latency: '检测等级', quality: 'IP 风险参考分' }[applied.mode] }}</th></tr></thead>
+        <tbody><tr v-for="(row, index) in suggestions" :key="row.id"><td>{{ applied.offset + index + 1 }}</td><td><button type="button" class="text-button" @click="detail = row.id">{{ row.name }}</button><button type="button" class="address-copy mono" title="复制节点地址" :aria-label="'复制 ' + copyableAddress(row)" @click="copyAddress(row)">{{ copyableAddress(row) }}<Copy :size="13" aria-hidden="true" /></button><RelayCapabilities v-if="row.protocol === 'turn' || row.protocol === 'turns'" :capabilities="row.relay_capabilities" /></td><td><span>{{ row.location ? locationLabel(row.location) : '地区未知' }}</span><small v-if="row.location?.colo" class="muted block">实测边缘地区（筛选优先）</small><small v-if="applied.group !== 'cdn'" class="muted block">{{ ipTypeLabel(row.ip_type) }}</small><small v-if="row.database_location" class="muted block">IP 归属：{{ locationLabel(row.database_location) }}</small><a v-if="row.database_location?.provider === 'dbip'" class="muted block" href="https://db-ip.com" target="_blank" rel="noreferrer">IP Geolocation by DB-IP</a></td><td>{{ metric(row.latency, ' ms') }}</td><td v-if="applied.group === 'cdn'">{{ metric(row.speed, ' Mbps') }}</td><td>{{ metric(row.success_rate, '%') }}</td>
           <td v-if="applied.mode === 'combined'"><strong>{{ metric(row.combined_score) }}</strong><small v-for="([key, label]) in scores" v-show="key !== 'speed' || applied.group === 'cdn'" :key="key" class="muted block">{{ label }} {{ row.recommendation_parts?.[key] == null ? '暂无数据' : metric(row.recommendation_parts[key]) }}</small></td>
           <td v-else>{{ applied.mode === 'latency' ? levelLabel(row.level) : metric(applied.mode === 'quality' ? row.quality_score : applied.mode === 'stability' ? row.combined_score : row.score) }}</td></tr></tbody>
       </table></div>
@@ -245,7 +247,7 @@ onUnmounted(() => window.clearInterval(timer))
         <button type="button" class="button icon-button" aria-label="下一页" :disabled="page >= pages" @click="showPage(page + 1)"><ChevronRight :size="18" aria-hidden="true" /></button>
       </div></footer>
     </template>
-    <div v-else-if="!suggestionError" class="empty-state"><strong>暂无符合条件的候选</strong><span>{{ group === 'turn' ? '请先完成 TURN 中继测试，或放宽推荐门槛。' : '可运行所选项目的检测，或放宽推荐门槛。' }}</span></div>
+    <div v-else-if="!suggestionError" class="empty-state"><strong>暂无符合条件的候选</strong><span>{{ suggestionEmptyMessage(filterDiagnostics, group) }}</span></div>
   </section>
   <ExportDialog v-if="delivery" :action="delivery" :scopes="deliveryScopes" :relay="applied.group === 'turn'" @close="delivery = undefined" @done="deliveryDone" />
   <NodeDetail v-if="detail !== undefined" :id="detail" @close="detail = undefined" @quality-checked="showPage(page)" />

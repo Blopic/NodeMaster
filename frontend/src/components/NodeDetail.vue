@@ -155,7 +155,7 @@ onMounted(() => void load())
         <p class="muted">查询仅发送端点的公网 IP。数据源的判断可能不同。</p><p v-if="info" role="status">{{ info }}</p>
         <dl class="details-grid">
           <div v-if="node.location?.colo"><dt>实测 CDN 边缘</dt><dd>{{ locationLabel(node.location) }}</dd></div>
-          <div><dt>IP 数据库地区</dt><dd>{{ locationLabel(node.quality?.location ?? node.database_location) }}<small v-if="node.quality?.location" class="muted block">{{ qualityProviderLabel(node.quality.location.provider) }}</small></dd></div>
+          <div><dt>IP 数据库地区</dt><dd>{{ locationLabel(node.quality?.location ?? node.database_location) }}<small v-if="node.quality?.location" class="muted block">{{ qualityProviderLabel(node.quality.location.provider) }}</small><a v-if="(node.quality?.location ?? node.database_location)?.provider === 'dbip'" class="muted block" href="https://db-ip.com" target="_blank" rel="noreferrer">IP Geolocation by DB-IP</a></dd></div>
           <div><dt>IP 类型</dt><dd>{{ ipTypeLabel(node.ip_type) }}</dd></div>
           <div><dt>ASN</dt><dd>{{ node.quality?.asn ?? '—' }}</dd></div><div><dt>风险参考评分</dt><dd>{{ node.quality?.score == null ? '数据不足' : metric(node.quality.score) }}</dd></div>
         </dl>

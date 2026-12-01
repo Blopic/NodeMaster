@@ -199,6 +199,74 @@ export const protocols = ['cdn', 'turn', 'turns', 'stun', 'ss', 'vmess', 'vless'
 export const ipTypes: Record<string, string> = { residential: '家宽', business: '商宽', education: '教育网', hosting: '数据中心 / CDN',
   mobile: '移动网络', isp: '运营商（用途未细分）', government: '政府机构', unknown: '未知' }
 export const ipTypeLabel = (value?: string) => ipTypes[value ?? 'unknown'] ?? ipTypes.unknown
+
+export type RegionLatencyEntry = { code: string; name: string; reference: number }
+const commonRegionLatencyTuples = [
+  ['HK', '中国香港', 100], ['MO', '中国澳门', 100], ['TW', '中国台湾', 120], ['SG', '新加坡', 140],
+  ['JP', '日本', 160], ['KR', '韩国', 160], ['US', '美国', 280], ['CA', '加拿大', 300], ['GB', '英国', 330],
+  ['DE', '德国', 330], ['FR', '法国', 330], ['NL', '荷兰', 330], ['IT', '意大利', 350], ['ES', '西班牙', 360],
+  ['CH', '瑞士', 340], ['SE', '瑞典', 360], ['PL', '波兰', 360], ['RU', '俄罗斯', 300], ['AU', '澳大利亚', 220],
+  ['IN', '印度', 180], ['VN', '越南', 170], ['TH', '泰国', 170], ['MY', '马来西亚', 160], ['ID', '印度尼西亚', 180],
+  ['PH', '菲律宾', 180], ['AE', '阿联酋', 300], ['TR', '土耳其', 350], ['BR', '巴西', 420], ['AR', '阿根廷', 450],
+  ['CL', '智利', 460], ['PY', '巴拉圭', 460], ['ZA', '南非', 420],
+] as [string, string, number][]
+export const commonRegionLatencyEntries: RegionLatencyEntry[] = commonRegionLatencyTuples.map(([code, name, reference]) => ({ code, name, reference }))
+
+export const normalizeRegionCode = (value: string) => {
+  const code = value.trim().toUpperCase()
+  return code === 'UK' ? 'GB' : code
+}
+
+export function parseRegionLatencyRules(value: string) {
+  const result = new Map<string, number>()
+  for (const part of value.split(/[,，;；\n\r]+/)) {
+    const match = /^\s*([A-Za-z]{2})\s*[:：]\s*(\d+(?:\.\d+)?)\s*$/.exec(part)
+    if (!match) continue
+    const limit = Number(match[2])
+    if (!Number.isFinite(limit) || limit < 0) continue
+    result.set(normalizeRegionCode(match[1]), limit)
+  }
+  return result
+}
+
+export function invalidRegionLatencyRules(value: string) {
+  return value.split(/[,，;；\n\r]+/).map(item => item.trim()).filter(Boolean)
+    .filter(item => !/^\s*[A-Za-z]{2}\s*[:：]\s*\d+(?:\.\d+)?\s*$/.test(item))
+}
+
+export function appendRegionLatencyRule(current: string, code: string, limit: number) {
+  const rules = parseRegionLatencyRules(current)
+  rules.set(normalizeRegionCode(code), limit)
+  return [...rules].map(([key, value]) => key + ':' + value).join(', ')
+}
+
+export type RegionFilterDiagnostics = {
+  total_before: number
+  filtered?: number
+  counts?: Record<string, number>
+  regions?: { code: string; limit: number; count: number; min_latency: number | null; reasons?: Record<string, number> }[]
+  region_latency?: { code: string; limit: number; count: number; min_latency: number | null; reasons?: Record<string, number> }
+}
+
+export function regionFilterDiagnosticsLabel(diagnostics?: RegionFilterDiagnostics | null) {
+  if (!diagnostics || !diagnostics.filtered) return ''
+  const reasonLabels: Record<string, string> = { over_limit: '超过上限', status: '检测未通过', missing_latency: '缺少实测延迟', other: '其他筛选条件' }
+  const counts = Object.entries(diagnostics.counts ?? {}).map(([key, count]) => (reasonLabels[key] ?? key) + ' ' + count + ' 个')
+  const regions = (diagnostics.regions?.length ? diagnostics.regions : diagnostics.region_latency ? [diagnostics.region_latency] : [])
+    .map(region => {
+      const detail = Object.entries(region.reasons ?? {}).map(([key, count]) => (reasonLabels[key] ?? key) + ' ' + count + ' 个').join('、')
+      const latency = region.min_latency == null ? '无实测延迟' : '最低实测 ' + region.min_latency + 'ms'
+      return region.code + '（上限 ' + region.limit + 'ms，' + latency + (detail ? '，' + detail : '') + '）'
+    })
+  return '当前共 ' + diagnostics.total_before + ' 个节点，其中 ' + diagnostics.filtered + ' 个被「按地区延迟上限」过滤。' +
+    (regions.length ? '各地区：' + regions.join('；') + '。' : counts.length ? '原因：' + counts.join('、') + '。' : '')
+}
+
+export function suggestionEmptyMessage(diagnostics: RegionFilterDiagnostics | null | undefined, group: string) {
+  return regionFilterDiagnosticsLabel(diagnostics) || (group === 'turn'
+    ? '请先完成 TURN 中继测试，或放宽推荐门槛。'
+    : '可运行所选项目的检测，或放宽推荐门槛。')
+}
 export const taskKinds: Record<TaskKind, string> = { detect: '节点检测', refresh: '来源刷新', quality: 'IP 质量查询', workflow: '完整流程', watch: '直链变更检测' }
 export const detectionLevels: Record<DetectionLevel, string> = { quick: '基础连通', standard: 'TURN 服务测试', full: 'TURN 代理中继测试' }
 export const detectionGroups: Record<DetectionGroup, string> = { all: '所有可测速节点', cdn: 'CDN IP 测速', turn: 'TURN / STUN（按等级）', turn_server: 'TURN 服务测试', turn_relay: 'TURN 代理中继测试' }

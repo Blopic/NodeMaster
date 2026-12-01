@@ -192,6 +192,8 @@ class TaskManager:
                         hosts = [host for host in hosts if host not in edge_known_hosts or host in turn_hosts]
                 else:
                     selection = filters | {"enabled": 1}
+                    if options.get("only_passed"):
+                        selection["status"] = "passed"
                     if ids:
                         selection["ids"] = ids
                     if group != "all":

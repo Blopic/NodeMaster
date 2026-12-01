@@ -9,13 +9,14 @@ import httpx
 
 from .config import Settings
 from .network_info import classify_ip
+from .offline_geo import OfflineGeoDatabase
 from .sources import public_address
 from .store import Store
 
 PROVIDERS = ("ipinfo", "abuseipdb")
 KEY_PROVIDERS = (*PROVIDERS, "ipapi")
 PUBLIC_PROVIDERS = ("ipapi", "ipwhois", "dbip")
-LOCATION_PROVIDERS = ("dbip", "ipinfo", "ipapi", "ipwhois", "abuseipdb")
+LOCATION_PROVIDERS = ("offline", "dbip", "ipinfo", "ipapi", "ipwhois", "abuseipdb")
 FLAGS = ("vpn", "proxy", "hosting", "datacenter", "tor", "relay", "mobile")
 FLAG_COST = {"vpn": 15, "proxy": 15, "tor": 30, "relay": 10}
 
@@ -130,7 +131,9 @@ class QualityService:
         self.next_request = {p: 0.0 for p in sources}
         self.cooldown = {p: 0.0 for p in sources}
         self.rate_locks = {p: asyncio.Lock() for p in sources}
+        self.inflight: dict[tuple[str, str], asyncio.Task[tuple[str, int]]] = {}
         self.keys = {p: store.get_setting(p + "_key", "", secret=True) for p in KEY_PROVIDERS}
+        self.offline_geo = OfflineGeoDatabase(store.directory / "geo")
 
     async def check(self, ip: str, *, force: bool = False, turn_type: bool = False,
                     manual: bool = False, cdn_type: bool = False) -> dict[str, Any]:
@@ -138,15 +141,26 @@ class QualityService:
             return {"status": "non_public_ip", "calls": 0}
         ip = ipaddress.ip_address(ip).compressed
         settings = self.settings
+        offline = self.offline_geo.lookup(ip)
+        if offline and any(key in offline for key in ("country", "asn")):
+            cached_offline = next((row for row in self.store.quality_profile_rows(ip)
+                                   if row["provider"] == "offline"), None)
+            if not cached_offline or datetime.fromisoformat(cached_offline["checked"]) < datetime.now(UTC) - timedelta(hours=settings.quality_cache_hours):
+                self.store.save_quality(ip, "offline", "passed", offline, {})
         allow_third_party = not cdn_type or turn_type or manual or settings.quality_cdn_third_party_enabled
         if allow_third_party:
             enabled = {name: self.keys[name] for name in PROVIDERS if self.keys[name]}
             enabled.update({name: self.keys.get(name, "") for name in PUBLIC_PROVIDERS
                             if getattr(self.settings, "quality_" + name + "_enabled")})
+            # A local MMDB is the primary location source and avoids third-party
+            # per-IP rate limits.  Keep optional providers for additional risk/type data.
+            if offline and offline.get("country"):
+                enabled.pop("dbip", None)
         else:
-            enabled = {"dbip": ""} if settings.quality_dbip_enabled else {}
+            enabled = ({"dbip": ""} if settings.quality_dbip_enabled and not (offline and offline.get("country")) else {})
         type_fallback = turn_type and settings.quality_turn_type_fallback
-        if not enabled and not type_fallback:
+        offline_cached = bool(offline and any(key in offline for key in ("country", "asn")))
+        if not enabled and not type_fallback and not offline_cached:
             return {"status": "no_providers", "calls": 0}
         cutoff = datetime.now(UTC) - timedelta(hours=settings.quality_cache_hours)
         rows = self.store.quality_profile_rows(ip)
@@ -167,11 +181,22 @@ class QualityService:
                     return "no_location", 0
             if self.cooldown[name] > monotonic():
                 return "rate_limited", 0
-            return await self.query(ip, name, key, settings)
+            token = (ip, name)
+            existing = self.inflight.get(token)
+            if existing is not None:
+                state, _ = await asyncio.shield(existing)
+                return ("cached" if state in {"passed", "cached"} else state), 0
+            task = asyncio.create_task(self.query(ip, name, key, settings))
+            self.inflight[token] = task
+            task.add_done_callback(lambda done, token=token, task=task:
+                                   self.inflight.pop(token, None) if self.inflight.get(token) is task else None)
+            return await asyncio.shield(task)
 
         results = await asyncio.gather(*(check_provider(name, key, for_location=name in PUBLIC_PROVIDERS)
                                          for name, key in enabled.items()))
         states = {name: state for name, (state, _) in zip(enabled, results, strict=True)}
+        if offline_cached:
+            states["offline"] = "cached"
         calls = sum(count for _, count in results)
         rows = self.store.quality_profile_rows(ip) if calls else rows
         if (allow_third_party and settings.quality_dbip_enabled and settings.quality_location_fallback

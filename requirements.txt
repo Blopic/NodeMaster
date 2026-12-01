@@ -8,3 +8,4 @@ cryptography>=45,<50
 aioice==0.13.0
 APScheduler>=3.11,<4
 python-dotenv>=1.0,<2
+maxminddb>=2.6,<3

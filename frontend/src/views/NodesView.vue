@@ -7,8 +7,8 @@ import FilterChoices from '../components/FilterChoices.vue'
 import ExportDialog from '../components/ExportDialog.vue'
 import RegionLatencyInput from '../components/RegionLatencyInput.vue'
 import RelayCapabilities from '../components/RelayCapabilities.vue'
-import { copyText, copyableAddress, countryFilterKey, countryLabel, dateLabel, detectionGroups, detectionLevelLabel, errorMessage, filterParams, ipTypeLabel, ipTypes, locationLabel, metric, protocols, protocolLabel, readFilterPreset, relayModeFilters, relayStatusLabel, request, send, stateLabel, writeFilterPreset,
-  type DetectionGroup, type Filters, type NetworkNode, type NodeWorkspace, type Source } from '../api'
+import { copyText, copyableAddress, countryFilterKey, countryLabel, dateLabel, detectionGroups, detectionLevelLabel, errorMessage, filterParams, ipTypeLabel, ipTypes, locationLabel, metric, protocols, protocolLabel, readFilterPreset, regionFilterDiagnosticsLabel, relayModeFilters, relayStatusLabel, request, send, stateLabel, writeFilterPreset,
+  type DetectionGroup, type Filters, type NetworkNode, type NodeWorkspace, type RegionFilterDiagnostics, type Source } from '../api'
 
 type RetainPreview = { kept: number; removed: number; token: string }
 const props = defineProps<{ preset: Record<string, string | boolean>; workspace: NodeWorkspace }>()
@@ -21,6 +21,7 @@ const sources = ref<Source[]>([])
 type RegionCount = { country: string | null; count: number }
 const regions = ref<RegionCount[]>([])
 const filteredRegions = ref<RegionCount[]>()
+const filterDiagnostics = ref<RegionFilterDiagnostics>()
 const total = ref(0)
 const page = ref(1)
 const pages = computed(() => Math.max(1, Math.ceil(total.value / pageSize)))
@@ -72,7 +73,7 @@ const rowGroups = computed(() => {
   }
   return Array.from(groups, ([country, rows]) => ({ country, rows }))
 })
-const detection = reactive({ group: 'all' as DetectionGroup, scope: 'filtered', onlyExpired: true, fast: true })
+const detection = reactive({ group: 'all' as DetectionGroup, scope: 'filtered', onlyExpired: true, onlyPassed: false, fast: true })
 const singleTarget = ref<NetworkNode>()
 const speedGroups = ['all', 'cdn', 'turn_server', 'turn_relay'] as const
 const isTurn = (protocol: unknown) => ['turn', 'turns', 'stun'].includes(String(protocol))
@@ -115,7 +116,7 @@ function makeFilters(): Filters {
     if (['region_latency_limits', 'per_region_limit'].includes(key) && !['cdn', 'all'].includes(props.workspace)) continue
     if (text) filters[key] = text
   }
-  for (const key of choiceKeys) if (choices[key].length) filters[key] = [...choices[key]]
+  for (const key of choiceKeys) if (choices[key].length && !(props.workspace === 'cdn' && key === 'ip_type')) filters[key] = [...choices[key]]
   if (enabled) filters.enabled = enabled === 'true'
   if (recommended) filters.recommended = true
   return filters
@@ -125,11 +126,12 @@ async function load() {
   loading.value = true
   const params = filterParams({ ...applied.value, limit: pageSize, offset: (page.value - 1) * pageSize })
   try {
-    const data = await request<{ items: NetworkNode[]; total: number; regions?: RegionCount[] }>('/api/nodes?' + params)
+    const data = await request<{ items: NetworkNode[]; total: number; regions?: RegionCount[]; filter_diagnostics?: RegionFilterDiagnostics }>('/api/nodes?' + params)
     if (requestId !== version) return
     rows.value = data.items
     total.value = data.total
     filteredRegions.value = data.regions
+    filterDiagnostics.value = data.filter_diagnostics
     if (page.value > pages.value) page.value = pages.value
   } catch (e) { if (requestId === version) error.value = errorMessage(e) }
   finally { if (requestId === version) loading.value = false }
@@ -153,6 +155,7 @@ async function restoreFilters() {
     const value = filters[key]
     choices[key] = Array.isArray(value) ? value : typeof value === 'string' && value ? [value] : []
   }
+  if (props.workspace === 'cdn') choices.ip_type = []
   choices.protocol = choices.protocol.filter(value => visibleProtocols.includes(value))
   choices.country = [...new Set(choices.country.map(countryFilterKey))]
   if (advancedKeys.some(key => filters[key] != null)) advanced.value = true
@@ -160,7 +163,7 @@ async function restoreFilters() {
 }
 function presetFilters() {
   const current = makeFilters()
-  return Object.fromEntries([...presetKeys, ...choiceKeys].filter(key => current[key] != null &&
+  return Object.fromEntries([...presetKeys, ...choiceKeys].filter(key => !(props.workspace === 'cdn' && key === 'ip_type') && current[key] != null &&
     (key !== 'ascending' || current[key]) && (key !== 'sort' || current[key] !== 'recent')).map(key => [key, current[key]!]))
 }
 watch(presetFilters, async filters => {
@@ -204,6 +207,7 @@ function open(kind: NonNullable<typeof modal.value>, target?: NetworkNode) {
   modalError.value = ''
   singleTarget.value = target
   detection.scope = picked.value.length ? 'picked' : 'filtered'
+  detection.onlyPassed = kind === 'quality' && props.workspace === 'turn' && !target
   const activeProtocols = applied.value.protocol
   detection.group = target?.protocol === 'stun' || (!target && Array.isArray(activeProtocols) && activeProtocols.length === 1 && activeProtocols[0] === 'stun') ? 'turn_server' :
     isTurn(target?.protocol) || props.workspace === 'turn' ? 'turn_relay' : allowedSpeedGroups.value[0]
@@ -226,6 +230,7 @@ function start() {
       only_expired: detection.onlyExpired, fast: kind === 'detect' && detection.fast,
       ...(target ? { ids: [target.id], filters: { workspace: props.workspace } }
         : { filters: selectedFilters(detection.scope) }),
+      ...(kind === 'quality' && detection.onlyPassed ? { only_passed: true } : {}),
     })
     modal.value = undefined
     if (kind === 'detect' && !target) emit('focusTask', result.task_id)
@@ -286,7 +291,7 @@ onMounted(async () => {
         <FilterChoices v-model="choices.protocol" label="协议" :options="visibleProtocols.map(value => ({ value, label: protocolLabel(value) }))" />
         <FilterChoices v-model="choices.status" label="检测状态" :options="statuses.map(value => ({ value, label: stateLabel(value) }))" />
         <FilterChoices v-model="choices.country" label="地区" :options="regionOptions" />
-        <FilterChoices v-model="choices.ip_type" label="IP 类型" :options="Object.entries(ipTypes).map(([value, label]) => ({ value, label }))" />
+        <FilterChoices v-if="workspace !== 'cdn'" v-model="choices.ip_type" label="IP 类型" :options="Object.entries(ipTypes).map(([value, label]) => ({ value, label }))" />
         <button type="button" class="button quiet advanced-toggle" :aria-expanded="advanced" @click="advanced = !advanced"><ListFilter :size="16" aria-hidden="true" /> 高级筛选<span v-if="advancedFilterCount" class="filter-count">{{ advancedFilterCount }}</span></button>
       </div>
       <div v-if="advanced" class="form-grid advanced-filters">
@@ -324,7 +329,7 @@ onMounted(async () => {
         <button type="button" class="button quiet" :disabled="busy" @click="open('metadata')">加标签</button><button type="button" class="button danger" :disabled="busy" @click="mutate('delete')">删除</button><button type="button" class="button quiet" @click="picked = []">清除选择</button></template>
     </div>
     <div v-if="rows.length" class="table-wrap"><table class="data-table">
-      <thead><tr><th><input type="checkbox" :checked="allPicked" aria-label="选择本页" @change="togglePage" /></th><th>名称 / 地址</th><th>协议</th><th>检测状态</th><th>延迟</th><th v-if="workspace === 'cdn' || workspace === 'all'">下载速度</th><th>地区 / IP 类型</th><th>最近检测</th><th>操作</th></tr></thead>
+      <thead><tr><th><input type="checkbox" :checked="allPicked" aria-label="选择本页" @change="togglePage" /></th><th>名称 / 地址</th><th>协议</th><th>检测状态</th><th>延迟</th><th v-if="workspace === 'cdn' || workspace === 'all'">下载速度</th><th>地区<span v-if="workspace === 'turn' || rowGroups.some(group => group.rows.some(row => row.protocol !== 'cdn'))"> / IP 类型</span></th><th>最近检测</th><th>操作</th></tr></thead>
       <tbody v-for="group in rowGroups" :key="group.country ?? 'unknown'">
         <tr v-if="applied.sort === 'region'"><th class="region-heading" scope="rowgroup" :colspan="workspace === 'cdn' || workspace === 'all' ? 9 : 8">{{ countryLabel(group.country) }}</th></tr>
         <tr v-for="row in group.rows" :key="row.id">
@@ -340,12 +345,12 @@ onMounted(async () => {
           <RelayCapabilities v-if="row.protocol === 'turn' || row.protocol === 'turns'" :capabilities="row.relay_capabilities" />
         </td>
         <td>{{ metric(row.latency, ' ms') }}</td><td v-if="workspace === 'cdn' || workspace === 'all'">{{ metric(row.speed, ' Mbps') }}</td>
-        <td>{{ locationLabel(row.location) }}<small class="muted block">{{ row.location?.colo ? '实测边缘 · ' : '' }}{{ ipTypeLabel(row.ip_type) }}</small><small v-if="row.quality_score != null" class="muted block">风险参考分 {{ metric(row.quality_score) }}</small></td><td>{{ dateLabel(row.tested) }}</td>
+        <td><span>{{ locationLabel(row.location) }}</span><small v-if="row.location?.colo" class="muted block">实测边缘地区（筛选优先）</small><small v-if="row.protocol !== 'cdn'" class="muted block">{{ ipTypeLabel(row.ip_type) }}</small><small v-if="row.database_location" class="muted block">IP 归属：{{ locationLabel(row.database_location) }}</small><a v-if="row.database_location?.provider === 'dbip'" class="muted block" href="https://db-ip.com" target="_blank" rel="noreferrer">IP Geolocation by DB-IP</a><small v-if="row.quality_score != null" class="muted block">风险参考分 {{ metric(row.quality_score) }}</small></td><td>{{ dateLabel(row.tested) }}</td>
         <td><div class="toolbar"><button type="button" class="button quiet" :aria-label="'查看 ' + row.name + ' 详情'" @click="detail = row.id">详情</button>
           <button v-if="row.enabled && ['cdn', 'turn', 'turns', 'stun'].includes(row.protocol)" type="button" class="button quiet" :aria-label="'测速 ' + row.name" @click="open('detect', row)">测速</button></div></td>
       </tr></tbody>
     </table></div>
-    <div v-else class="empty-state" role="status"><strong>{{ loading ? '正在读取节点…' : '没有符合条件的节点' }}</strong><span v-if="!loading">可以导入新节点，或试试调整筛选条件。</span></div>
+    <div v-else class="empty-state" role="status"><strong>{{ loading ? '正在读取节点…' : '没有符合条件的节点' }}</strong><span v-if="!loading && filterDiagnostics">{{ regionFilterDiagnosticsLabel(filterDiagnostics) || '请检查当前筛选条件。' }}</span><span v-if="!loading">可以导入新节点，或试试调整筛选条件。</span></div>
     <footer class="table-footer"><span>第 {{ page }} / {{ pages }} 页 · 每页 {{ pageSize }} 条</span><div class="toolbar"><button type="button" class="button icon-button" aria-label="上一页" :disabled="page <= 1 || loading" @click="page--"><ChevronLeft :size="18" aria-hidden="true" /></button><button type="button" class="button icon-button" aria-label="下一页" :disabled="page >= pages || loading" @click="page++"><ChevronRight :size="18" aria-hidden="true" /></button></div></footer>
   </section>
   <NodeDetail v-if="detail !== undefined" :id="detail" @close="detail = undefined" @quality-checked="qualityChecked" />
@@ -367,6 +372,7 @@ onMounted(async () => {
         <p v-else-if="!singleTarget" class="muted">只测试已启用且支持所选项目的节点。</p>
       </template>
       <label v-else class="check"><input v-model="detection.onlyExpired" type="checkbox" /> 仅更新过期或缺少的结果</label>
+      <label v-if="modal === 'quality' && workspace === 'turn'" class="check"><input v-model="detection.onlyPassed" type="checkbox" /> 仅查询测速通过的 TURN 节点</label>
       <p v-if="modal === 'quality'" class="muted">相同公网 IP 只查一次。家宽、商宽和教育网等分类取自支持用途查询的服务，可在设置中启用。</p>
       <div class="dialog-actions"><button type="submit" class="button primary" :disabled="busy">加入队列</button></div>
     </form>

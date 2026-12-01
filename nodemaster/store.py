@@ -37,7 +37,8 @@ LOCATION_COUNTRY = f"upper(trim(json_extract({NODE_LOCATION},'$.country')))"
 NODE_COUNTRY = f"CASE WHEN {LOCATION_COUNTRY} NOT IN ('','UNKNOWN','未知','地区未知') THEN {LOCATION_COUNTRY} END"
 NODE_IP_TYPE = "COALESCE(nt.type, CASE WHEN r.edge_location IS NOT NULL THEN 'hosting' END, 'unknown')"
 NODE_STATUS = "COALESCE(r.status,CASE WHEN n.protocol IN ('cdn','turn','turns','stun') THEN 'untested' ELSE 'unsupported' END)"
-REGION_LIMIT_RE = re.compile(r"^([A-Za-z]{2})\s*:\s*(\d+(?:\.\d+)?)$")
+REGION_LIMIT_RE = re.compile(r"^([A-Za-z]{2})\s*[:：]\s*(\d+(?:\.\d+)?)$")
+REGION_ALIASES = {"UK": "GB"}
 
 
 def now() -> str:
@@ -60,7 +61,7 @@ def parse_region_latency_limits(value: Any) -> dict[str, float]:
     if not isinstance(value, str):
         raise ValueError("地区延迟规则格式无效")
     rules: dict[str, float] = {}
-    for item in re.split(r"[,，;\n\r]+", value):
+    for item in re.split(r"[,，;；\n\r]+", value):
         item = item.strip()
         if not item:
             continue
@@ -68,12 +69,13 @@ def parse_region_latency_limits(value: Any) -> dict[str, float]:
         if not match:
             raise ValueError("地区延迟规则需使用 CC:毫秒，多个规则用逗号分隔")
         country, raw_limit = match.groups()
+        country = REGION_ALIASES.get(country.upper(), country.upper())
         if country.upper() in rules:
             raise ValueError("地区延迟规则不能重复")
         limit = float(raw_limit)
         if not limit >= 0:
             raise ValueError("地区延迟上限须为非负数")
-        rules[country.upper()] = limit
+        rules[country] = limit
     return rules
 
 
@@ -117,6 +119,40 @@ def filter_region_rows(rows: list[dict[str, Any]], filters: dict[str, Any]) -> l
             row["latency"] if row.get("latency") is not None else float("inf"), row["id"]))
         kept.update(id(row) for row in ranked[:per_region])
     return [row for row in selected if id(row) in kept]
+
+
+def region_filter_diagnostics(rows: list[dict[str, Any]], filters: dict[str, Any], selected: list[dict[str, Any]]) -> dict[str, Any]:
+    """Summarize why region latency rules removed rows from a result set."""
+    rules = parse_region_latency_limits(filters.get("region_latency_limits"))
+    if not rules:
+        return {}
+    selected_ids = {id(row) for row in selected}
+    counts: dict[str, int] = {}
+    regions: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        if id(row) in selected_ids or row.get("protocol") != "cdn":
+            continue
+        country = _region_key(row)
+        if country not in rules:
+            continue
+        detail = regions.setdefault(country, {"code": country, "limit": rules[country], "count": 0,
+                                              "min_latency": None, "reasons": {}})
+        latency = row.get("latency")
+        if latency is not None and (detail["min_latency"] is None or latency < detail["min_latency"]):
+            detail["min_latency"] = latency
+        if row.get("status") != "passed":
+            reason = "status"
+        elif latency is None:
+            reason = "missing_latency"
+        elif latency > rules[country]:
+            reason = "over_limit"
+        else:
+            reason = "other"
+        detail["count"] += 1
+        detail["reasons"][reason] = detail["reasons"].get(reason, 0) + 1
+        counts[reason] = counts.get(reason, 0) + 1
+    return {"total_before": len(rows), "filtered": sum(item["count"] for item in regions.values()),
+            "counts": counts, "regions": list(regions.values())}
 
 
 class Store:
@@ -422,7 +458,8 @@ class Store:
             items = [item for item in items if mode_passes(item)]
         all_items = items
         if post_filter:
-            items = filter_region_rows(items, filters)
+            before_region = items
+            items = filter_region_rows(before_region, filters)
             all_items = items
             total = len(items)
             if limit >= 0:
@@ -437,6 +474,13 @@ class Store:
                 counts[country] = counts.get(country, 0) + 1
             result["regions"] = [{"country": None if key == "UNKNOWN" else key, "count": counts[key]}
                                  for key in sorted(counts)]
+            if filters.get("region_latency_limits") and total == 0:
+                diagnostics = region_filter_diagnostics(before_region, filters, items)
+                if diagnostics.get("regions"):
+                    first = diagnostics["regions"][0]
+                    diagnostics["region_latency"] = {"code": first["code"], "min_latency": first["min_latency"],
+                                                       "limit": first["limit"], "count": first["count"]}
+                result["filter_diagnostics"] = diagnostics
         return result
 
     def node_regions(self, workspace: str | None = None) -> list[dict[str, Any]]:

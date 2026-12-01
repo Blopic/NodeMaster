@@ -227,3 +227,13 @@ pre { margin: 7px 0; border: 1px solid var(--line); border-radius: 7px; backgrou
 @media (prefers-reduced-motion: no-preference) {
   .button, .stat, .sidebar nav a { transition: background-color .15s, border-color .15s; }
 }
+.region-code-panel { margin-top: 8px; padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: #fafafe; }
+.region-code-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(125px, 1fr)); gap: 6px; max-height: 250px; overflow: auto; }
+.region-code-item { display: grid; grid-template-columns: 28px 1fr auto; gap: 5px; align-items: center; text-align: left; padding: 7px 8px; border: 1px solid #e3e2ee; border-radius: 6px; background: #fff; color: var(--ink); cursor: pointer; }
+.region-code-item:hover, .region-code-item:focus-visible { border-color: var(--accent); background: var(--accent-light); }
+.region-code-item span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.region-code-item small { color: var(--muted); font-size: 11px; }
+.region-preset-actions { align-items: center; }
+.preset-name { max-width: 170px; }
+.offline-geo-status { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: #fafafe; }
+.offline-geo-status p { margin: 3px 0 0; }

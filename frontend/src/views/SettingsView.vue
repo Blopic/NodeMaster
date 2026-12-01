@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { Save, Shield, Route } from 'lucide-vue-next'
-import { diagnosticLabel, errorMessage, metric, recommendationLabels, relayModes, request, send, type RecommendationWeights, type RelayMode } from '../api'
+import { dateLabel, diagnosticLabel, errorMessage, metric, recommendationLabels, relayModes, request, send, type RecommendationWeights, type RelayMode } from '../api'
 
 type Section = 'cdn' | 'execution' | 'ranking' | 'quality'
 type Numeric = { key: string; label: string; min: number; max: number; step?: number }
@@ -48,6 +48,8 @@ type Settings = Record<string, string | number | boolean> & {
 }
 type SettingsResponse = Omit<Settings, 'provider_keys'> & { provider_keys: Record<Provider, boolean> }
 type ExitResult = { ip: string; family: number; latency_ms: number }
+type OfflineGeoKind = 'country' | 'asn'
+type OfflineGeoStatus = { available: boolean; country?: boolean; asn?: boolean; asn_available?: boolean; source_label?: string | null; source?: { country?: string; asn?: string }; license?: string; license_url?: string; country_count?: number | null; updated?: string | null; path?: string | null; message?: string | null; databases?: Record<OfflineGeoKind, { available: boolean; updated?: string | null }>; update?: { updated: Record<string, unknown>; errors: Record<string, string> } }
 const tab = ref<Section>(location.hash === '#settings-ranking' ? 'ranking' : 'cdn')
 const settings = ref<Settings>()
 const configured = ref<Record<Provider, boolean>>({ ipinfo: false, abuseipdb: false, ipapi: false })
@@ -63,6 +65,8 @@ const exitError = ref('')
 const directExit = ref<ExitResult>()
 const proxyExit = ref<ExitResult>()
 const providers = { ipinfo: 'IPinfo', abuseipdb: 'AbuseIPDB', ipapi: 'ipapi.is（可选）' }
+const offlineGeo = ref<OfflineGeoStatus>()
+const offlineGeoBusy = ref(false)
 const targetBusy = ref(false)
 const targetMessage = ref('')
 const savedTarget = ref('')
@@ -81,8 +85,9 @@ function targetSettings(options?: Settings) {
 watch(target, () => { targetMessage.value = '' })
 
 function receive(value: SettingsResponse) {
-  const { provider_keys, ...options } = value
+  const { provider_keys, offline_geo, ...options } = value as SettingsResponse & { offline_geo?: OfflineGeoStatus }
   configured.value = provider_keys
+  offlineGeo.value = offline_geo
   settings.value = options as Settings
   savedTarget.value = JSON.stringify(targetSettings(settings.value))
   targetMessage.value = ''
@@ -92,8 +97,24 @@ async function load() {
   try {
     receive(await request<SettingsResponse>('/api/settings'))
     usage.value = (await request<{ records: typeof usage.value }>('/api/ip-quality/usage')).records
+    offlineGeo.value = await request<OfflineGeoStatus>('/api/quality/offline-geo').catch(() => undefined)
   } catch (e) { error.value = errorMessage(e) }
 }
+async function updateOfflineGeo() {
+  if (offlineGeoBusy.value) return
+  offlineGeoBusy.value = true; error.value = ''; notice.value = ''
+  try {
+    offlineGeo.value = await send<OfflineGeoStatus>('/api/quality/offline-geo/update')
+    const failed = Object.keys(offlineGeo.value.update?.errors || {})
+    notice.value = failed.length ? `离线 IP 地区库部分更新失败：${failed.join('、')}` : (offlineGeo.value.available ? '离线 IP 地区库已更新。' : (offlineGeo.value.message || '离线库暂不可用。'))
+  }
+  catch (e) { error.value = errorMessage(e) }
+  finally { offlineGeoBusy.value = false }
+}
+function geoAvailable(kind: OfflineGeoKind) {
+  return offlineGeo.value?.databases?.[kind]?.available ?? offlineGeo.value?.[kind] ?? false
+}
+function geoUpdated(kind: OfflineGeoKind) { return offlineGeo.value?.databases?.[kind]?.updated }
 async function save() {
   if (!settings.value || busy.value) return
   busy.value = true; error.value = ''; notice.value = ''
@@ -228,6 +249,8 @@ onMounted(load)
       </template>
       <template v-else>
         <div class="settings-block"><h3><Shield :size="17" aria-hidden="true" /> 查询服务</h3><p class="muted">公网 IP 会发送给已启用的查询服务。已保存的密钥不会回显。</p>
+          <div class="offline-geo-status" role="status"><div><strong>离线 IP 地区与 ASN 库</strong><p class="muted">国家库：{{ geoAvailable('country') ? '可用' : '未安装' }} · ASN 库：{{ geoAvailable('asn') ? '可用' : '未安装' }}<span v-if="geoUpdated('country')"> · 国家库更新于 {{ dateLabel(geoUpdated('country')!) }}</span><span v-if="geoUpdated('asn')"> · ASN 库更新于 {{ dateLabel(geoUpdated('asn')!) }}</span></p><p v-if="offlineGeo?.message" class="muted">{{ offlineGeo.message }}</p><p v-if="offlineGeo?.source_label === 'DB-IP Lite MMDB'" class="muted">数据来源：DB-IP Lite，{{ offlineGeo.license || 'CC BY 4.0' }}。<a :href="offlineGeo.source?.country || 'https://db-ip.com'" target="_blank" rel="noreferrer">IP Geolocation by DB-IP</a><span v-if="offlineGeo.license_url"> · <a :href="offlineGeo.license_url" target="_blank" rel="noreferrer">许可条款</a></span> · 地区信息仅供参考。</p></div><button type="button" class="button" :disabled="offlineGeoBusy" @click="updateOfflineGeo">{{ offlineGeoBusy ? '更新中…' : offlineGeo?.available ? '检查更新' : '下载离线库' }}</button></div>
+          <p class="muted">CDN 地区筛选优先使用实测边缘机房；没有实测边缘时才回退到 IP 归属地。</p>
           <label class="check"><input v-model="settings.quality_cdn_third_party_enabled" type="checkbox" /> CDN 优选节点测速时查询第三方 IP 质量</label>
           <p class="muted">关闭后，CDN 测速通过响应头和基础地区数据识别边缘位置。可在节点详情手动查询 IP 质量。</p>
           <div class="toolbar">
