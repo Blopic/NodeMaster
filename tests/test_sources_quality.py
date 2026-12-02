@@ -109,23 +109,25 @@ async def test_fake_ip_source_uses_authenticated_public_dns_and_pins_alternate_a
     assert attempts == ["185.199.108.133", "185.199.109.133", "2606:4700::1111"]
 
 
-async def test_fake_ip_source_rejects_nonpublic_doh_alias_address(monkeypatch):
+async def test_fake_ip_source_uses_public_a_when_aaaa_alias_is_nonpublic(monkeypatch):
     async def addresses(*args, **kwargs):
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.19.1.10", 443))]
 
     monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", addresses)
 
     def handler(request):
-        assert request.url.host == "cloudflare-dns.com"
-        record = (1, "185.199.108.133") if request.url.params["type"] == "A" else (28, "::ffff:127.0.0.1")
-        return httpx.Response(200, json={"Status": 0, "Answer": [
-            {"name": "sources.example.", "type": 5, "data": "alias.example."},
-            {"name": "alias.example.", "type": record[0], "data": record[1]},
-        ]})
+        if request.url.host == "cloudflare-dns.com":
+            record = (1, "185.199.108.133") if request.url.params["type"] == "A" else (28, "::ffff:127.0.0.1")
+            return httpx.Response(200, json={"Status": 0, "Answer": [
+                {"name": "sources.example.", "type": 5, "data": "alias.example."},
+                {"name": "alias.example.", "type": record[0], "data": record[1]},
+            ]})
+        assert request.url.host == "185.199.108.133"
+        assert request.headers["Host"] == "sources.example"
+        return httpx.Response(200, text="192.0.2.1:443\n")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        with pytest.raises(NodeInputError, match="非公网"):
-            await public_get(client, "https://sources.example/nodes.txt", 5)
+        assert await public_get(client, "https://sources.example/nodes.txt", 5) == "192.0.2.1:443\n"
 
 
 async def test_fake_ip_source_keeps_download_budget_after_public_dns(monkeypatch):

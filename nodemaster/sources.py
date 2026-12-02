@@ -228,12 +228,13 @@ async def resolve_over_https(client: httpx.AsyncClient, host: str, timeout: floa
         except (ValueError, TypeError, KeyError, AttributeError) as exc:
             raise NodeInputError("无法读取公网 DNS 响应") from exc
 
-    ipv4, ipv6 = await asyncio.gather(lookup("A", 1, 4), lookup("AAAA", 28, 6))
-    addresses = list(dict.fromkeys(ipv4 + ipv6))
+    answers = await asyncio.gather(lookup("A", 1, 4), lookup("AAAA", 28, 6), return_exceptions=True)
+    addresses = list(dict.fromkeys(
+        address for answer in answers if isinstance(answer, list)
+        for address in answer if public_address(address)
+    ))
     if not addresses:
         raise NodeInputError("无法获取远程来源的公网地址")
-    if not all(map(public_address, addresses)):
-        raise NodeInputError("远程地址解析到非公网地址")
     return addresses
 
 

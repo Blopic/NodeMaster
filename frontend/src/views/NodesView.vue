@@ -55,12 +55,12 @@ if (typeof props.preset.min_quality_score === 'string') {
 }
 const applied = ref<Filters>(makeFilters())
 const advancedKeys = ['enabled', 'source', 'tag', 'family', 'port', 'scope', 'max_latency', 'region_latency_limits', 'per_region_limit', 'min_speed',
-  'min_success', 'max_jitter', 'min_score', 'min_quality_score', 'recommended', 'ascending'] as const
-const presetKeys = [...advancedKeys, 'q', 'sort', 'relay_mode'] as const
+  'min_success', 'max_jitter', 'min_score', 'min_quality_score', 'recommended', 'ascending', 'sort'] as const
+const presetKeys = [...advancedKeys, 'q', 'relay_mode'] as const
 const hasFilter = computed(() => Object.keys(applied.value).some(key => !['workspace', 'sort', 'ascending'].includes(key)))
 const advancedFilterCount = computed(() => advancedKeys.reduce((count, key) => {
   const value = form[key]
-  return count + (value !== '' && value !== false ? 1 : 0)
+  return count + (value !== '' && value !== false && !(key === 'sort' && value === 'recent') ? 1 : 0)
 }, 0))
 const retainPreview = ref<RetainPreview>()
 const rowGroups = computed(() => {
@@ -141,6 +141,7 @@ async function load() {
 function apply() {
   error.value = ''; message.value = ''; picked.value = []
   applied.value = makeFilters()
+  void persistPreset()
   if (page.value === 1) void load()
   else page.value = 1
 }
@@ -169,7 +170,7 @@ async function restoreFilters() {
   if (props.workspace === 'cdn') choices.ip_type = []
   choices.protocol = choices.protocol.filter(value => visibleProtocols.includes(value))
   choices.country = [...new Set(choices.country.map(countryFilterKey))]
-  if (advancedKeys.some(key => filters[key] != null)) advanced.value = true
+  if (advancedKeys.some(key => filters[key] != null && !(key === 'sort' && filters[key] === 'recent'))) advanced.value = true
   applied.value = makeFilters()
 }
 function presetFilters() {
@@ -177,12 +178,12 @@ function presetFilters() {
   return Object.fromEntries([...presetKeys, ...choiceKeys].filter(key => !(props.workspace === 'cdn' && key === 'ip_type') && current[key] != null &&
     (key !== 'ascending' || current[key]) && (key !== 'sort' || current[key] !== 'recent')).map(key => [key, current[key]!]))
 }
-watch(presetFilters, async filters => {
+async function persistPreset() {
   if (!['cdn', 'turn'].includes(props.workspace) || restoringPreset.value || !filterForm.value?.checkValidity()) return
   presetError.value = ''
-  try { await writeFilterPreset(presetPath, { filters }) }
+  try { await writeFilterPreset(presetPath, { filters: presetFilters() }) }
   catch (e) { presetError.value = errorMessage(e) }
-}, { flush: 'post' })
+}
 function saveFilters() {
   if (!filterForm.value?.reportValidity()) return
   return run(async () => {
@@ -235,12 +236,15 @@ async function run(work: () => Promise<void>, isModal = false) {
 function start() {
   const kind = modal.value === 'quality' ? 'quality' : 'detect'
   const target = singleTarget.value
+  if (!target && detection.scope === 'picked' && !picked.value.length) {
+    modalError.value = '请先勾选至少一个节点。'
+    return
+  }
   return run(async () => {
     const result = await send<{ task_id: number }>('/api/tasks', {
       kind, group: kind === 'detect' ? detection.group : 'all',
       only_expired: detection.onlyExpired, fast: kind === 'detect' && detection.fast,
-      ...(target ? { ids: [target.id], filters: { workspace: props.workspace } }
-        : { filters: selectedFilters(detection.scope) }),
+      ...(target ? { ids: [target.id], filters: { workspace: props.workspace } } : selectedFilters(detection.scope)),
       ...(kind === 'quality' && detection.onlyPassed ? { only_passed: true } : {}),
     })
     modal.value = undefined
@@ -260,8 +264,8 @@ function mutate(action: 'enable' | 'disable' | 'delete' | 'metadata') {
   }, action === 'metadata')
 }
 function selectedFilters(scope: string) {
-  return scope === 'picked' ? { workspace: props.workspace, ids: picked.value }
-    : scope === 'all' ? { workspace: props.workspace } : applied.value
+  if (scope === 'picked') return { ids: [...picked.value], filters: { workspace: props.workspace } }
+  return { filters: scope === 'all' ? { workspace: props.workspace } : applied.value }
 }
 async function copyAddress(row: NetworkNode) {
   const address = copyableAddress(row)
@@ -303,6 +307,9 @@ onMounted(async () => {
         <FilterChoices v-model="choices.status" label="检测状态" :options="statuses.map(value => ({ value, label: stateLabel(value) }))" />
         <FilterChoices v-model="choices.country" label="地区" :options="regionOptions" />
         <FilterChoices v-if="workspace !== 'cdn'" v-model="choices.ip_type" label="IP 类型" :options="Object.entries(ipTypes).map(([value, label]) => ({ value, label }))" />
+        <label v-if="workspace === 'turn'" class="field">验证模式<select v-model="form.relay_mode"><option value="">所有中继验证模式</option><option v-for="(label, mode) in relayModeFilters" :key="mode" :value="mode">{{ label }}</option></select></label>
+        <button type="submit" class="button primary">应用筛选</button>
+        <button type="button" class="button" @click="resetFilters">重置筛选</button>
         <button type="button" class="button quiet advanced-toggle" :aria-expanded="advanced" @click="advanced = !advanced"><ListFilter :size="16" aria-hidden="true" /> 高级筛选<span v-if="advancedFilterCount" class="filter-count">{{ advancedFilterCount }}</span></button>
       </div>
       <div v-if="advanced" class="advanced-filters">
@@ -315,7 +322,6 @@ onMounted(async () => {
             <label v-if="workspace === 'cdn' || workspace === 'all'" class="field">CDN 地址版本<select v-model="form.family"><option value="">全部</option><option value="4">IPv4</option><option value="6">IPv6</option></select></label>
             <label class="field">端口<input v-model="form.port" type="number" min="1" max="65535" /></label>
             <label class="field">检测条件标识<input v-model="form.scope" placeholder="从节点历史中复制" /></label>
-            <label v-if="workspace === 'turn'" class="field"><span>验证模式</span><select v-model="form.relay_mode"><option value="">所有中继验证模式</option><option v-for="(label, mode) in relayModeFilters" :key="mode" :value="mode">{{ label }}</option></select></label>
           </div>
         </section>
         <section class="filter-group" aria-labelledby="performance-filter-heading">
@@ -338,7 +344,7 @@ onMounted(async () => {
             <RegionLatencyInput v-model="form.region_latency_limits" />
           </div>
         </section>
-        <div class="toolbar advanced-actions"><button type="submit" class="button primary">应用筛选</button><button type="button" class="button" @click="resetFilters">重置筛选</button><button type="button" class="button quiet" :disabled="busy || loading" @click="saveFilters">保存筛选配置</button></div>
+        <div class="toolbar advanced-actions"><button type="button" class="button quiet" :disabled="busy || loading" @click="saveFilters">保存筛选配置</button></div>
       </div>
     </form>
     <p v-if="presetError" class="error-text" role="alert">{{ presetError }}</p>
@@ -398,7 +404,7 @@ onMounted(async () => {
       <label v-else class="check"><input v-model="detection.onlyExpired" type="checkbox" /> 仅更新过期或缺少的结果</label>
       <label v-if="modal === 'quality' && workspace === 'turn'" class="check"><input v-model="detection.onlyPassed" type="checkbox" /> 仅查询测速通过的 TURN 节点</label>
       <p v-if="modal === 'quality'" class="muted">相同公网 IP 只查一次。家宽、商宽和教育网等分类取自支持用途查询的服务，可在设置中启用。</p>
-      <div class="dialog-actions"><button type="submit" class="button primary" :disabled="busy">加入队列</button></div>
+      <div class="dialog-actions"><button type="submit" class="button primary" :disabled="busy || (!singleTarget && detection.scope === 'picked' && !picked.length)">加入队列</button></div>
     </form>
     <div v-else-if="modal === 'retain'" class="stack">
       <template v-if="retainPreview">

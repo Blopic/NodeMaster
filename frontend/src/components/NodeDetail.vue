@@ -12,6 +12,7 @@ const error = ref('')
 const info = ref('')
 const busy = ref(false)
 const loading = ref(true)
+const forceQuality = ref(false)
 const tab = ref<'result' | 'history' | 'quality'>('result')
 const range = reactive({ start: '', end: '' })
 const history = ref<NodeDetail['history']>([])
@@ -74,7 +75,7 @@ async function refreshQuality() {
   busy.value = true; error.value = ''; info.value = ''
   try {
     const result = await send<{ status: string; calls: number; address: string; ip_type?: string; profile?: QualityProfile; history: QualityCheck[] }>(
-      '/api/nodes/' + props.id + '/ip-quality' + (node.value.quality_history.length && node.value.ip_type === 'unknown' ? '?force=true' : ''))
+      '/api/nodes/' + props.id + '/ip-quality' + (forceQuality.value ? '?force=true' : ''))
     node.value.quality_ip = result.address
     node.value.quality = result.profile ?? node.value.quality
     if (result.ip_type) node.value.ip_type = result.ip_type
@@ -151,7 +152,7 @@ onMounted(() => void load())
       </section>
 
       <section v-else class="detail-section">
-        <header class="panel-heading"><div><h3>IP 质量</h3><p class="muted">{{ node.quality_ip ? '节点端点 IP：' + node.quality_ip : '查询时解析域名' }}</p></div><button type="button" class="button" :disabled="busy" @click="refreshQuality">{{ busy ? '查询中…' : node.quality_history.length && node.ip_type === 'unknown' ? '重新查询 IP 质量' : '查询 IP 质量' }}</button></header>
+        <header class="panel-heading"><div><h3>IP 质量</h3><p class="muted">{{ node.quality_ip ? '节点端点 IP：' + node.quality_ip : '查询时解析域名' }}</p></div><label class="check"><input v-model="forceQuality" type="checkbox" /> 强制刷新缓存</label><button type="button" class="button" :disabled="busy" @click="refreshQuality">{{ busy ? '查询中…' : '查询 IP 质量' }}</button></header>
         <p class="muted">查询仅发送端点的公网 IP。数据源的判断可能不同。</p><p v-if="info" role="status">{{ info }}</p>
         <dl class="details-grid">
           <div v-if="node.location?.colo"><dt>实测 CDN 边缘</dt><dd>{{ locationLabel(node.location) }}</dd></div>

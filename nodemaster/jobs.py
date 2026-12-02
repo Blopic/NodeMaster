@@ -4,7 +4,7 @@ from ipaddress import IPv6Address, ip_address
 from typing import Any, Awaitable, Callable
 
 from .config import Settings
-from .nodes import TURN_TYPES, Node, NodeInputError
+from .nodes import TURN_TYPES, Node, NodeInputError, canonical_json
 from .probes import detect, scope_for
 from .store import Store, now
 
@@ -88,7 +88,7 @@ class TaskManager:
         async with self.lifecycle_lock:
             if self.closed:
                 raise RuntimeError("任务队列已关闭")
-            identity = kind + ":" + str(sorted(options.items()))
+            identity = kind + ":" + canonical_json(options)
             if identity in self.in_flight:
                 existing = next(ident for ident in self.in_flight_by_id if self.in_flight_by_id[ident] == identity)
                 row = await self.store.run_async(self.store.task, existing)

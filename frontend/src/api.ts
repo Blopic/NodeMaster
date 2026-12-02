@@ -306,6 +306,7 @@ export function distinctAlternateLocation(primary?: Location | null, alternate?:
 }
 const diagnosticLabels: Record<string, string> = {
   timeout: '连接或响应超时', dns_failed: '域名解析失败', tls_certificate: '证书校验失败', tls_failed: 'TLS 握手失败',
+  timeout_cooldown: '服务连续超时，已暂时冷却',
   authentication: '认证失败', echo_unconfigured: '未配置 UDP 回显端点', echo_family_mismatch: '回显与中继的 IP 版本不同',
   protocol_error: '协议响应无效', network_error: '网络连接失败', http_status: 'HTTP 状态异常',
   http_error: '查询服务返回错误', invalid_config: '检测配置无效', invalid_source: '来源内容或地址无效',

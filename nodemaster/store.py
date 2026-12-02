@@ -9,7 +9,7 @@ import re
 import sqlite3
 import threading
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable
@@ -190,8 +190,13 @@ class Store:
         """Run a synchronous Store operation outside the asyncio event loop."""
         return await asyncio.to_thread(operation, *args, **kwargs)
 
-    def _settings(self) -> Settings:
-        return Settings.model_validate(self.get_setting("app", {}))
+    def _settings(self, connection: sqlite3.Connection | None = None) -> Settings:
+        if connection is None:
+            values = self.get_setting("app", {})
+        else:
+            row = connection.execute("SELECT value FROM settings WHERE key='app'").fetchone()
+            values = json.loads(row[0]) if row else {}
+        return Settings.model_validate(values)
 
     def _backfill_offline_locations(self, addresses) -> int:
         """Persist local MMDB results for IPs seen during import or probing."""
@@ -386,9 +391,10 @@ class Store:
         self._backfill_offline_locations(item.host for item in nodes)
         return report
 
-    def filters(self, filters: dict[str, Any], *, location_priority: str | None = None) -> tuple[str, list[Any]]:
+    def filters(self, filters: dict[str, Any], *, location_priority: str | None = None,
+                connection: sqlite3.Connection | None = None) -> tuple[str, list[Any]]:
         where, params = ["n.deleted IS NULL"], []
-        _, node_country, _ = location_expressions(location_priority or self._settings().location_priority)
+        _, node_country, _ = location_expressions(location_priority or self._settings(connection).location_priority)
         if search := filters.get("q"):
             escaped = search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             where.append("(n.name LIKE ? ESCAPE '\\' OR n.host LIKE ? ESCAPE '\\' OR n.notes LIKE ? ESCAPE '\\')")
@@ -445,14 +451,20 @@ class Store:
                 params.append(filters[key])
         return " AND ".join(where), params
 
-    def relay_capabilities(self, node_ids: list[int]) -> dict[int, dict[str, dict[str, Any]]]:
+    def relay_capabilities(self, node_ids: list[int], *,
+                           connection: sqlite3.Connection | None = None) -> dict[int, dict[str, dict[str, Any]]]:
         if not node_ids:
             return {}
-        with self.connect() as db:
-            rows = db.execute("""SELECT r.id,r.node_id,r.level,r.status,r.data,r.tested
-                                 FROM results r JOIN tasks t ON t.id=r.task_id
-                                 WHERE t.state='completed' AND r.node_id IN (SELECT value FROM json_each(?))
-                                 ORDER BY r.id DESC""", (canonical_json(node_ids),)).fetchall()
+        sql = """SELECT r.id,r.node_id,r.level,r.status,r.data,r.tested
+                 FROM results r JOIN tasks t ON t.id=r.task_id
+                 WHERE t.state='completed' AND r.node_id IN (SELECT value FROM json_each(?))
+                 ORDER BY r.id DESC"""
+        values = (canonical_json(node_ids),)
+        if connection is None:
+            with self.connect() as db:
+                rows = db.execute(sql, values).fetchall()
+        else:
+            rows = connection.execute(sql, values).fetchall()
         result: dict[int, dict[str, dict[str, Any]]] = {}
         for row in rows:
             data = json.loads(row["data"])
@@ -473,10 +485,12 @@ class Store:
         return result
 
     def list_nodes(self, filters: dict[str, Any], limit: int = 50, offset: int = 0, *,
-                   result_levels: tuple[str, ...] = (), result_task: int | None = None) -> dict[str, Any]:
-        location_priority = self._settings().location_priority
+                   result_levels: tuple[str, ...] = (), result_task: int | None = None,
+                   connection: sqlite3.Connection | None = None) -> dict[str, Any]:
+        settings = self._settings(connection)
+        location_priority = settings.location_priority
         location_sql, _, alternate_location_sql = location_expressions(location_priority)
-        where, params = self.filters(filters, location_priority=location_priority)
+        where, params = self.filters(filters, location_priority=location_priority, connection=connection)
         sort = {"name": "n.name COLLATE NOCASE", "latency": "r.latency", "speed": "r.speed", "score": "r.score",
                 "success": "r.success_rate", "jitter": "r.jitter", "quality": "q.score", "recent": "n.id"}.get(filters.get("sort"), "n.id")
         direction = "ASC" if filters.get("ascending") else "DESC"
@@ -497,7 +511,8 @@ class Store:
         base = f"{joins} WHERE {where}"
         post_filter = bool(filters.get("region_latency_limits") or filters.get("per_region_limit")
                            or filters.get("relay_mode"))
-        with self.connect() as db:
+        connection_context = nullcontext(connection) if connection is not None else self.connect()
+        with connection_context as db:
             query_limit, query_offset = (-1, 0) if post_filter else (limit, offset)
             count = db.execute("SELECT count(*) " + base, params).fetchone()[0]
             rows = db.execute(f"""SELECT n.id,n.name,n.protocol,n.host,n.port,n.transport,n.notes,n.tags,n.created,n.enabled,
@@ -518,7 +533,7 @@ class Store:
                     {base} ORDER BY {order} LIMIT ? OFFSET ?""", (*params, query_limit, query_offset))
             items = [unpack(row, "tags", "source_names", "location", "database_location",
                              "alternate_location") for row in rows]
-        capabilities = self.relay_capabilities([row["id"] for row in items])
+            capabilities = self.relay_capabilities([row["id"] for row in items], connection=db)
         for item in items:
             item["relay_capabilities"] = capabilities.get(item["id"], {})
             if not item.get("relay_mode") and item["relay_capabilities"]:
@@ -526,12 +541,16 @@ class Store:
                 item["relay_mode"] = latest.get("mode")
         if filters.get("relay_mode"):
             mode = filters["relay_mode"]
+            requested_status = filters.get("status")
+            statuses = set(requested_status if isinstance(requested_status, list) else
+                           [requested_status] if requested_status else ["passed"])
             def mode_passes(item: dict[str, Any]) -> bool:
                 values = item.get("relay_capabilities") or {}
                 if mode == "udp":
-                    return values.get("udp", {}).get("status") == "passed"
+                    return values.get("udp", {}).get("status") in statuses
                 key = "tcp" if mode == "tcp" else "udp"
-                return values.get(key, {}).get("status") == "passed" and values.get(key, {}).get("mode") == mode
+                capability = values.get(key, {})
+                return capability.get("status") in statuses and capability.get("mode") == mode
             items = [item for item in items if mode_passes(item)]
         all_items = items
         if post_filter:
@@ -574,32 +593,49 @@ class Store:
                 for row in self.list_nodes(filters, -1)["items"]]
 
     def retain_nodes(self, filters: dict[str, Any], token: str | None) -> dict[str, Any]:
-        where, params = self.filters(filters)
         scope, scope_params = self.filters({"workspace": filters.get("workspace")})
-        with self.connect(write=token is not None) as db:
-            if token is None:
-                # Read both sets from the same snapshot.
-                db.execute("BEGIN")
-            kept = [row["id"] for row in self.list_nodes(filters, -1)["items"]]
-            active = [row[0] for row in db.execute(f"SELECT n.id FROM nodes n WHERE {scope} ORDER BY n.id", scope_params)]
+
+        def snapshot(db: sqlite3.Connection) -> dict[str, Any]:
+            kept = [row["id"] for row in self.list_nodes(filters, -1, connection=db)["items"]]
+            active = [row[0] for row in db.execute(
+                f"SELECT n.id FROM nodes n WHERE {scope} ORDER BY n.id", scope_params)]
             keep_set = set(kept)
             removed = [node_id for node_id in active if node_id not in keep_set]
             current = hmac.digest(self.mac, canonical_json([kept, removed]).encode(), "sha256").hex()
-            report = {"kept": len(kept), "removed": len(removed), "token": current}
-            if token is None:
-                return report
-            if not hmac.compare_digest(current, token):
+            return {"kept": kept, "removed_ids": removed, "token": current}
+
+        def report(snapshot_result: dict[str, Any]) -> dict[str, Any]:
+            return {"kept": len(snapshot_result["kept"]),
+                    "removed": len(snapshot_result["removed_ids"]), "token": snapshot_result["token"]}
+
+        if token is None:
+            with self.connect() as db:
+                db.execute("BEGIN")
+                return report(snapshot(db))
+
+        with self.connect() as db:
+            db.execute("BEGIN")
+            preview = snapshot(db)
+        if not hmac.compare_digest(preview["token"], token):
+            raise LookupError("节点或筛选结果已变化，请重新预览")
+        if not preview["kept"]:
+            raise ValueError("筛选结果为空，无法覆盖节点列表")
+        if preview["removed_ids"]:
+            self.backup()
+
+        with self.connect(write=True) as db:
+            current = snapshot(db)
+            if not hmac.compare_digest(current["token"], token):
                 raise LookupError("节点或筛选结果已变化，请重新预览")
-            if not kept:
+            if not current["kept"]:
                 raise ValueError("筛选结果为空，无法覆盖节点列表")
-            if removed:
-                self.backup()
-                ids = canonical_json(removed)
+            if current["removed_ids"]:
+                ids = canonical_json(current["removed_ids"])
                 selector = "IN (SELECT value FROM json_each(?))"
                 db.execute(f"UPDATE nodes SET deleted=?,enabled=0 WHERE id {selector}", (now(), ids))
                 db.execute(f"UPDATE node_sources SET present=0 WHERE node_id {selector}", (ids,))
-                self.audit(db, "retain_nodes", {"kept": len(kept), "removed": len(removed)})
-            return report
+                self.audit(db, "retain_nodes", {"kept": len(current["kept"]), "removed": len(current["removed_ids"])})
+            return report(current)
 
     def get_node(self, node_id: int, include_deleted: bool = False) -> Node | None:
         with self.connect() as db:
@@ -879,8 +915,8 @@ class Store:
                           max(r.tested) tested FROM nodes n LEFT JOIN results r ON r.id=n.latest_id
                           WHERE n.deleted IS NULL GROUP BY n.protocol,r.status""").fetchall()
             tasks = [dict(row) for row in db.execute("SELECT state,count(*) count FROM tasks GROUP BY state")]
-            high_ip_quality = db.execute("""SELECT count(*) FROM nodes n LEFT JOIN results r ON r.id=n.latest_id
-                JOIN ip_quality_scores q ON q.ip=COALESCE(r.endpoint_ip,n.host)
+            high_ip_quality = db.execute(f"""SELECT count(*) FROM nodes n LEFT JOIN results r ON r.id=n.latest_id
+                JOIN ip_quality_scores q ON q.ip={QUALITY_IP}
                 WHERE n.deleted IS NULL AND n.enabled=1 AND q.score>=80""").fetchone()[0]
         return {"groups": [dict(row) for row in rows], "tasks": tasks, "high_ip_quality": high_ip_quality}
 

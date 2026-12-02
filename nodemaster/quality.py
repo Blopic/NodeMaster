@@ -130,6 +130,8 @@ class QualityService:
         sources = (*PROVIDERS, *PUBLIC_PROVIDERS, "ipquery")
         self.next_request = {p: 0.0 for p in sources}
         self.cooldown = {p: 0.0 for p in sources}
+        self.cooldown_status = {p: "rate_limited" for p in sources}
+        self.consecutive_timeouts = {p: 0 for p in sources}
         self.rate_locks = {p: asyncio.Lock() for p in sources}
         self.inflight: dict[tuple[str, str], asyncio.Task[tuple[str, int]]] = {}
         self.keys = {p: store.get_setting(p + "_key", "", secret=True) for p in KEY_PROVIDERS}
@@ -180,7 +182,7 @@ class QualityService:
                 if for_location and previous["status"] in {"passed", "no_location"}:
                     return "no_location", 0
             if self.cooldown[name] > monotonic():
-                return "rate_limited", 0
+                return self.cooldown_status[name], 0
             token = (ip, name)
             existing = self.inflight.get(token)
             if existing is not None:
@@ -226,10 +228,10 @@ class QualityService:
         raw: dict[str, Any] = {}
         async with self.rate_locks[name]:
             if self.cooldown[name] > monotonic():
-                return "rate_limited", 0
+                return self.cooldown_status[name], 0
             await asyncio.sleep(max(0, self.next_request[name] - monotonic()))
             if self.cooldown[name] > monotonic():
-                return "rate_limited", 0
+                return self.cooldown_status[name], 0
             self.next_request[name] = monotonic() + settings.quality_interval_seconds
         try:
             spec = {}
@@ -252,12 +254,13 @@ class QualityService:
                 url = f"https://api.ipquery.io/{ip}"
             else:
                 url = f"https://ipwho.is/{ip}"
-            timeout = min(5 if name == "ipquery" else 2.5, settings.request_timeout)
-            async with asyncio.timeout(timeout):
-                response = await method(url, **spec, follow_redirects=False)
+            async with asyncio.timeout(settings.request_timeout):
+                response = await method(url, **spec, follow_redirects=False,
+                                        timeout=httpx.Timeout(settings.request_timeout))
             if response.status_code == 429:
                 delay = response.headers.get("Retry-After", "")[:9]
                 self.cooldown[name] = monotonic() + max(60, int(delay) if delay.isascii() and delay.isdigit() else 60)
+                self.cooldown_status[name] = "rate_limited"
                 status = "rate_limited"
             else:
                 response.raise_for_status()
@@ -267,6 +270,7 @@ class QualityService:
                 if name == "dbip" and candidate.get("errorCode") == "OVER_QUERY_LIMIT":
                     raw = {"errorCode": "OVER_QUERY_LIMIT", "error": "maximum number of queries per day exceeded"}
                     self.cooldown[name] = monotonic() + 3600
+                    self.cooldown_status[name] = "rate_limited"
                     status = "rate_limited"
                 else:
                     data = normalize_quality(name, candidate)
@@ -274,10 +278,18 @@ class QualityService:
                         raise ValueError
                     raw = candidate
                     status = "no_location" if name == "dbip" and not data.get("country") else "passed"
+            if status in {"passed", "no_location"}:
+                self.consecutive_timeouts[name] = 0
+                self.cooldown[name] = 0.0
+                self.cooldown_status[name] = "rate_limited"
         except httpx.HTTPStatusError as exc:
             status = "provider_auth" if exc.response.status_code in {401, 403} else "http_error"
         except (TimeoutError, httpx.TimeoutException):
             status = "timeout"
+            self.consecutive_timeouts[name] += 1
+            if self.consecutive_timeouts[name] >= 3:
+                self.cooldown[name] = monotonic() + 45
+                self.cooldown_status[name] = "timeout_cooldown"
         except httpx.HTTPError as exc:
             status = "tls_failed" if "ssl" in str(exc).lower() or "tls" in str(exc).lower() else "network_error"
         except (ValueError, TypeError, OverflowError):

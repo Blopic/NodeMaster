@@ -284,8 +284,6 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
     store.initialize()
     port = int(os.environ.get("NODEMASTER_PORT", "8765"))
     hostnames = sorted(set(allowed_hosts or ["127.0.0.1", "localhost", "[::1]", f"127.0.0.1:{port}", "testserver"]))
-    http = httpx.AsyncClient(timeout=httpx.Timeout(8), follow_redirects=False, trust_env=True,
-                             headers={"User-Agent": "NodeMaster/1"}, limits=httpx.Limits(max_connections=16, max_keepalive_connections=0))
     scheduler = AsyncIOScheduler(timezone=PLAN_ZONE)
 
     async def quality(ip: str, **kwargs):
@@ -298,13 +296,18 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        quality_http = httpx.AsyncClient(
+            timeout=httpx.Timeout(8), follow_redirects=False, trust_env=True,
+            headers={"User-Agent": "NodeMaster/1"},
+            limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
+        )
         # Pinned source connections can share an IP but must always open with their own TLS hostname.
         source_http = httpx.AsyncClient(
             timeout=httpx.Timeout(8), trust_env=True, headers={"User-Agent": "NodeMaster/1"},
             limits=httpx.Limits(max_connections=16, max_keepalive_connections=0),
         )
-        app.state.http = http
-        app.state.quality_service = QualityService(store, await async_settings(), http)
+        app.state.http = quality_http
+        app.state.quality_service = QualityService(store, await async_settings(), quality_http)
         async def refresh(source_id: int, **kwargs):
             return await refresh_source(store, source_id, await async_settings(), source_http, **kwargs)
         app.state.manager = TaskManager(store, probe=detect if probe is None else probe,
@@ -326,7 +329,7 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
             scheduler.shutdown(wait=False)
             await app.state.manager.close()
             await source_http.aclose()
-            await http.aclose()
+            await quality_http.aclose()
 
     app = FastAPI(title="NodeMaster", version=__version__, lifespan=lifespan)
     app.state.store, app.state.directory, app.state.scheduler = store, directory, scheduler
@@ -398,7 +401,7 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
     async def resolve_quality(host: str) -> str:
         app_settings = await async_settings()
         try:
-            async with asyncio.timeout(min(2, app_settings.connect_timeout)):
+            async with asyncio.timeout(app_settings.connect_timeout):
                 return (await resolve_public(host))[0]
         except FakeIPResolution:
             try:
@@ -637,8 +640,12 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
                     (month,)).fetchall()]
         rows = await asyncio.to_thread(query_usage)
         return {"records": [dict(row) for row in rows],
-                "configured": dict(zip(KEY_PROVIDERS, await asyncio.gather(
-                    *(db(store.get_setting, key + "_key", "", secret=True) for key in KEY_PROVIDERS)), strict=True))}
+                "configured": {key: bool(token) for key, token in zip(
+                    KEY_PROVIDERS,
+                    await asyncio.gather(*(db(store.get_setting, key + "_key", "", secret=True)
+                                           for key in KEY_PROVIDERS)),
+                    strict=True,
+                )}}
 
     def offline_geo_info() -> dict[str, Any]:
         status = database_status(directory / "geo")

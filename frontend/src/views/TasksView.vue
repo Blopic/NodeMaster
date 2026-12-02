@@ -33,8 +33,9 @@ const events: Record<string, string> = { progress: '进度', queued: '进入队�
   cancelled: '已取消', finished: '结束', source_refresh: '来源刷新', quality: 'IP 质量', node_error: '节点错误',
   stage: '进入下一阶段', selection_limit: '已达到本轮处理上限', tcp_target: 'TCP 实际目标',
   tcp_step: 'TURN TCP 阶段', tcp_probe: '中继目标响应' }
-const form = reactive({ kind: 'detect' as TaskKind, group: 'all' as DetectionGroup, level: 'standard' as DetectionLevel, only_expired: true, fast: true })
-const stages: Record<string, string> = { detect: '节点测速', turn_relay: 'TURN 分配与 UDP 中继验证', refresh: '读取来源', quality: 'IP 质量查询', ranking: '更新历史对比与推荐' }
+const form = reactive({ kind: 'detect' as TaskKind, group: 'all' as DetectionGroup, level: 'standard' as DetectionLevel,
+  only_expired: true, only_passed: false, fast: true })
+const stages: Record<string, string> = { detect: '节点测速', turn_relay: 'TURN 分配、UDP 回显、STUN 与 TCP 中继（RFC 6062）', refresh: '读取来源', quality: 'IP 质量查询', ranking: '更新历史对比与推荐' }
 const value = (data: Record<string, unknown>, key: string) => String(data[key] ?? '—')
 const stats = (data: Record<string, unknown>) => ['added', 'duplicates', 'missing']
   .filter(key => typeof data[key] === 'number')
@@ -143,7 +144,7 @@ onUnmounted(() => window.clearInterval(timer))
 <template>
   <section class="panel">
     <h2>新建任务</h2>
-    <p class="muted">检测范围限于已启用的节点及来源。完整 TURN 检测使用设置中的 STUN 或 UDP 回显目标。</p>
+    <p class="muted">检测范围限于已启用的节点及来源。TURN 完整检测覆盖 UDP 回显、STUN 与 TCP 中继（RFC 6062）。</p>
     <p v-if="error" role="alert">{{ error }}</p>
     <form class="toolbar" @submit.prevent="start">
       <label class="field">任务类型<select v-model="form.kind"><option v-for="kind in taskTypes" :key="kind" :value="kind">{{ kinds[kind] }}</option></select></label>
@@ -152,7 +153,11 @@ onUnmounted(() => window.clearInterval(timer))
         <label v-if="form.group === 'all' || form.group === 'turn'" class="field">TURN 检测等级<select v-model="form.level"><option v-for="(label, key) in detectionLevels" :key="key" :value="key">{{ label }}</option></select></label>
         <label v-if="form.kind === 'detect'" class="field">测速方式<select v-model="form.fast"><option :value="true">快速测速（单次采样）</option><option :value="false">按设置测速</option></select></label>
       </template>
+      <label v-if="form.kind === 'quality'" class="field">IP 质量查询范围<select v-model="form.group">
+        <option value="all">全部工作区</option><option value="cdn">CDN</option><option value="turn">TURN / STUN</option><option value="turn_relay">TURN / TURNS 中继</option>
+      </select></label>
       <label v-if="form.kind === 'quality' || form.kind === 'workflow'" class="check"><input v-model="form.only_expired" type="checkbox" /> 仅查询过期或缺少的 IP 质量结果</label>
+      <label v-if="form.kind === 'quality'" class="check"><input v-model="form.only_passed" type="checkbox" /> 仅查询测速通过的节点</label>
       <button class="button primary" :disabled="busy">加入队列</button>
     </form>
   </section>

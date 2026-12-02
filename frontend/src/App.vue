@@ -131,7 +131,7 @@ onUnmounted(() => {
         <div class="nav-caption">工作区</div>
         <template v-for="(item, index) in nav" :key="item.id">
           <div v-if="index === 3" class="nav-caption nav-section">自动化与配置</div>
-          <a :href="'#' + item.id" :aria-current="page === item.id ? 'page' : undefined" @click.prevent="item.id === 'nodes' ? selectWorkspace('cdn') : navigate(item.id)">
+          <a :href="'#' + item.id" :aria-current="page === item.id ? 'page' : undefined" @click.prevent="item.id === 'nodes' ? navigate('nodes', nodeWorkspace) : navigate(item.id)">
             <component :is="item.icon" :size="18" aria-hidden="true" />{{ item.label }}
           </a>
         </template>
