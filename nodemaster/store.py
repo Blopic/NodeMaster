@@ -1,21 +1,26 @@
+import asyncio
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
 import sqlite3
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from cryptography.fernet import Fernet
 
+from .config import Settings
 from .db import SCHEMA
 from .network_info import EDGE_CITIES, classify_ip
 from .nodes import Node, canonical_json
+from .offline_geo import OfflineGeoDatabase
 
 QUALITY_IP = "COALESCE(n.quality_address,r.endpoint_ip,n.host)"
 NODE_JOINS = ("FROM nodes n LEFT JOIN results r ON r.id=n.latest_id "
@@ -28,8 +33,9 @@ DATABASE_LOCATION = f"""(SELECT json_object('provider',g.provider,
     WHERE g.ip={QUALITY_IP} AND g.status='passed' AND {VALID_COUNTRY}
       AND g.id=(SELECT MAX(v.id) FROM quality_checks v
                 WHERE v.ip=g.ip AND v.provider=g.provider AND v.status='passed' AND {VALID_COUNTRY})
-    ORDER BY (json_extract(g.data,'$.region') IS NOT NULL)+(json_extract(g.data,'$.city') IS NOT NULL) DESC,
-      CASE g.provider WHEN 'dbip' THEN 0 WHEN 'ipinfo' THEN 1 WHEN 'ipapi' THEN 2 WHEN 'ipwhois' THEN 3 ELSE 4 END,
+    ORDER BY CASE g.provider WHEN 'offline' THEN 0 WHEN 'dbip' THEN 1 WHEN 'ipinfo' THEN 2
+      WHEN 'ipapi' THEN 3 WHEN 'ipwhois' THEN 4 WHEN 'abuseipdb' THEN 5 ELSE 6 END,
+      (json_extract(g.data,'$.region') IS NOT NULL)+(json_extract(g.data,'$.city') IS NOT NULL) DESC,
       g.id DESC LIMIT 1)"""
 EDGE_LOCATION = "CASE WHEN r.edge_location IS NOT NULL AND json_type(r.edge_location,'$.country')='text' AND upper(trim(json_extract(r.edge_location,'$.country'))) NOT IN ('','UNKNOWN','未知','地区未知') THEN r.edge_location END"
 NODE_LOCATION = f"COALESCE({EDGE_LOCATION},{DATABASE_LOCATION},r.edge_location)"
@@ -39,6 +45,19 @@ NODE_IP_TYPE = "COALESCE(nt.type, CASE WHEN r.edge_location IS NOT NULL THEN 'ho
 NODE_STATUS = "COALESCE(r.status,CASE WHEN n.protocol IN ('cdn','turn','turns','stun') THEN 'untested' ELSE 'unsupported' END)"
 REGION_LIMIT_RE = re.compile(r"^([A-Za-z]{2})\s*[:：]\s*(\d+(?:\.\d+)?)$")
 REGION_ALIASES = {"UK": "GB"}
+
+
+def location_expressions(priority: str) -> tuple[str, str, str]:
+    """Return the main location, its country, and the other location source."""
+    if priority == "database_first":
+        location = f"COALESCE({DATABASE_LOCATION},{EDGE_LOCATION},r.edge_location)"
+        alternate = f"CASE WHEN {DATABASE_LOCATION} IS NOT NULL THEN {EDGE_LOCATION} END"
+    else:
+        location = f"COALESCE({EDGE_LOCATION},{DATABASE_LOCATION},r.edge_location)"
+        alternate = f"CASE WHEN {EDGE_LOCATION} IS NOT NULL THEN {DATABASE_LOCATION} END"
+    country = f"upper(trim(json_extract({location},'$.country')))"
+    node_country = f"CASE WHEN {country} NOT IN ('','UNKNOWN','未知','地区未知') THEN {country} END"
+    return location, node_country, alternate
 
 
 def now() -> str:
@@ -156,9 +175,49 @@ def region_filter_diagnostics(rows: list[dict[str, Any]], filters: dict[str, Any
 
 
 class Store:
+    _write_locks: dict[str, Any] = {}
+    _write_locks_guard = threading.Lock()
+
     def __init__(self, directory: Path):
         self.directory = directory
         self.path = directory / "nodemaster.sqlite3"
+        lock_key = os.path.normcase(str(self.path.resolve()))
+        with self._write_locks_guard:
+            self._write_lock = self._write_locks.setdefault(lock_key, threading.Lock())
+        self._offline_geo: OfflineGeoDatabase | None = None
+
+    async def run_async(self, operation: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        """Run a synchronous Store operation outside the asyncio event loop."""
+        return await asyncio.to_thread(operation, *args, **kwargs)
+
+    def _settings(self) -> Settings:
+        return Settings.model_validate(self.get_setting("app", {}))
+
+    def _backfill_offline_locations(self, addresses) -> int:
+        """Persist local MMDB results for IPs seen during import or probing."""
+        unique_ips = set()
+        for address in addresses:
+            try:
+                unique_ips.add(ipaddress.ip_address(address).compressed)
+            except (ValueError, TypeError):
+                continue
+        if not unique_ips:
+            return 0
+        if self._offline_geo is None:
+            self._offline_geo = OfflineGeoDatabase(self.directory / "geo")
+        cutoff = datetime.now(UTC) - timedelta(hours=self._settings().quality_cache_hours)
+        written = 0
+        for ip in unique_ips:
+            data = self._offline_geo.lookup(ip)
+            if not data or not any(key in data for key in ("country", "asn")):
+                continue
+            existing = next((row for row in self.quality_profile_rows(ip) if row["provider"] == "offline"), None)
+            if (existing and existing["status"] == "passed"
+                    and datetime.fromisoformat(existing["checked"]) >= cutoff):
+                continue
+            self.save_quality(ip, "offline", "passed", data, {})
+            written += 1
+        return written
 
     def initialize(self) -> None:
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -226,21 +285,30 @@ class Store:
 
     @contextmanager
     def connect(self, write: bool = False) -> Iterator[sqlite3.Connection]:
-        db = sqlite3.connect(self.path, timeout=5)
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA foreign_keys=ON")
+        if write:
+            self._write_lock.acquire()
+        db: sqlite3.Connection | None = None
         try:
+            db = sqlite3.connect(self.path, timeout=10)
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("PRAGMA busy_timeout=10000")
             if write:
                 db.execute("BEGIN IMMEDIATE")
             yield db
             if write:
                 db.commit()
         except BaseException:
-            if write:
+            if write and db is not None:
                 db.rollback()
             raise
         finally:
-            db.close()
+            try:
+                if db is not None:
+                    db.close()
+            finally:
+                if write:
+                    self._write_lock.release()
 
     def encrypt(self, value: Any) -> bytes:
         return self.cipher.encrypt(canonical_json(value).encode())
@@ -315,11 +383,12 @@ class Store:
             if snapshot is not None:
                 db.execute("UPDATE sources SET snapshot=? WHERE id=?", (canonical_json({"hash": snapshot, "ids": report["ids"]}), source))
             self.audit(db, "import", {"source": source, **{k: v for k, v in report.items() if not isinstance(v, list)}})
+        self._backfill_offline_locations(item.host for item in nodes)
         return report
 
-    @staticmethod
-    def filters(filters: dict[str, Any]) -> tuple[str, list[Any]]:
+    def filters(self, filters: dict[str, Any], *, location_priority: str | None = None) -> tuple[str, list[Any]]:
         where, params = ["n.deleted IS NULL"], []
+        _, node_country, _ = location_expressions(location_priority or self._settings().location_priority)
         if search := filters.get("q"):
             escaped = search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             where.append("(n.name LIKE ? ESCAPE '\\' OR n.host LIKE ? ESCAPE '\\' OR n.notes LIKE ? ESCAPE '\\')")
@@ -329,7 +398,7 @@ class Store:
                 where.append(f"{column}=?")
                 params.append(filters[key])
         for key, column in (("protocol", "n.protocol"), ("status", NODE_STATUS),
-                            ("country", f"COALESCE({NODE_COUNTRY},'unknown') COLLATE NOCASE"), ("ip_type", NODE_IP_TYPE)):
+                            ("country", f"COALESCE({node_country},'unknown') COLLATE NOCASE"), ("ip_type", NODE_IP_TYPE)):
             if key == "status" and filters.get("relay_mode"):
                 continue
             if values := filters.get(key):
@@ -405,13 +474,19 @@ class Store:
 
     def list_nodes(self, filters: dict[str, Any], limit: int = 50, offset: int = 0, *,
                    result_levels: tuple[str, ...] = (), result_task: int | None = None) -> dict[str, Any]:
-        where, params = self.filters(filters)
+        location_priority = self._settings().location_priority
+        location_sql, _, alternate_location_sql = location_expressions(location_priority)
+        where, params = self.filters(filters, location_priority=location_priority)
         sort = {"name": "n.name COLLATE NOCASE", "latency": "r.latency", "speed": "r.speed", "score": "r.score",
                 "success": "r.success_rate", "jitter": "r.jitter", "quality": "q.score", "recent": "n.id"}.get(filters.get("sort"), "n.id")
         direction = "ASC" if filters.get("ascending") else "DESC"
         order = ("json_extract(location,'$.country') IS NULL, json_extract(location,'$.country') COLLATE NOCASE ASC, n.id DESC"
                  if filters.get("sort") == "region" else f"({sort}) IS NULL, {sort} {direction}, n.id")
         joins = NODE_JOINS
+        database_location_sql = (
+            f"CASE WHEN {EDGE_LOCATION} IS NOT NULL THEN {DATABASE_LOCATION} END"
+            if location_priority == "edge_first" else "NULL"
+        )
         if result_levels:
             joins = joins.replace("r.id=n.latest_id", """r.id=(SELECT sample.id FROM results sample
                 JOIN tasks task ON task.id=sample.task_id
@@ -432,15 +507,17 @@ class Store:
                       COALESCE(r.endpoint_ip,n.host) AS test_address,
                       COALESCE(n.quality_address,r.endpoint_ip,CASE WHEN instr(n.host, ':')>0 OR
                         (instr(n.host,'.')>0 AND n.host NOT GLOB '*[^0-9.]*') THEN n.host END) AS quality_ip,
-                      {NODE_LOCATION} AS location, {NODE_IP_TYPE} AS ip_type,
-                      CASE WHEN r.edge_location IS NOT NULL THEN {DATABASE_LOCATION} END AS database_location,
+                      {location_sql} AS location, {NODE_IP_TYPE} AS ip_type,
+                      {database_location_sql} AS database_location,
+                      {alternate_location_sql} AS alternate_location,
                       COALESCE((SELECT json_group_array(name) FROM (SELECT s.name FROM node_sources ns
                       JOIN sources s ON s.id=ns.source_id WHERE ns.node_id=n.id AND ns.present=1 ORDER BY s.id)),'[]') AS source_names,
                       (SELECT MAX(a.tested) FROM results a JOIN tasks t ON t.id=a.task_id
                        WHERE a.node_id=n.id AND a.status='passed' AND t.state='completed') AS last_available,
                       (SELECT p.ranking FROM recommendations p WHERE p.node_id=n.id AND p.result_id=r.id) AS rank
                     {base} ORDER BY {order} LIMIT ? OFFSET ?""", (*params, query_limit, query_offset))
-            items = [unpack(row, "tags", "source_names", "location", "database_location") for row in rows]
+            items = [unpack(row, "tags", "source_names", "location", "database_location",
+                             "alternate_location") for row in rows]
         capabilities = self.relay_capabilities([row["id"] for row in items])
         for item in items:
             item["relay_capabilities"] = capabilities.get(item["id"], {})
@@ -484,9 +561,10 @@ class Store:
         return result
 
     def node_regions(self, workspace: str | None = None) -> list[dict[str, Any]]:
-        where, params = self.filters({"workspace": workspace})
+        _, node_country, _ = location_expressions(self._settings().location_priority)
+        where, params = self.filters({"workspace": workspace}, location_priority=self._settings().location_priority)
         with self.connect() as db:
-            rows = db.execute(f"""SELECT {NODE_COUNTRY} AS country, count(*) AS count
+            rows = db.execute(f"""SELECT {node_country} AS country, count(*) AS count
                                {NODE_JOINS} WHERE {where} GROUP BY country COLLATE NOCASE
                                ORDER BY country IS NULL, country COLLATE NOCASE""", params)
             return [dict(row) for row in rows]
@@ -680,31 +758,53 @@ class Store:
             db.execute(f"UPDATE tasks SET {assignments} WHERE id=?", (*values.values(), ident))
 
     def task_event(self, ident: int, event: str, data: dict[str, Any]) -> None:
+        self.task_events_batch(ident, [(event, data)])
+
+    def task_events_batch(self, ident: int, events: list[tuple[str, dict[str, Any]]]) -> None:
+        if not events:
+            return
+        rows = [(ident, now(), event, canonical_json(data)) for event, data in events]
         with self.connect(write=True) as db:
-            db.execute("INSERT INTO task_events(task_id,time,event,data) VALUES(?,?,?,?)", (ident, now(), event, canonical_json(data)))
+            db.executemany("INSERT INTO task_events(task_id,time,event,data) VALUES(?,?,?,?)", rows)
 
     def recover_tasks(self) -> None:
         with self.connect(write=True) as db:
             db.execute("UPDATE tasks SET state='interrupted',finished=? WHERE state IN ('queued','running')", (now(),))
 
-    def save_result(self, node_id: int, task_id: int, result: dict[str, Any]) -> int:
+    def save_results_batch(self, results: list[tuple[int, int, dict[str, Any]]]) -> list[int]:
+        if not results:
+            return []
         fields = ("scope", "level", "status", "latency", "speed", "success_rate", "jitter", "score")
-        samples = [*result["data"].get("samples", []), *result["data"].get("trials", [])]
-        observed = next((sample for sample in samples if sample.get("resolved_ip") and sample.get("success") and sample.get("cdn_colo")), None)
-        attempts = result["data"].get("trials") or samples
-        best = observed or next((sample for sample in samples if sample.get("resolved_ip") and sample.get("success")), None)
-        endpoint_ip = best["resolved_ip"] if best else next((sample["resolved_ip"] for sample in attempts if sample.get("resolved_ip")), None)
-        edge_location = None
-        if observed and result.get("status") == "passed" and result.get("level") == "http":
-            colo = str(observed["cdn_colo"]).strip().upper()
-            country, city = EDGE_CITIES.get(colo, (None, None))
-            edge_location = canonical_json({"country": country, "region": None, "city": city,
-                                            "provider": "cloudflare", "colo": colo})
+        prepared = []
+        endpoint_ips = set()
+        for node_id, task_id, result in results:
+            samples = [*result["data"].get("samples", []), *result["data"].get("trials", [])]
+            observed = next((sample for sample in samples if sample.get("resolved_ip") and sample.get("success") and sample.get("cdn_colo")), None)
+            attempts = result["data"].get("trials") or samples
+            best = observed or next((sample for sample in samples if sample.get("resolved_ip") and sample.get("success")), None)
+            endpoint_ip = best["resolved_ip"] if best else next((sample["resolved_ip"] for sample in attempts if sample.get("resolved_ip")), None)
+            edge_location = None
+            if observed and result.get("status") == "passed" and result.get("level") == "http":
+                colo = str(observed["cdn_colo"]).strip().upper()
+                country, city = EDGE_CITIES.get(colo, (None, None))
+                edge_location = canonical_json({"country": country, "region": None, "city": city,
+                                                "provider": "cloudflare", "colo": colo})
+            prepared.append((node_id, task_id, result, endpoint_ip, edge_location))
+            if endpoint_ip:
+                endpoint_ips.add(endpoint_ip)
+        identifiers = []
         with self.connect(write=True) as db:
-            row = db.execute("""INSERT INTO results(node_id,task_id,scope,level,status,latency,speed,success_rate,jitter,score,data,tested,endpoint_ip,edge_location)
-                              VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                             (node_id, task_id, *(result.get(f) for f in fields), canonical_json(result["data"]), now(), endpoint_ip, edge_location))
-            return row.lastrowid
+            for node_id, task_id, result, endpoint_ip, edge_location in prepared:
+                row = db.execute("""INSERT INTO results(node_id,task_id,scope,level,status,latency,speed,success_rate,jitter,score,data,tested,endpoint_ip,edge_location)
+                                  VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                                 (node_id, task_id, *(result.get(f) for f in fields), canonical_json(result["data"]), now(), endpoint_ip, edge_location))
+                identifiers.append(row.lastrowid)
+        if endpoint_ips:
+            self._backfill_offline_locations(sorted(endpoint_ips))
+        return identifiers
+
+    def save_result(self, node_id: int, task_id: int, result: dict[str, Any]) -> int:
+        return self.save_results_batch([(node_id, task_id, result)])[0]
 
     def comparison_snapshot(self, scope: str) -> dict[int, dict[str, Any]]:
         with self.connect() as db:

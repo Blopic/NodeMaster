@@ -92,4 +92,4 @@ def test_nodes_filter_ui_keeps_stable_focus_and_menu_layout():
     assert ".search-field:focus-within" in style
     assert ".search-field input:focus-visible" in style
     assert "font-variant-numeric: tabular-nums" in style
-    assert ".region-latency-field { grid-column: span 2; }" in style
+    assert ".region-latency-field { grid-column: 1 / -1; }" in style

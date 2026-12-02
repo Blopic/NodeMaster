@@ -37,6 +37,7 @@ class Settings(BaseModel):
     retry_delay: float = Field(0.3, ge=0, le=10)
     attempts: int = Field(2, ge=1, le=8)
     cdn_concurrency: int = Field(10, ge=1, le=50)
+    download_concurrency: int = Field(3, ge=1, le=10)
     turn_concurrency: int = Field(6, ge=1, le=20)
     max_candidates: int = Field(32, ge=1, le=256)
     cdn_domain: str = "speed.cloudflare.com"
@@ -45,7 +46,10 @@ class Settings(BaseModel):
     cdn_scheme: Literal["http", "https"] = "https"
     cdn_port: int = Field(443, ge=1, le=65535)
     cdn_path: str = Field("/__down?bytes=262144", max_length=1500)
-    download_bytes: int = Field(262144, ge=1, le=2_097_152)
+    download_bytes: int = Field(262144, ge=1, le=10_485_760)
+    download_duration: float = Field(2.5, ge=0.5, le=15)
+    latency_metric: Literal["tcp", "ttfb"] = "tcp"
+    two_stage_speedtest: bool = True
     relay_mode: Literal["echo", "stun", "tcp"] = "echo"
     relay_host: str = ""
     relay_port: int = Field(9000, ge=1, le=65535)
@@ -66,6 +70,7 @@ class Settings(BaseModel):
     min_recommend_score: float = Field(60, ge=0, le=100)
     stale_days: int = Field(30, ge=1, le=3650)
     quality_cache_hours: int = Field(24, ge=1, le=8760)
+    location_priority: Literal["edge_first", "database_first"] = "edge_first"
     quality_retention_days: int = Field(90, ge=1, le=3650)
     quality_interval_seconds: float = Field(1.5, ge=1, le=60)
     quality_ipapi_enabled: bool = False

@@ -4,8 +4,9 @@ import test from 'node:test'
 import ts from 'typescript'
 
 const source = await readFile(new URL('../src/api.ts', import.meta.url), 'utf8')
+const nodesView = await readFile(new URL('../src/views/NodesView.vue', import.meta.url), 'utf8')
 const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } })
-const { locationLabel, diagnosticLabel, parseRegionLatencyRules, appendRegionLatencyRule, invalidRegionLatencyRules, regionFilterDiagnosticsLabel, suggestionEmptyMessage } = await import('data:text/javascript;base64,' + Buffer.from(outputText).toString('base64'))
+const { locationLabel, locationSourceLabel, distinctAlternateLocation, diagnosticLabel, parseRegionLatencyRules, appendRegionLatencyRule, invalidRegionLatencyRules, regionFilterDiagnosticsLabel, suggestionEmptyMessage } = await import('data:text/javascript;base64,' + Buffer.from(outputText).toString('base64'))
 
 test('mapped edge cities display Chinese location without duplicate country or unknown region', () => {
   for (const [colo, country, city, expected] of [
@@ -15,6 +16,24 @@ test('mapped edge cities display Chinese location without duplicate country or u
     ['HAM', 'DE', '汉堡', '德国 · 汉堡 (HAM)'],
     ['FCO', 'IT', '罗马', '意大利 · 罗马 (FCO)'],
   ]) assert.equal(locationLabel({ colo, country, city, region: null, provider: 'cloudflare' }), expected)
+})
+
+test('location source labels follow the selected main and alternate source without duplicating equal locations', () => {
+  const edge = { country: 'JP', region: null, city: '东京', provider: 'cloudflare', colo: 'NRT' }
+  const database = { country: 'JP', region: null, city: '东京', provider: 'dbip' }
+  const differentDatabase = { country: 'SG', region: null, city: '新加坡', provider: 'offline' }
+  assert.equal(locationSourceLabel(edge), '实测机房')
+  assert.equal(locationSourceLabel(database), 'IP 归属库')
+  assert.equal(locationSourceLabel({ country: 'JP', region: null, city: '东京' }), '')
+  assert.equal(distinctAlternateLocation(edge, database), null)
+  assert.equal(distinctAlternateLocation(edge, differentDatabase), differentDatabase)
+  assert.equal(distinctAlternateLocation(edge, null), null)
+})
+
+test('node table uses the alternate source while remaining compatible with older responses', () => {
+  assert.ok(nodesView.includes('row.alternate_location ?? row.database_location'))
+  assert.ok(nodesView.includes('主来源：{{ locationSourceLabel(row.location) }}'))
+  assert.ok(nodesView.includes('辅助来源：{{ locationSourceLabel(alternateLocation(row)) }}'))
 })
 
 test('TURN Connect response timeout has its own useful explanation', () => {

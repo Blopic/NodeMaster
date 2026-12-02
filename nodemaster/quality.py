@@ -114,7 +114,7 @@ def quality_profile(rows: list[dict[str, Any]]) -> dict[str, Any]:
             locations_by_provider.setdefault(name, {"country": country, "region": row["data"].get("region"),
                                                     "city": row["data"].get("city"), "provider": name})
     locations = [locations_by_provider[name] for name in LOCATION_PROVIDERS if name in locations_by_provider]
-    location = max(locations, key=lambda row: bool(row["region"]) + bool(row["city"]), default=None)
+    location = locations[0] if locations else None
     return {"score": round(max(0, 100 - sum(row["penalty"] for row in reasons)), 1) if known_risk else None,
             "facts": facts, "differences": differences, "reasons": reasons, "location": location,
             "ip_type": classify_ip(list(successful.values())) or "unknown",
@@ -143,10 +143,10 @@ class QualityService:
         settings = self.settings
         offline = self.offline_geo.lookup(ip)
         if offline and any(key in offline for key in ("country", "asn")):
-            cached_offline = next((row for row in self.store.quality_profile_rows(ip)
+            cached_offline = next((row for row in await self.store.run_async(self.store.quality_profile_rows, ip)
                                    if row["provider"] == "offline"), None)
             if not cached_offline or datetime.fromisoformat(cached_offline["checked"]) < datetime.now(UTC) - timedelta(hours=settings.quality_cache_hours):
-                self.store.save_quality(ip, "offline", "passed", offline, {})
+                await self.store.run_async(self.store.save_quality, ip, "offline", "passed", offline, {})
         allow_third_party = not cdn_type or turn_type or manual or settings.quality_cdn_third_party_enabled
         if allow_third_party:
             enabled = {name: self.keys[name] for name in PROVIDERS if self.keys[name]}
@@ -163,7 +163,7 @@ class QualityService:
         if not enabled and not type_fallback and not offline_cached:
             return {"status": "no_providers", "calls": 0}
         cutoff = datetime.now(UTC) - timedelta(hours=settings.quality_cache_hours)
-        rows = self.store.quality_profile_rows(ip)
+        rows = await self.store.run_async(self.store.quality_profile_rows, ip)
         latest = {}
         for row in rows:
             latest.setdefault(row["provider"], row)
@@ -198,18 +198,18 @@ class QualityService:
         if offline_cached:
             states["offline"] = "cached"
         calls = sum(count for _, count in results)
-        rows = self.store.quality_profile_rows(ip) if calls else rows
+        rows = await self.store.run_async(self.store.quality_profile_rows, ip) if calls else rows
         if (allow_third_party and settings.quality_dbip_enabled and settings.quality_location_fallback
                 and "ipwhois" not in enabled and not any(map(fresh_location, rows))):
             states["ipwhois"], count = await check_provider("ipwhois", "", for_location=True)
             calls += count
             if count:
-                rows = self.store.quality_profile_rows(ip)
+                rows = await self.store.run_async(self.store.quality_profile_rows, ip)
         if type_fallback and quality_profile([row for row in rows if row["provider"] != "ipquery"])["ip_type"] == "unknown":
             states["ipquery"], count = await check_provider("ipquery", "")
             calls += count
             if count:
-                rows = self.store.quality_profile_rows(ip)
+                rows = await self.store.run_async(self.store.quality_profile_rows, ip)
         succeeded = sum(state in {"passed", "cached"} for state in states.values())
         status = "passed" if succeeded == len(states) else "partial" if succeeded else "failed"
         current = {}
@@ -283,5 +283,5 @@ class QualityService:
         except (ValueError, TypeError, OverflowError):
             status = "invalid_data"
             data = {}
-        self.store.save_quality(ip, name, status, data, raw)
+        await self.store.run_async(self.store.save_quality, ip, name, status, data, raw)
         return status, 1

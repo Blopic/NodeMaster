@@ -2,6 +2,7 @@ import asyncio
 import ipaddress
 import json
 import socket
+import threading
 
 import httpx
 import pytest
@@ -246,6 +247,40 @@ async def test_remote_plain_list_is_not_cut_to_legacy_source_limit(tmp_path, mon
         report = await refresh_source(store, ident, Settings(max_candidates=1), client)
     assert (report["status"], report["added"], report["truncated"]) == ("passed", 49, 0)
     assert store.list_nodes({"source": ident})["total"] == 49
+
+
+async def test_refresh_source_runs_store_operations_off_event_loop(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    store.initialize()
+    no_snapshot = store.add_source("Watch without snapshot", "cdn", "txt",
+                                   "https://list.example/no-snapshot.txt", 4)
+    with_snapshot = store.add_source("Watch with snapshot", "cdn", "txt",
+                                    "https://list.example/snapshot.txt", 4)
+    loop_thread = threading.get_ident()
+    observed = []
+
+    for name in ("get_source", "source_candidates", "list_nodes", "import_nodes", "source_status"):
+        original = getattr(store, name)
+
+        def check_thread(*args, _name=name, _original=original, **kwargs):
+            assert threading.get_ident() != loop_thread
+            observed.append(_name)
+            return _original(*args, **kwargs)
+
+        monkeypatch.setattr(store, name, check_thread)
+
+    async def request_list(client, url, timeout):
+        return "192.0.2.1:443\n"
+
+    monkeypatch.setattr("nodemaster.sources.public_get", request_list)
+    async with httpx.AsyncClient() as client:
+        first = await refresh_source(store, no_snapshot, Settings(), client, watch=True)
+        await refresh_source(store, with_snapshot, Settings(), client)
+        unchanged = await refresh_source(store, with_snapshot, Settings(), client, watch=True)
+
+    assert first["status"] == "passed"
+    assert unchanged["unchanged"] is True
+    assert {"get_source", "source_candidates", "list_nodes", "import_nodes", "source_status"} <= set(observed)
 
 
 @pytest.mark.parametrize("address", ["127.0.0.1", "192.168.1.1", "::ffff:127.0.0.1", "fe80::1", "224.0.0.1"])

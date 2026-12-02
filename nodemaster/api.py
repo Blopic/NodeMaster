@@ -4,7 +4,7 @@ import json
 import logging
 import os
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, datetime
 from math import isfinite
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -34,7 +34,7 @@ from .store import Store, parse_region_latency_limits
 
 LOG = logging.getLogger("nodemaster")
 WEB_ROOT = Path(__file__).parent / "static"
-PLAN_ZONE = timezone(timedelta(hours=8))
+PLAN_ZONE = datetime.now().astimezone().tzinfo
 FILTER_NUMBERS = {"min_score", "min_quality_score", "max_latency", "min_speed", "min_success", "max_jitter"}
 FILTER_CHOICES = {"protocol": PROTOCOLS, "status": {"untested", "unsupported", "passed", "partial", "failed"},
                   "country": None, "ip_type": IP_TYPES, "relay_mode": {"udp", "echo", "stun", "tcp"}}
@@ -290,8 +290,10 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
 
     async def quality(ip: str, **kwargs):
         service = app.state.quality_service
-        service.settings = settings()
-        service.keys = {key: store.get_setting(key + "_key", "", secret=True) for key in KEY_PROVIDERS}
+        service.settings = await async_settings()
+        keys = await asyncio.gather(*(db(store.get_setting, key + "_key", "", secret=True)
+                                      for key in KEY_PROVIDERS))
+        service.keys = dict(zip(KEY_PROVIDERS, keys, strict=True))
         return await service.check(ip, **kwargs)
 
     @asynccontextmanager
@@ -302,21 +304,21 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
             limits=httpx.Limits(max_connections=16, max_keepalive_connections=0),
         )
         app.state.http = http
-        app.state.quality_service = QualityService(store, settings(), http)
+        app.state.quality_service = QualityService(store, await async_settings(), http)
         async def refresh(source_id: int, **kwargs):
-            return await refresh_source(store, source_id, settings(), source_http, **kwargs)
+            return await refresh_source(store, source_id, await async_settings(), source_http, **kwargs)
         app.state.manager = TaskManager(store, probe=detect if probe is None else probe,
                                         quality=quality, source_refresh=refresh, resolve_quality=resolve_quality)
         await app.state.manager.start()
         async def clean_quality():
             try:
-                store.clean_quality(settings().quality_retention_days)
+                await db(store.clean_quality, (await async_settings()).quality_retention_days)
             except Exception:
                 LOG.exception("Local cache cleanup failed")
         scheduler.add_job(clean_quality, "interval", hours=12, id="clean-quality", replace_existing=True)
         scheduler.start(paused=True)
         try:
-            for row in store.schedules():
+            for row in await db(store.schedules):
                 attach_schedule(row)
             scheduler.resume()
             yield
@@ -329,6 +331,9 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
     app = FastAPI(title="NodeMaster", version=__version__, lifespan=lifespan)
     app.state.store, app.state.directory, app.state.scheduler = store, directory, scheduler
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=hostnames)
+
+    async def db(operation, *args, **kwargs):
+        return await store.run_async(operation, *args, **kwargs)
 
     @app.middleware("http")
     async def local_guard(request: Request, call_next):
@@ -354,6 +359,9 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
 
     def settings() -> Settings:
         return Settings.model_validate(store.get_setting("app", {}))
+
+    async def async_settings() -> Settings:
+        return Settings.model_validate(await db(store.get_setting, "app", {}))
 
     def filter_presets() -> dict[str, Any]:
         try:
@@ -388,18 +396,19 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
                 temporary.unlink(missing_ok=True)
 
     async def resolve_quality(host: str) -> str:
+        app_settings = await async_settings()
         try:
-            async with asyncio.timeout(min(2, settings().connect_timeout)):
+            async with asyncio.timeout(min(2, app_settings.connect_timeout)):
                 return (await resolve_public(host))[0]
         except FakeIPResolution:
             try:
-                return (await resolve_tcp_target(host, 443, settings().connect_timeout, {}))[0]
+                return (await resolve_tcp_target(host, 443, app_settings.connect_timeout, {}))[0]
             except ValueError as exc:
                 raise NodeInputError(str(exc)) from exc
 
     def attach_schedule(row: dict[str, Any]) -> None:
         async def submit():
-            app.state.manager.enqueue(row["kind"], row["options"])
+            await app.state.manager.enqueue(row["kind"], row["options"])
 
         trigger = CronTrigger.from_crontab(row["cron"], timezone=PLAN_ZONE) if row.get("cron") else "interval"
         interval = {"minutes": row["minutes"]} if trigger == "interval" else {}
@@ -408,7 +417,7 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
         if not row["enabled"]:
             scheduler.pause_job(f"schedule-{row['id']}")
 
-    def make_schedule(body: ScheduleBody, ident: int | None) -> int:
+    async def make_schedule(body: ScheduleBody, ident: int | None) -> int:
         if body.cron:
             try:
                 CronTrigger.from_crontab(body.cron, timezone=PLAN_ZONE)
@@ -420,10 +429,12 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
             task = TaskBody.model_validate({**body.options, "kind": body.kind})
         except ValidationError as exc:
             raise error(422, "计划参数无效") from exc
-        saved = store.save_schedule({**body.model_dump(exclude={"options"}), "options": task_options(task)}, ident)
+        saved = await db(store.save_schedule, {**body.model_dump(exclude={"options"}),
+                                               "options": await task_options(task)}, ident)
         if saved is None:
             raise error(404, "计划不存在")
-        attach_schedule(next(r for r in store.schedules() if r["id"] == saved))
+        schedules = await db(store.schedules)
+        attach_schedule(next(r for r in schedules if r["id"] == saved))
         return saved
 
     @app.get("/api/health")
@@ -432,7 +443,7 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
 
     @app.get("/api/summary")
     async def summary():
-        return store.summary()
+        return await db(store.summary)
 
     @app.get("/api/nodes")
     async def list_nodes(q: str | None = None, protocol: list[str] | None = Query(default=None), transport: str | None = None,
@@ -453,21 +464,21 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
         limit: int = Query(default=50, ge=1, le=250), offset: int = Query(default=0, ge=0, le=1_000_000)):
         filters = check_filters(locals())
         filters.pop("limit", None); filters.pop("offset", None)
-        return store.list_nodes(filters, limit, offset)
+        return await db(store.list_nodes, filters, limit, offset)
 
     @app.get("/api/nodes/regions")
     async def node_regions(workspace: Workspace | None = None):
-        return store.node_regions(workspace)
+        return await db(store.node_regions, workspace)
 
     @app.post("/api/nodes/addresses")
     async def node_addresses(request: Request):
         body = await get_model(request, NodeSelection)
-        return store.node_addresses(check_filters(body.filters))
+        return await db(store.node_addresses, check_filters(body.filters))
 
     @app.get("/api/nodes/filter-preset")
     async def read_filter_preset(workspace: Workspace = "all"):
         presets = filter_presets()
-        fallback = store.get_setting("node_filter_preset", {}) if workspace in {"all", "cdn"} else {}
+        fallback = await db(store.get_setting, "node_filter_preset", {}) if workspace in {"all", "cdn"} else {}
         return {"filters": presets.get(workspace, fallback)}
 
     @app.put("/api/nodes/filter-preset")
@@ -484,7 +495,7 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
         body = await get_model(request, RetainBody)
         filters = check_filters(body.filters)
         try:
-            return store.retain_nodes(filters, body.token)
+            return await db(store.retain_nodes, filters, body.token)
         except LookupError as exc:
             raise error(409, str(exc)) from exc
         except ValueError as exc:
@@ -494,20 +505,22 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
     async def import_nodes(request: Request):
         body = await get_model(request, ImportBody)
         try:
+            app_settings = await async_settings()
             if body.format == "cidr":
                 from .sources import sample_cidrs
-                nodes = [parse_one(ip, "cdn", settings().cdn_port) for ip in sample_cidrs(body.content, settings().max_candidates)]
+                nodes = [parse_one(ip, "cdn", app_settings.cdn_port) for ip in sample_cidrs(body.content, app_settings.max_candidates)]
                 rows = []
             else:
-                nodes, rows = parse_payload(body.content, body.format, body.kind, settings().cdn_port)
+                nodes, rows = parse_payload(body.content, body.format, body.kind, app_settings.cdn_port)
             for item in nodes:
                 item.tags = sorted(set(item.tags) | set(body.tags))
             ident = None
             if body.name and nodes:
                 # A pasted list is never a subscription, even when it contains a single HTTPS proxy URI.
                 content = json.dumps([node.original for node in nodes], ensure_ascii=False)
-                ident = store.add_source(body.name, "cdn" if body.format == "cidr" else body.kind, "json", content, body.max_candidates)
-            result = store.import_nodes(nodes, ident, restore_deleted=True)
+                ident = await db(store.add_source, body.name, "cdn" if body.format == "cidr" else body.kind,
+                                 "json", content, body.max_candidates)
+            result = await db(store.import_nodes, nodes, ident, restore_deleted=True)
             if ident is not None:
                 result["source_id"] = ident
             return {**result, "errors": rows[:30], "truncated": 0}
@@ -521,25 +534,27 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
             parsed = parse_one(body.model_dump())
         except NodeInputError as exc:
             raise error(422, str(exc)) from exc
-        report = store.import_nodes([parsed])
-        return {"node": store.list_nodes({"ids": report["ids"]}, 1)["items"][0], **report}
+        report = await db(store.import_nodes, [parsed])
+        rows = await db(store.list_nodes, {"ids": report["ids"]}, 1)
+        return {"node": rows["items"][0], **report}
 
     @app.get("/api/nodes/{ident}")
     async def node_detail(ident: int, start: str | None = None, end: str | None = None,
                           history_limit: int = Query(default=100, ge=1, le=500)):
-        rows = store.list_nodes({"ids": [ident]}, 1)["items"]
+        rows = (await db(store.list_nodes, {"ids": [ident]}, 1))["items"]
         if not rows:
             raise error(404, "节点不存在")
         item = rows[0]
-        item["history"] = store.history(ident, start, end, history_limit)
-        item["quality_ip"] = store.node_address(ident, item["host"])
-        item["quality_history"] = store.quality(item["quality_ip"]) if item["quality_ip"] else []
-        item["quality"] = quality_profile(store.quality_profile_rows(item["quality_ip"])) if item["quality_history"] else None
+        item["history"] = await db(store.history, ident, start, end, history_limit)
+        item["quality_ip"] = await db(store.node_address, ident, item["host"])
+        item["quality_history"] = await db(store.quality, item["quality_ip"]) if item["quality_ip"] else []
+        profile_rows = await db(store.quality_profile_rows, item["quality_ip"]) if item["quality_history"] else []
+        item["quality"] = quality_profile(profile_rows) if item["quality_history"] else None
         return item
 
     @app.post("/api/nodes/{ident}/configuration")
     async def node_configuration(ident: int):
-        node = store.get_node(ident)
+        node = await db(store.get_node, ident)
         if not node:
             raise error(404, "节点不存在")
         return {"config": node.config, "original": node.original}
@@ -551,36 +566,36 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
             raise error(422, "所选节点中存在重复项")
         if body.action == "delete" and not body.confirm:
             raise error(400, "删除节点需要明确确认")
-        return {"changed": store.node_action(body.ids, body.action, body.tags, body.notes)}
+        return {"changed": await db(store.node_action, body.ids, body.action, body.tags, body.notes)}
 
     @app.get("/api/schedules")
     async def list_schedules():
-        return store.schedules()
+        return await db(store.schedules)
 
     @app.post("/api/schedules")
     async def create_schedule(request: Request):
-        return {"id": make_schedule(await get_model(request, ScheduleBody), None)}
+        return {"id": await make_schedule(await get_model(request, ScheduleBody), None)}
 
     @app.put("/api/schedules/{ident}")
     async def update_schedule(ident: int, request: Request):
         body = await get_model(request, ScheduleBody)
-        return {"id": make_schedule(body, ident), "enabled": body.enabled}
+        return {"id": await make_schedule(body, ident), "enabled": body.enabled}
 
     @app.delete("/api/schedules/{ident}")
     async def delete_schedule(ident: int):
         job = f"schedule-{ident}"
         if scheduler.get_job(job):
             scheduler.remove_job(job)
-        if not store.delete_schedule(ident):
+        if not await db(store.delete_schedule, ident):
             raise error(404, "计划不存在")
         return {"deleted": True}
 
     @app.post("/api/schedules/{ident}/run")
     async def run_schedule(ident: int):
-        row = next((item for item in store.schedules() if item["id"] == ident), None)
+        row = next((item for item in await db(store.schedules) if item["id"] == ident), None)
         if not row:
             raise error(404, "计划不存在")
-        return {"task_id": app.state.manager.enqueue(row["kind"], row["options"])}
+        return {"task_id": await app.state.manager.enqueue(row["kind"], row["options"])}
 
     @app.post("/api/ip-quality/{address}")
     async def check_ip_quality(address: str, force: bool = False):
@@ -594,31 +609,36 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
         if not parsed.is_global:
             return {"status": "non_public_ip", "calls": 0, "history": []}
         result = await quality(parsed.compressed, force=force, turn_type=turn_type, manual=manual)
-        return {**result, "history": store.quality(parsed.compressed)}
+        return {**result, "history": await db(store.quality, parsed.compressed)}
 
     @app.post("/api/nodes/{ident}/ip-quality")
     async def check_node_quality(ident: int, force: bool = False):
-        node = store.get_node(ident)
+        node = await db(store.get_node, ident)
         if not node:
             raise error(404, "节点不存在")
-        address = store.node_address(ident, node.host)
+        address = await db(store.node_address, ident, node.host)
         if not address or (address != node.host and not public_address(address)):
             try:
                 address = await resolve_quality(node.host)
-                store.save_quality_address(ident, address)
+                await db(store.save_quality_address, ident, address)
             except (OSError, TimeoutError, NodeInputError) as exc:
                 raise error(422, "节点域名未解析到可查询的公网 IP") from exc
         result = await lookup_quality(address, force=force, turn_type=node.protocol in TURN_TYPES, manual=True)
-        rows = store.list_nodes({"ids": [ident]}, 1)["items"]
+        rows = (await db(store.list_nodes, {"ids": [ident]}, 1))["items"]
         return {"address": address, **result, **({"ip_type": rows[0]["ip_type"]} if rows else {})}
 
     @app.get("/api/ip-quality/usage")
     async def ip_quality_usage():
         month = datetime.now(UTC).strftime("%Y-%m-01T00:00:00")
-        with store.connect() as db:
-            rows = db.execute("SELECT provider,status,count(*) AS count FROM quality_checks WHERE checked>=? GROUP BY provider,status", (month,)).fetchall()
+        def query_usage():
+            with store.connect() as connection:
+                return [dict(row) for row in connection.execute(
+                    "SELECT provider,status,count(*) AS count FROM quality_checks WHERE checked>=? GROUP BY provider,status",
+                    (month,)).fetchall()]
+        rows = await asyncio.to_thread(query_usage)
         return {"records": [dict(row) for row in rows],
-                "configured": {key: bool(store.get_setting(key + "_key", "", secret=True)) for key in KEY_PROVIDERS}}
+                "configured": dict(zip(KEY_PROVIDERS, await asyncio.gather(
+                    *(db(store.get_setting, key + "_key", "", secret=True) for key in KEY_PROVIDERS)), strict=True))}
 
     def offline_geo_info() -> dict[str, Any]:
         status = database_status(directory / "geo")
@@ -770,7 +790,7 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
 
     @app.post("/api/turn/echo-check")
     async def turn_echo_check():
-        config = settings()
+        config = await async_settings()
         if config.relay_mode == "tcp" and not config.relay_tcp_host:
             return {"status": "tcp_unconfigured"}
         if config.relay_mode != "tcp" and not config.relay_host:
@@ -800,15 +820,16 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
                     raise ValueError
             except ValueError as exc:
                 raise error(422, "代理格式需为 HTTP、HTTPS 或 SOCKS5") from exc
-        target = payload.get("test_url", settings().exit_url)
+        config = await async_settings()
+        target = payload.get("test_url", config.exit_url)
         if not isinstance(target, str) or len(target) > 1500:
             raise error(422, "IP 查询地址长度无效")
         validate_https_target(target, proxy if kind == "proxy" else "")
         start = monotonic()
         try:
-            async with httpx.AsyncClient(timeout=settings().request_timeout, follow_redirects=False,
+            async with httpx.AsyncClient(timeout=config.request_timeout, follow_redirects=False,
                  trust_env=False, proxy=proxy if kind == "proxy" else None) as session:
-                timeout = settings().request_timeout
+                timeout = config.request_timeout
                 if kind == "proxy":
                     text = await limited_get(session, target, timeout, 65536)
                 else:
@@ -825,11 +846,14 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
 
     @app.get("/api/tasks/{ident}/events")
     async def task_events(ident: int, after: int = Query(default=0, ge=0), limit: int = Query(default=100, ge=1, le=500)):
-        if not store.task(ident):
+        if not await db(store.task, ident):
             raise error(404, "任务不存在")
-        with store.connect() as db:
-            rows = db.execute("SELECT * FROM task_events WHERE task_id=? AND id>? ORDER BY id LIMIT ?", (ident, after, limit))
-            return {"events": [dict(row) | {"data": json.loads(row["data"])} for row in rows]}
+        def read_events():
+            with store.connect() as connection:
+                rows = connection.execute("SELECT * FROM task_events WHERE task_id=? AND id>? ORDER BY id LIMIT ?",
+                                          (ident, after, limit))
+                return [dict(row) | {"data": json.loads(row["data"])} for row in rows]
+        return {"events": await asyncio.to_thread(read_events)}
 
 
 
@@ -849,19 +873,20 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
                 candidate = parse_one(preferred, "cdn")
                 preferred = endpoint(candidate.host, candidate.port)
             if body.task_id:
-                task = store.task(body.task_id)
+                task = await db(store.task, body.task_id)
                 if task is None:
                     raise error(404, "检测任务不存在")
-                selection = store.list_nodes({"protocols": ["turn", "turns"], "status": "passed", "sort": "score"},
-                                             limit, result_levels=("full",), result_task=body.task_id)
+                selection = await db(store.list_nodes, {"protocols": ["turn", "turns"], "status": "passed", "sort": "score"},
+                                      limit, result_levels=("full",), result_task=body.task_id)
                 rows, count = selection["items"], selection["total"]
             elif query := body.recommendation:
-                selection = ranked_nodes(query.group, query.mode, query.filters, limit if query.all_matches else query.limit,
-                                         0 if query.all_matches else query.offset)
+                selection = await asyncio.to_thread(ranked_nodes, query.group, query.mode, query.filters,
+                                                    limit if query.all_matches else query.limit,
+                                                    0 if query.all_matches else query.offset)
                 rows = selection["items"]
                 count = selection["total"] if query.all_matches else len(rows)
             else:
-                selection = store.list_nodes(check_filters(body.filters), limit)
+                selection = await db(store.list_nodes, check_filters(body.filters), limit)
                 rows = selection["items"]
                 count = selection["total"]
             if count > limit:
@@ -876,7 +901,7 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
             if body.format in {"txt", "csv", "template"} or body.recommendation or body.task_id:
                 metadata_keys += ["score", "quality_score", "combined_score", "latency", "speed", "success_rate", "level"]
             metadata = {row["id"]: {key: row[key] for key in metadata_keys if key in row} for row in rows}
-            complete = store.export_nodes(rows, body.sensitive)
+            complete = await db(store.export_nodes, rows, body.sensitive)
             text = render_export(complete, body.format, body.sensitive, body.template, metadata,
                                  suffix=body.suffix, preferred_endpoint=preferred, addresses_only=body.addresses_only)
         except NodeInputError as exc:
@@ -888,7 +913,7 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
 
     @app.get("/api/sources")
     async def list_sources():
-        return store.list_sources()
+        return await db(store.list_sources)
 
     @app.post("/api/sources")
     async def create_source(request: Request):
@@ -904,7 +929,7 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
                 raise error(422, str(exc)) from exc
             if body.format == "cidr" and body.kind != "cdn":
                 raise error(422, "远程 CIDR 请配置为优选 IP 来源")
-        ident = store.add_source(body.name, body.kind, body.format, body.content, body.max_candidates, enabled=body.enabled)
+        ident = await db(store.add_source, body.name, body.kind, body.format, body.content, body.max_candidates, enabled=body.enabled)
         return {"id": ident, "name": body.name, "kind": body.kind, "format": body.format,
                 "enabled": body.enabled, "max_candidates": body.max_candidates}
 
@@ -913,8 +938,12 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
         body = await get_model(request, SourceBatch)
         if body.format == "cidr" and body.kind != "cdn":
             raise error(422, "远程 CIDR 请配置为优选 IP 来源")
-        existing = {item["input"]: item for source in store.list_sources() if source["remote"]
-                    if (item := store.get_source(source["id"])) and item["kind"] == body.kind and item["format"] == body.format}
+        source_rows = await db(store.list_sources)
+        source_details = await asyncio.gather(*(db(store.get_source, source["id"])
+                                                for source in source_rows if source["remote"]))
+        existing = {item["input"]: item for item in source_details if item and
+                    item["kind"] == body.kind and item["format"] == body.format}
+        app_settings = await async_settings()
         entries, errors = [], []
         seen, retry = set(), []
         duplicates = 0
@@ -940,51 +969,52 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
                 continue
             stem = body.name.strip()
             name = f"{stem} {row}" if stem else f"{host}{urlsplit(url).path}"
-            entries.append((name[:100], body.kind, body.format, url, settings().max_candidates, True))
-        ids = store.add_sources(entries)
-        task = app.state.manager.enqueue("refresh", {"source_ids": ids + retry}) if ids or retry else None
+            entries.append((name[:100], body.kind, body.format, url, app_settings.max_candidates, True))
+        ids = await db(store.add_sources, entries)
+        task = await app.state.manager.enqueue("refresh", {"source_ids": ids + retry}) if ids or retry else None
         return {"added": len(ids), "duplicates": duplicates, "errors": errors, "task_id": task}
 
     @app.patch("/api/sources/{ident}")
     async def update_source(ident: int, request: Request):
         body = await get_model(request, SourceUpdate)
-        if not store.source_update(ident, body.model_dump(exclude_none=True)):
+        if not await db(store.source_update, ident, body.model_dump(exclude_none=True)):
             raise error(404, "来源不存在")
-        return next(row for row in store.list_sources() if row["id"] == ident)
+        return next(row for row in await db(store.list_sources) if row["id"] == ident)
 
     @app.delete("/api/sources/{ident}")
     async def delete_source(ident: int):
-        if not store.source_action(ident):
+        if not await db(store.source_action, ident):
             raise error(404, "来源不存在")
         return {"deleted": True}
 
     @app.post("/api/sources/{ident}/refresh")
     async def source_refresh(ident: int):
-        item = store.get_source(ident)
+        item = await db(store.get_source, ident)
         if not item:
             raise error(404, "来源不存在")
         if not item["enabled"]:
             raise error(409, "请先启用此来源")
-        return {"task_id": app.state.manager.enqueue("refresh", {"source_ids": [ident]})}
+        return {"task_id": await app.state.manager.enqueue("refresh", {"source_ids": [ident]})}
 
     @app.get("/api/tasks")
     async def list_tasks(summary: bool = False):
-        return store.tasks(summary=summary)
+        return await db(store.tasks, summary=summary)
 
     @app.get("/api/tasks/{ident}")
     async def get_task(ident: int):
-        item = store.task(ident)
+        item = await db(store.task, ident)
         if not item:
             raise error(404, "任务不存在")
         return item
 
-    def task_options(body: TaskBody) -> dict[str, Any]:
+    async def task_options(body: TaskBody) -> dict[str, Any]:
         if len(set(body.ids)) != len(body.ids) or len(set(body.source_ids)) != len(body.source_ids):
             raise error(422, "节点或来源列表中存在重复 ID")
         allowed = PRESET_FILTERS | {"transport", "group", "workspace"}
         if body.filters.keys() - allowed:
             raise error(422, "不支持的任务筛选条件")
-        sources = {source["id"]: source for source in store.list_sources()} if body.source_ids or body.kind == "watch" else {}
+        source_rows = await db(store.list_sources) if body.source_ids or body.kind == "watch" else []
+        sources = {source["id"]: source for source in source_rows}
         if any(value not in sources or (body.kind != "watch" and not sources[value]["enabled"]) for value in body.source_ids):
             raise error(422, "任务引用了不存在或已暂停的来源")
         if body.kind == "watch" and body.source_ids and any(not sources[value]["remote"] for value in body.source_ids):
@@ -996,22 +1026,23 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
     @app.post("/api/tasks")
     async def start_task(request: Request):
         body = await get_model(request, TaskBody)
-        return {"task_id": app.state.manager.enqueue(body.kind, task_options(body))}
+        return {"task_id": await app.state.manager.enqueue(body.kind, await task_options(body))}
 
     @app.post("/api/tasks/{ident}/cancel")
     async def cancel_task(ident: int):
-        if not app.state.manager.cancel(ident):
+        if not await app.state.manager.cancel(ident):
             raise error(409, "任务不存在或已结束")
         return {"cancelled": True}
 
     @app.get("/api/history/changes")
     async def history_changes(days: int = Query(default=7, ge=1, le=365)):
-        return store.changes(days)
+        return await db(store.changes, days)
 
     @app.get("/api/settings")
     async def read_settings():
-        values = settings().model_dump()
-        values["provider_keys"] = {key: bool(store.get_setting(key + "_key", "", secret=True)) for key in KEY_PROVIDERS}
+        values = (await async_settings()).model_dump()
+        keys = await asyncio.gather(*(db(store.get_setting, key + "_key", "", secret=True) for key in KEY_PROVIDERS))
+        values["provider_keys"] = {key: bool(token) for key, token in zip(KEY_PROVIDERS, keys, strict=True)}
         values["offline_geo"] = offline_geo_info()
         return values
 
@@ -1034,7 +1065,7 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
             value = Settings.model_validate(values)
         except ValidationError as exc:
             raise error(422, "检测设置超出有效范围") from exc
-        store.set_settings({"app": value.model_dump()}, secrets)
+        await db(store.set_settings, {"app": value.model_dump()}, secrets)
         return await read_settings()
 
 

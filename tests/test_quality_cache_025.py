@@ -1,4 +1,5 @@
 import asyncio
+import threading
 
 import httpx
 import shutil
@@ -9,6 +10,33 @@ from nodemaster.quality import QualityService
 from nodemaster.store import Store
 
 FIXTURES = Path(__file__).parent / "fixtures" / "offline_geo"
+
+
+async def test_quality_store_io_runs_outside_the_event_loop(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    store.initialize()
+    store.set_settings({}, {"ipinfo_key": "fixture-key"})
+    main_thread = threading.current_thread()
+    operations = []
+
+    for method_name in ("quality_profile_rows", "save_quality"):
+        original = getattr(store, method_name)
+
+        def checked(*args, _method=method_name, _original=original, **kwargs):
+            assert threading.current_thread() is not main_thread
+            operations.append(_method)
+            return _original(*args, **kwargs)
+
+        monkeypatch.setattr(store, method_name, checked)
+
+    async def handler(_request):
+        return httpx.Response(200, json={"ip": "8.8.8.8", "country": "US"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await QualityService(store, Settings(quality_dbip_enabled=False), client).check("8.8.8.8")
+
+    assert result["status"] == "passed"
+    assert set(operations) == {"quality_profile_rows", "save_quality"}
 
 
 async def test_concurrent_same_ip_quality_checks_share_upstream_call(tmp_path):

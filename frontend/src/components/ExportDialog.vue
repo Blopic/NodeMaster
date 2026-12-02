@@ -55,7 +55,7 @@ async function submit() {
         <label class="field">格式<select v-model="form.format"><option v-for="item in formats" :key="item.value" :value="item.value">{{ item.label }}</option></select></label>
       </div>
       <template v-if="form.format === 'relay'">
-        <label class="field">优选 IP 与端口<input v-model.trim="form.preferred" required maxlength="300" placeholder="38.55.198.28:8443" spellcheck="false" /></label>
+        <label class="field">优选 IP 与端口<input v-model.trim="form.preferred" required maxlength="300" placeholder="192.0.2.10:8443" spellcheck="false" /></label>
         <p class="muted mono">优选IP:端口#注释$turn://中继地址:端口</p>
       </template>
       <label v-if="isText" class="field">自定义注释<textarea v-model="form.suffix" rows="2" maxlength="500" spellcheck="false" placeholder="例如 $country · $ip_type_label · $latency_ms ms" /></label>

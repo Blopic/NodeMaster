@@ -140,6 +140,7 @@ export interface NetworkNode extends Metrics {
   quality_score: number | null
   location: Location | null
   database_location: Location | null
+  alternate_location?: Location | null
   ip_type: string
   relay_mode?: RelayMode | null
   relay_error?: string | null
@@ -291,6 +292,17 @@ export function locationLabel(location?: Location | null) {
   if (location.colo) return [location.city && location.city !== country ? country : '',
     (location.city || country) + ' (' + location.colo + ')'].filter(Boolean).join(' · ')
   return [...new Set([country, location.region, location.city].filter(Boolean))].join(' · ')
+}
+
+export function locationSourceLabel(location?: Location | null) {
+  if (!location?.provider) return ''
+  return location.provider === 'cloudflare' ? '实测机房' : 'IP 归属库'
+}
+
+export function distinctAlternateLocation(primary?: Location | null, alternate?: Location | null) {
+  if (!alternate) return null
+  const withoutColo = (location: Location | null | undefined) => locationLabel(location).replace(/\s+\([A-Z0-9-]+\)$/, '')
+  return primary && withoutColo(primary) === withoutColo(alternate) ? null : alternate
 }
 const diagnosticLabels: Record<string, string> = {
   timeout: '连接或响应超时', dns_failed: '域名解析失败', tls_certificate: '证书校验失败', tls_failed: 'TLS 握手失败',

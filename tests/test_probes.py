@@ -60,8 +60,107 @@ async def test_cdn_uses_candidate_tls_sni_host_and_path(tmp_path):
     assert "cdn_colo" not in unrelated["data"]["samples"][0]
     assert result["data"]["samples"][0]["cdn_colo"] == "HKG"
     assert result["status"] == "passed" and result["success_rate"] == 100
-    assert result["data"]["samples"][0]["tls_ms"] >= 0
-    assert result["data"]["samples"][0]["download_bytes"] == 8
+    sample = result["data"]["samples"][0]
+    assert sample["tcp_ms"] >= 0 and sample["tls_ms"] >= 0 and sample["ttfb_ms"] >= 0
+    assert sample["latency_ms"] == sample["tcp_ms"]
+    assert sample["download_bytes"] == 8
+
+
+async def test_cdn_latency_metric_selects_tcp_or_ttfb_while_preserving_all_stage_timings():
+    async def http(reader, writer):
+        try:
+            await reader.readuntil(b"\r\n\r\n")
+            await asyncio.sleep(0.04)
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata")
+            await writer.drain()
+        finally:
+            await close_stream(writer)
+
+    async with await asyncio.start_server(http, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        node = parse_one(f"127.0.0.1:{port}", "cdn")
+        base = Settings(cdn_scheme="http", attempts=1, retries=0, cdn_domain="speed.cloudflare.com")
+        tcp = await detect(node, base.model_copy(update={"latency_metric": "tcp"}))
+        ttfb = await detect(node, base.model_copy(update={"latency_metric": "ttfb"}))
+
+    tcp_sample, ttfb_sample = tcp["data"]["samples"][0], ttfb["data"]["samples"][0]
+    assert tcp_sample["tcp_ms"] >= 0 and tcp_sample["ttfb_ms"] >= 30
+    assert tcp_sample["latency_ms"] == tcp_sample["tcp_ms"]
+    assert ttfb_sample["latency_ms"] == ttfb_sample["ttfb_ms"]
+    assert "tls_ms" not in tcp_sample
+
+
+async def test_cdn_download_stops_at_duration_and_records_partial_transfer():
+    async def http(reader, writer):
+        try:
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 10000000\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            try:
+                while True:
+                    writer.write(b"x" * 4096)
+                    await writer.drain()
+                    await asyncio.sleep(0.02)
+            except (ConnectionError, asyncio.CancelledError):
+                pass
+        finally:
+            await close_stream(writer)
+
+    async with await asyncio.start_server(http, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        node = parse_one(f"127.0.0.1:{port}", "cdn")
+        result = await detect(node, Settings(cdn_scheme="http", cdn_domain="speed.cloudflare.com",
+            attempts=1, retries=0, request_timeout=1, download_duration=0.5, download_bytes=10_485_760))
+
+    sample = result["data"]["samples"][0]
+    assert result["status"] == "passed"
+    assert 0 < sample["download_bytes"] < 10_485_760
+    assert 400 <= sample["download_ms"] <= 900
+    assert sample["speed_mbps"] > 0
+
+
+async def test_cdn_download_stops_at_byte_cap_without_waiting_for_end_of_message():
+    async def http(reader, writer):
+        try:
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 10000000\r\nConnection: close\r\n\r\n" + b"x" * 4096)
+            await writer.drain()
+            await asyncio.sleep(1)
+        finally:
+            await close_stream(writer)
+
+    async with await asyncio.start_server(http, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        node = parse_one(f"127.0.0.1:{port}", "cdn")
+        result = await detect(node, Settings(cdn_scheme="http", cdn_domain="speed.cloudflare.com",
+            attempts=1, retries=0, request_timeout=0.4, download_duration=1, download_bytes=128))
+
+    sample = result["data"]["samples"][0]
+    assert result["status"] == "passed"
+    assert sample["download_bytes"] == 128
+    assert sample["download_ms"] < 300
+
+
+async def test_two_successful_samples_keep_jitter_but_do_not_score_it():
+    delays = iter((0.005, 0.08))
+
+    async def http(reader, writer):
+        try:
+            await reader.readuntil(b"\r\n\r\n")
+            await asyncio.sleep(next(delays))
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx")
+            await writer.drain()
+        finally:
+            await close_stream(writer)
+
+    async with await asyncio.start_server(http, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        node = parse_one(f"127.0.0.1:{port}", "cdn")
+        result = await detect(node, Settings(cdn_scheme="http", cdn_domain="speed.cloudflare.com",
+                                            attempts=2, retries=0, latency_metric="ttfb"))
+
+    assert result["jitter"] is not None and result["jitter"] > 10
+    assert "jitter" not in result["data"]["score_parts"]
 
 
 async def test_open_tcp_is_not_turn_pass():
@@ -274,7 +373,7 @@ async def test_concurrent_turn_relay_batch_recovers_udp_echo(tmp_path):
             return await detect(node, probe_settings, level)
 
         manager = await TaskManager(store, probe=probe).start()
-        job = manager.enqueue("detect", {"group": "turn_relay"})
+        job = await manager.enqueue("detect", {"group": "turn_relay"})
         await asyncio.wait_for(manager.queue.join(), 4)
         task = store.task(job)
         assert (task["state"], task["total"], task["done"]) == ("completed", len(deliveries), len(deliveries))

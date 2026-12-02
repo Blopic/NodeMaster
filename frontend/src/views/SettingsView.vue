@@ -16,6 +16,8 @@ const execution: Numeric[] = [
   { key: 'retries', label: '失败重试次数', min: 0, max: 3 },
   { key: 'retry_delay', label: '重试间隔（秒）', min: 0, max: 10, step: 0.1 },
   { key: 'cdn_concurrency', label: 'CDN 并发', min: 1, max: 50 },
+  { key: 'download_concurrency', label: '下载并发', min: 1, max: 10 },
+  { key: 'download_duration', label: '单次下载时限（秒）', min: 0.5, max: 15, step: 0.1 },
   { key: 'turn_concurrency', label: 'TURN 并发', min: 1, max: 20 },
   { key: 'max_candidates', label: 'CIDR 网段抽样数', min: 1, max: 256 },
 ]
@@ -35,6 +37,14 @@ const qualityOptions: Numeric[] = [
 const weights = { latency: '延迟权重', speed: '下载权重', success: '成功率权重', jitter: '抖动权重' }
 type Provider = 'ipinfo' | 'abuseipdb' | 'ipapi'
 type Settings = Record<string, string | number | boolean> & {
+  cdn_domain: string
+  cdn_path: string
+  download_bytes: number
+  download_duration: number
+  download_concurrency: number
+  latency_metric: 'tcp' | 'ttfb'
+  location_priority: 'edge_first' | 'database_first'
+  two_stage_speedtest: boolean
   weights: Record<keyof typeof weights, number>
   recommendation_weights: RecommendationWeights
   relay_mode: RelayMode
@@ -65,13 +75,29 @@ const exitError = ref('')
 const directExit = ref<ExitResult>()
 const proxyExit = ref<ExitResult>()
 const providers = { ipinfo: 'IPinfo', abuseipdb: 'AbuseIPDB', ipapi: 'ipapi.is（可选）' }
+const speedPresets = [
+  { name: '极速初筛', values: { attempts: 1, retries: 0, latency_metric: 'tcp', download_bytes: 262144, download_duration: 1, cdn_concurrency: 30, download_concurrency: 2, two_stage_speedtest: true } },
+  { name: '常规平衡', values: { attempts: 2, retries: 1, latency_metric: 'tcp', download_bytes: 1048576, download_duration: 2.5, cdn_concurrency: 10, download_concurrency: 3, two_stage_speedtest: true } },
+  { name: '精准测速', values: { attempts: 3, retries: 1, latency_metric: 'ttfb', download_bytes: 5242880, download_duration: 8, cdn_concurrency: 8, download_concurrency: 2, two_stage_speedtest: true } },
+] as const
 const offlineGeo = ref<OfflineGeoStatus>()
 const offlineGeoBusy = ref(false)
 const targetBusy = ref(false)
 const targetMessage = ref('')
 const savedTarget = ref('')
+const savedSettings = ref('')
 const target = computed(() => targetSettings(settings.value))
 const canCheckTarget = computed(() => Boolean(target.value?.host) && JSON.stringify(target.value) === savedTarget.value)
+const hasUnsavedChanges = computed(() => Boolean(settings.value) && (JSON.stringify(settings.value) !== savedSettings.value ||
+  Object.values(secret).some(value => value.trim()) || Object.values(clearSecret).some(Boolean)))
+const downloadLimitMib = computed({
+  get: () => Number(((Number(settings.value?.download_bytes) || 0) / 1048576).toFixed(3)),
+  set: (value: number) => { if (settings.value) settings.value.download_bytes = Math.max(1, Math.round(value * 1048576)) },
+})
+const downloadLimitLabel = computed(() => {
+  const bytes = Number(settings.value?.download_bytes) || 0
+  return bytes >= 1048576 ? (Number((bytes / 1048576).toFixed(2)) + ' MiB') : (Number((bytes / 1024).toFixed(1)) + ' KiB')
+})
 
 function targetSettings(options?: Settings) {
   if (!options) return
@@ -89,9 +115,28 @@ function receive(value: SettingsResponse) {
   configured.value = provider_keys
   offlineGeo.value = offline_geo
   settings.value = options as Settings
+  savedSettings.value = JSON.stringify(settings.value)
   savedTarget.value = JSON.stringify(targetSettings(settings.value))
   targetMessage.value = ''
 }
+function syncCloudflareDownloadPath() {
+  const current = settings.value
+  if (!current || current.cdn_domain.toLowerCase() !== 'speed.cloudflare.com') return
+  const [pathname, query] = current.cdn_path.split('?', 2)
+  if (pathname !== '/__down' || !query) return
+  const params = new URLSearchParams(query)
+  if (!/^\d+$/.test(params.get('bytes') || '')) return
+  params.set('bytes', String(current.download_bytes))
+  const path = pathname + '?' + params.toString()
+  if (path !== current.cdn_path) current.cdn_path = path
+}
+function setDownloadBytes(bytes: number) {
+  if (settings.value) settings.value.download_bytes = bytes
+}
+function applySpeedPreset(preset: typeof speedPresets[number]) {
+  if (settings.value) Object.assign(settings.value, preset.values)
+}
+watch(() => [settings.value?.cdn_domain, settings.value?.cdn_path, settings.value?.download_bytes], syncCloudflareDownloadPath)
 async function load() {
   error.value = ''
   try {
@@ -183,7 +228,7 @@ onMounted(load)
 
 <template>
   <section class="panel settings-panel">
-    <header class="panel-heading"><div><h2>应用设置</h2><p class="muted">设置保存在本机，修改后请保存。</p></div><button v-if="settings" type="submit" form="settings-form" class="button primary" :disabled="busy"><Save :size="16" aria-hidden="true" /> 保存设置</button></header>
+    <header class="panel-heading"><div><h2>应用设置</h2><p class="muted">设置保存在本机，修改后请保存。</p><p v-if="hasUnsavedChanges" class="settings-dirty" role="status">有未保存更改</p></div><button v-if="settings" type="submit" form="settings-form" class="button primary" :disabled="busy"><Save :size="16" aria-hidden="true" /> 保存设置</button></header>
     <p v-if="error" class="error-text" role="alert">{{ error }} <button v-if="!settings" type="button" class="button" @click="load">重试</button></p>
     <p v-if="notice" class="notice" role="status">{{ notice }}</p>
     <div v-if="settings" class="segmented settings-tabs" aria-label="设置类别"><button v-for="item in sections" :key="item.id" type="button" :aria-pressed="tab === item.id" @click="tab = item.id">{{ item.title }}</button></div>
@@ -194,11 +239,12 @@ onMounted(load)
             <label class="field">测试域名<input v-model="settings.cdn_domain" required /></label>
             <label class="field">传输协议<select v-model="settings.cdn_scheme"><option value="https">HTTPS</option><option value="http">HTTP</option></select></label>
             <label class="field">默认端口<input v-model.number="settings.cdn_port" type="number" min="1" max="65535" required /></label>
-            <label class="field">TLS SNI（留空使用测试域名）<input v-model="settings.cdn_sni" /></label>
-            <label class="field">HTTP Host（留空使用测试域名）<input v-model="settings.cdn_host" /></label>
-            <label class="field">下载上限（字节）<input v-model.number="settings.download_bytes" type="number" min="1" max="2097152" required /></label>
+            <label class="field">下载上限（MiB）<input v-model.number="downloadLimitMib" type="number" min="0.001" max="10" step="0.001" required /><small class="muted">当前 {{ downloadLimitLabel }}，最多 10 MiB</small></label>
             <label class="field span-2">请求路径<input v-model="settings.cdn_path" maxlength="1500" required /></label>
+            <details class="settings-advanced span-2"><summary>高级选项</summary><div class="form-grid"><label class="field">TLS SNI（留空使用测试域名）<input v-model="settings.cdn_sni" /></label><label class="field">HTTP Host（留空使用测试域名）<input v-model="settings.cdn_host" /></label></div></details>
           </div>
+          <div class="toolbar speed-presets"><span class="muted">测速预设</span><button v-for="preset in speedPresets" :key="preset.name" type="button" class="button" :disabled="busy" @click="applySpeedPreset(preset)">{{ preset.name }}</button></div>
+          <div class="toolbar download-presets"><span class="muted">下载档位</span><button v-for="option in [{ label: '256 KiB', bytes: 262144 }, { label: '1 MiB', bytes: 1048576 }, { label: '2 MiB', bytes: 2097152 }, { label: '5 MiB', bytes: 5242880 }]" :key="option.bytes" type="button" class="button" :aria-pressed="settings.download_bytes === option.bytes" :disabled="busy" @click="setDownloadBytes(option.bytes)">{{ option.label }}</button></div>
         </div>
         <div class="settings-block"><h3>TURN 中继验证</h3>
           <p v-if="settings.relay_mode === 'echo'" class="muted">请填写会原样回复 UDP 数据的公网靶机 IP。仅开放 TCP 或 HTTPS 的 CDN 优选 IP、反代 IP 不适用。没有 UDP 回显靶机时，可切换到 Cloudflare STUN。</p>
@@ -231,7 +277,12 @@ onMounted(load)
         </div>
       </template>
       <template v-else-if="tab === 'execution'">
-        <div class="form-grid"><label v-for="field in execution" :key="field.key" class="field">{{ field.label }}<input v-model.number="settings[field.key]" type="number" :min="field.min" :max="field.max" :step="field.step ?? 1" required /></label></div>
+        <div class="settings-block"><h3>测速调度与地区口径</h3><div class="form-grid">
+          <label class="field">地区归类优先级<select v-model="settings.location_priority"><option value="edge_first">实测机房优先</option><option value="database_first">IP 归属库优先</option></select></label>
+          <label class="field">延迟口径<select v-model="settings.latency_metric"><option value="tcp">TCP 连接延迟</option><option value="ttfb">HTTP 首字节延迟（TTFB）</option></select></label>
+          <label class="check span-2"><input v-model="settings.two_stage_speedtest" type="checkbox" /> 批量 CDN 测速采用两阶段流程（高并发初筛，通过后低并发下载）</label>
+        </div><p class="muted">两阶段流程将下载并发与连通初筛分开，减少并发下载抢占带宽。单节点测速仍直接执行完整测速。</p></div>
+        <div class="settings-block"><h3>任务与限制</h3><div class="form-grid"><label v-for="field in execution" :key="field.key" class="field">{{ field.label }}<input v-model.number="settings[field.key]" type="number" :min="field.min" :max="field.max" :step="field.step ?? 1" required /></label></div></div>
         <p class="muted">查询和导入节点时不会测速。可在节点管理中给单个节点测速，或批量测速。</p>
       </template>
       <template v-else-if="tab === 'ranking'">

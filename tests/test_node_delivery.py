@@ -1,3 +1,4 @@
+from collections import Counter
 from datetime import UTC, datetime
 from time import monotonic, sleep
 
@@ -54,25 +55,27 @@ def test_batch_files_and_scheduled_union_with_elimination(tmp_path, monkeypatch)
         assert run()['unchanged'] and seen == []
         files['https://list.example/a.txt'] = '192.0.2.2\n192.0.2.3'
         updated = run()
-        assert sorted(seen) == ['192.0.2.1', '192.0.2.2', '192.0.2.3']
+        assert Counter(seen) == Counter({'192.0.2.1': 1, '192.0.2.2': 2, '192.0.2.3': 2})
         assert updated['eliminated'] == 1 and updated['candidates'] == 3
         assert client.get(f'/api/nodes?source={first}').json()['total'] == 2
         assert client.get(f'/api/nodes?source={second}').json()['total'] == 1
-        assert run()['unchanged'] and len(seen) == 3
+        assert run()['unchanged'] and len(seen) == 5
 
         files['https://list.example/a.txt'] = '192.0.2.3\n192.0.2.4\ninvalid url'
-        assert run()['status'] == 'failed' and len(seen) == 3
+        assert run()['status'] == 'failed' and len(seen) == 5
         files['https://list.example/a.txt'] = '192.0.2.3\n192.0.2.4'
         refreshed = client.post(f'/api/sources/{first}/refresh').raise_for_status().json()
         assert wait_for_task(client, refreshed['task_id'])['succeeded'] == 1
         failing.add('192.0.2.3')
+        previous_count = len(seen)
         assert run()['candidates'] == 3
-        assert sorted(seen[3:]) == ['192.0.2.2', '192.0.2.3', '192.0.2.4']
+        assert Counter(seen[previous_count:]) == Counter({'192.0.2.2': 2, '192.0.2.3': 1, '192.0.2.4': 2})
         assert {row['host'] for row in client.get(f'/api/nodes?source={first}').json()['items']} == {'192.0.2.2', '192.0.2.4'}
         refreshed = client.post(f'/api/sources/{first}/refresh').raise_for_status().json()
         assert wait_for_task(client, refreshed['task_id'])['report']['details'][0]['unchanged']
         assert {row['host'] for row in client.get(f'/api/nodes?source={first}').json()['items']} == {'192.0.2.2', '192.0.2.4'}
 
+        previous_count = len(seen)
         files['https://list.example/a.txt'] = '192.0.2.4\n192.0.2.5'
         latest = client.get('/api/tasks?summary=true').json()[0]['id']
 
@@ -90,7 +93,7 @@ def test_batch_files_and_scheduled_union_with_elimination(tmp_path, monkeypatch)
         assert scheduled['id'] > latest and scheduled['kind'] == 'watch'
         result = wait_for_task(client, scheduled['id'])['report']['details'][0]
         assert (result['candidates'], result['eliminated'], result['retained']) == (2, 1, 1)
-        assert sorted(seen[6:]) == ['192.0.2.4', '192.0.2.5']
+        assert Counter(seen[previous_count:]) == Counter({'192.0.2.4': 2, '192.0.2.5': 2})
 
 
 def test_turn_server_and_relay_tasks_use_separate_modes(tmp_path):
@@ -502,7 +505,7 @@ def test_filtered_and_scheduled_removals_survive_file_changes(tmp_path, monkeypa
         seen.clear()
         started = client.post(f"/api/schedules/{plan['id']}/run").raise_for_status().json()
         wait_for_task(client, started['task_id'])
-        assert sorted(seen) == ['192.0.2.1', '192.0.2.3', '192.0.2.4']
+        assert Counter(seen) == Counter({'192.0.2.1': 2, '192.0.2.3': 1, '192.0.2.4': 2})
 
         file += '\n192.0.2.5'
         refresh = client.post(f'/api/sources/{source}/refresh').raise_for_status().json()
@@ -512,5 +515,5 @@ def test_filtered_and_scheduled_removals_survive_file_changes(tmp_path, monkeypa
         seen.clear()
         started = client.post(f"/api/schedules/{plan['id']}/run").raise_for_status().json()
         wait_for_task(client, started['task_id'])
-        assert sorted(seen) == ['192.0.2.1', '192.0.2.4', '192.0.2.5']
+        assert Counter(seen) == Counter({'192.0.2.1': 2, '192.0.2.4': 2, '192.0.2.5': 2})
         assert '192.0.2.2' not in {row['host'] for row in client.get('/api/nodes').json()['items']}

@@ -5,7 +5,7 @@ from typing import Any, Awaitable, Callable
 
 from .config import Settings
 from .nodes import TURN_TYPES, Node, NodeInputError
-from .probes import detect
+from .probes import detect, scope_for
 from .store import Store, now
 
 Probe = Callable[[Node, Settings, str], Awaitable[dict[str, Any]]]
@@ -38,59 +38,75 @@ def compare_results(current: dict[str, Any], previous: dict[str, Any], settings:
 
 
 class TaskManager:
-    """Persistent, single-worker task queue. Cancellation signals are local to one process."""
+    """Persistent two-channel task queue. Cancellation signals are local to one process."""
     def __init__(self, store: Store, probe: Probe = detect, quality=None, source_refresh=None, resolve_quality=None):
         self.store, self.probe = store, probe
         self.quality, self.source_refresh = quality, source_refresh
         self.resolve_quality = resolve_quality
-        self.queue: asyncio.Queue[int | None] = asyncio.Queue()
+        self.heavy_queue: asyncio.Queue[int | None] = asyncio.Queue()
+        self.light_queue: asyncio.Queue[int | None] = asyncio.Queue()
+        self.queue = self.heavy_queue
         self.tasks: dict[int, asyncio.Task[None]] = {}
-        self.current = 0
+        self.active: set[int] = set()
         self.cancel_events: dict[int, asyncio.Event] = {}
         self.in_flight: set[str] = set()
+        self.lifecycle_lock = asyncio.Lock()
         self.worker: asyncio.Task[None] | None = None
+        self.light_worker: asyncio.Task[None] | None = None
         self.closed = False
 
     async def start(self):
-        self.store.recover_tasks()
+        await self.store.run_async(self.store.recover_tasks)
         self.closed = False
-        self.worker = asyncio.create_task(self.run())
+        self.worker = asyncio.create_task(self.run(self.heavy_queue))
+        self.light_worker = asyncio.create_task(self.run(self.light_queue))
         return self
 
     async def close(self):
-        self.closed = True
-        for ident, event in list(self.cancel_events.items()):
-            event.set()
-            task = self.tasks.get(ident)
-            if task:
-                task.cancel()
-            else:
-                self.store.task_update(ident, state="interrupted", finished=now())
-        if self.worker:
-            self.queue.put_nowait(None)
+        async with self.lifecycle_lock:
+            self.closed = True
+            for ident, event in list(self.cancel_events.items()):
+                event.set()
+                task = self.tasks.get(ident)
+                if task:
+                    task.cancel()
+                else:
+                    await self.store.run_async(self.store.task_update, ident, state="interrupted", finished=now())
+            self.heavy_queue.put_nowait(None)
+            self.light_queue.put_nowait(None)
+            workers = [worker for worker in (self.worker, self.light_worker) if worker]
+        if workers:
             try:
-                await asyncio.wait_for(self.worker, timeout=5)
+                await asyncio.wait_for(asyncio.gather(*workers), timeout=5)
             except TimeoutError:
-                self.worker.cancel()
-                try:
-                    await self.worker
-                except asyncio.CancelledError:
-                    pass
-            self.worker = None
+                for worker in workers:
+                    worker.cancel()
+                await asyncio.gather(*workers, return_exceptions=True)
+        self.worker = self.light_worker = None
 
-    def enqueue(self, kind: str, options: dict[str, Any]) -> int:
-        if self.closed:
-            raise RuntimeError("任务队列已关闭")
-        identity = kind + ":" + str(sorted(options.items()))
-        if identity in self.in_flight:
-            return next(ident for ident in self.in_flight_by_id if self.in_flight_by_id[ident] == identity)
-        ident = self.store.create_task(kind, options)
-        self.in_flight.add(identity)
-        self.in_flight_by_id[ident] = identity
-        self.cancel_events[ident] = asyncio.Event()
-        self.queue.put_nowait(ident)
-        self.store.task_event(ident, "queued", {"kind": kind})
-        return ident
+    async def enqueue(self, kind: str, options: dict[str, Any]) -> int:
+        async with self.lifecycle_lock:
+            if self.closed:
+                raise RuntimeError("任务队列已关闭")
+            identity = kind + ":" + str(sorted(options.items()))
+            if identity in self.in_flight:
+                existing = next(ident for ident in self.in_flight_by_id if self.in_flight_by_id[ident] == identity)
+                row = await self.store.run_async(self.store.task, existing)
+                if row and row["state"] in {"queued", "running"}:
+                    return existing
+                self.finish_tracking(existing)
+            ident = await self.store.run_async(self.store.create_task, kind, options)
+            self.in_flight.add(identity)
+            self.in_flight_by_id[ident] = identity
+            self.cancel_events[ident] = asyncio.Event()
+            self.task_queue(kind, options).put_nowait(ident)
+            await self.store.run_async(self.store.task_event, ident, "queued", {"kind": kind})
+            return ident
+
+    def task_queue(self, kind: str, options: dict[str, Any]) -> asyncio.Queue[int | None]:
+        if kind == "refresh" or (kind in {"detect", "quality"} and len(options.get("ids", [])) == 1):
+            return self.light_queue
+        return self.heavy_queue
 
     @property
     def in_flight_by_id(self):
@@ -98,25 +114,26 @@ class TaskManager:
             self._in_flight_by_id = {}
         return self._in_flight_by_id
 
-    async def run(self):
+    async def run(self, queue: asyncio.Queue[int | None]):
         while True:
-            ident = await self.queue.get()
+            ident = await queue.get()
             try:
                 if ident is None:
                     return
                 if not self.cancel_events[ident].is_set():
-                    self.current = ident
+                    self.active.add(ident)
                     task = asyncio.create_task(self.execute(ident))
                     self.tasks[ident] = task
                     try:
                         await task
                     except asyncio.CancelledError:
-                        self.store.finish_task(ident, "cancelled", {"reason": "cancelled"})
+                        await self.store.run_async(self.store.finish_task, ident, "cancelled", {"reason": "cancelled"})
             finally:
                 if ident is not None:
                     self.finish_tracking(ident)
-                self.current = 0
-                self.queue.task_done()
+                if ident is not None:
+                    self.active.discard(ident)
+                queue.task_done()
 
     def finish_tracking(self, ident: int) -> None:
         identity = self.in_flight_by_id.pop(ident, None)
@@ -125,28 +142,28 @@ class TaskManager:
         self.cancel_events.pop(ident, None)
         self.tasks.pop(ident, None)
 
-    def cancel(self, ident: int) -> bool:
-        task = self.store.task(ident)
+    async def cancel(self, ident: int) -> bool:
+        task = await self.store.run_async(self.store.task, ident)
         event = self.cancel_events.get(ident)
         if not task or not event or task["state"] not in {"queued", "running"}:
             return False
         event.set()
-        if ident == self.current:
+        if ident in self.active:
             running = self.tasks.get(ident)
             if running:
                 running.cancel()
         else:
-            self.store.task_update(ident, state="cancelled", finished=now())
-            self.store.task_event(ident, "cancelled", {})
+            await self.store.run_async(self.store.task_update, ident, state="cancelled", finished=now())
+            await self.store.run_async(self.store.task_event, ident, "cancelled", {})
         return True
 
     async def execute(self, ident: int):
-        task = self.store.task(ident)
+        task = await self.store.run_async(self.store.task, ident)
         options = task["options"]
-        settings = Settings.model_validate(self.store.get_setting("app", {}))
+        settings = Settings.model_validate(await self.store.run_async(self.store.get_setting, "app", {}))
         cancel = self.cancel_events[ident]
-        self.store.task_update(ident, state="running", started=now())
-        self.store.task_event(ident, "started", {"kind": task["kind"]})
+        await self.store.run_async(self.store.task_update, ident, state="running", started=now())
+        await self.store.run_async(self.store.task_event, ident, "started", {"kind": task["kind"]})
         try:
             results, details, updates = [], [], []
             progress = {"total": 0, "done": 0, "succeeded": 0, "failed": 0}
@@ -162,16 +179,16 @@ class TaskManager:
             if kind == "watch":
                 results, details, updates = await self.watch_sources(ident, source_ids, options.get("eliminate", 0), settings, cancel, progress)
             if "refresh" in steps:
-                sources = [s for s in self.store.list_sources() if s["enabled"]
+                sources = [s for s in await self.store.run_async(self.store.list_sources) if s["enabled"]
                            and (not source_ids or s["id"] in source_ids)]
-                self.plan_step(ident, progress, "refresh", len(sources))
+                await self.plan_step(ident, progress, "refresh", len(sources))
                 for source in sources:
                     if cancel.is_set():
                         raise asyncio.CancelledError
                     report = await self.source_refresh(source["id"])
                     details.append({"source": source["id"], "source_name": source["name"],
                                     **{k: v for k, v in report.items() if k not in {"ids", "new_ids"}}})
-                    self.advance(ident, progress, report["status"] in {"passed", "partial"},
+                    await self.advance(ident, progress, report["status"] in {"passed", "partial"},
                                  "source_refresh", {"source": source["id"], "source_name": source["name"], "status": report["status"]})
             if "detect" in steps:
                 probe_settings = fast_settings(settings) if options.get("fast") else settings
@@ -198,14 +215,14 @@ class TaskManager:
                         selection["ids"] = ids
                     if group != "all":
                         selection["protocols"] = GROUP_PROTOCOLS[group]
-                    nodes = [] if filters.get("enabled") is False else self.store.list_nodes(selection, -1)["items"]
+                    nodes = [] if filters.get("enabled") is False else (await self.store.run_async(self.store.list_nodes, selection, -1))["items"]
                     hosts, turn_hosts = await self.quality_addresses(
                         nodes, skip_edge_known=not manual_quality and not settings.quality_cdn_third_party_enabled,
                         failures=resolution_failures)
-                self.plan_step(ident, progress, "quality", len(hosts) + len(resolution_failures))
+                await self.plan_step(ident, progress, "quality", len(hosts) + len(resolution_failures))
                 for failure in resolution_failures:
                     details.append(failure)
-                    self.advance(ident, progress, False, "quality", failure)
+                    await self.advance(ident, progress, False, "quality", failure)
                 remaining = iter(hosts)
 
                 async def query_worker():
@@ -223,7 +240,7 @@ class TaskManager:
                         profile = report.get("profile", {})
                         details.append({"ip": host, **{k: v for k, v in report.items() if k != "profile"},
                                         "location": profile.get("location"), "asn": profile.get("asn")})
-                        self.advance(ident, progress, report["status"] in {"passed", "partial"},
+                        await self.advance(ident, progress, report["status"] in {"passed", "partial"},
                                      "quality", {"ip": host, "status": report["status"],
                                                  "calls": report.get("calls", 0), "providers": report.get("providers", {})})
 
@@ -233,8 +250,8 @@ class TaskManager:
             if cancel.is_set():
                 raise asyncio.CancelledError
             if results:
-                self.store.task_event(ident, "stage", {"step": "ranking", "count": len(results)})
-            comparison, rankings, updated, auto_disabled = self.compare(results, settings)
+                await self.store.run_async(self.store.task_event, ident, "stage", {"step": "ranking", "count": len(results)})
+            comparison, rankings, updated, auto_disabled = await self.compare(results, settings)
             report = {"results": sorted(({k: v for k, v in r.items() if k != "data"} for r in results),
                                         key=lambda r: (r["status"] == "passed", r["node_id"])),
                       "comparison": comparison, "recommendations": rankings,
@@ -259,25 +276,25 @@ class TaskManager:
             if not progress["total"]:
                 report["reason"] = {"detect": "no_eligible_nodes", "quality": "no_public_addresses",
                                     "watch": "no_remote_sources", "refresh": "no_sources"}.get(kind, "no_eligible_nodes")
-            self.store.finish_task(ident, state, report, updates)
-            self.store.task_event(ident, "finished", {"state": state, "count": progress["done"]})
+            await self.store.run_async(self.store.finish_task, ident, state, report, updates)
+            await self.store.run_async(self.store.task_event, ident, "finished", {"state": state, "count": progress["done"]})
         except asyncio.CancelledError:
-            self.store.finish_task(ident, "cancelled", {"reason": "cancelled"})
-            self.store.task_event(ident, "cancelled", {})
+            await self.store.run_async(self.store.finish_task, ident, "cancelled", {"reason": "cancelled"})
+            await self.store.run_async(self.store.task_event, ident, "cancelled", {})
         except Exception as exc:
-            self.store.finish_task(ident, "failed", {"reason": type(exc).__name__, "message": safe_error(exc)})
-            self.store.task_event(ident, "failed", {"error": type(exc).__name__})
+            await self.store.run_async(self.store.finish_task, ident, "failed", {"reason": type(exc).__name__, "message": safe_error(exc)})
+            await self.store.run_async(self.store.task_event, ident, "failed", {"error": type(exc).__name__})
 
-    def plan_step(self, ident: int, progress: dict[str, int], step: str, count: int) -> None:
+    async def plan_step(self, ident: int, progress: dict[str, int], step: str, count: int) -> None:
         progress["total"] += count
-        self.store.task_update(ident, total=progress["total"])
-        self.store.task_event(ident, "stage", {"step": step, "count": count})
+        await self.store.run_async(self.store.task_update, ident, total=progress["total"])
+        await self.store.run_async(self.store.task_event, ident, "stage", {"step": step, "count": count})
 
-    def advance(self, ident: int, progress: dict[str, int], passed: bool, event: str, data: dict[str, Any]) -> None:
+    async def advance(self, ident: int, progress: dict[str, int], passed: bool, event: str, data: dict[str, Any]) -> None:
         progress["done"] += 1
         progress["succeeded" if passed else "failed"] += 1
-        self.store.task_update(ident, **progress)
-        self.store.task_event(ident, event, {**data, "done": progress["done"], "total": progress["total"]})
+        await self.store.run_async(self.store.task_update, ident, **progress)
+        await self.store.run_async(self.store.task_event, ident, event, {**data, "done": progress["done"], "total": progress["total"]})
 
     async def quality_addresses(self, nodes, *, skip_edge_known: bool = False, failures=None):
         addresses = []
@@ -306,7 +323,7 @@ class TaskManager:
                                          "node_ids": [node["id"] for node in entries]})
                     continue
                 for node in entries:
-                    self.store.save_quality_address(node["id"], address)
+                    await self.store.run_async(self.store.save_quality_address, node["id"], address)
                 if any(node["protocol"] in TURN_TYPES for node in entries):
                     turn_addresses.append(address)
                 addresses.append(address)
@@ -317,9 +334,9 @@ class TaskManager:
         return public_ips(addresses), set(public_ips(turn_addresses))
 
     async def watch_sources(self, ident, source_ids, eliminate, settings, cancel, progress):
-        sources = [source for source in self.store.list_sources() if source["enabled"] and source["remote"]
+        sources = [source for source in await self.store.run_async(self.store.list_sources) if source["enabled"] and source["remote"]
                    and (not source_ids or source["id"] in source_ids)]
-        self.plan_step(ident, progress, "refresh", len(sources))
+        await self.plan_step(ident, progress, "refresh", len(sources))
         details, candidates = [], set()
         changed = []
         for source in sources:
@@ -337,7 +354,7 @@ class TaskManager:
                 candidates.update(union)
                 detail["candidates"] = len(union)
                 changed.append((snapshot, union, detail))
-            self.advance(ident, progress, report["status"] == "passed", "source_refresh", detail)
+            await self.advance(ident, progress, report["status"] == "passed", "source_refresh", detail)
         results = await self.detect(ident, {}, "all", "standard", fast_settings(settings), cancel,
                                     sorted(candidates), progress, fast=True) if candidates else []
         scores = {result["node_id"]: result for result in results}
@@ -368,33 +385,72 @@ class TaskManager:
         for category, protocols in (("cdn", ["cdn"]), ("turn", sorted(TURN_TYPES))):
             if group not in {"all", category} and not (category == "turn" and group in {"turn_server", "turn_relay"}):
                 continue
-            groups[category] = [] if filters.get("enabled") is False else self.store.list_nodes(
-                clean | {"protocols": GROUP_PROTOCOLS.get(group, protocols)}, -1)["items"]
+            groups[category] = [] if filters.get("enabled") is False else (await self.store.run_async(
+                self.store.list_nodes, clean | {"protocols": GROUP_PROTOCOLS.get(group, protocols)}, -1))["items"]
         total = sum(map(len, groups.values()))
         level = {"turn_server": "standard", "turn_relay": "full"}.get(group, level)
-        self.plan_step(ident, progress, "turn_relay" if level == "full" and group != "cdn" else "detect", total)
-        async def inspect(entry: dict[str, Any]) -> dict[str, Any] | None:
-            node = self.store.get_node(entry["id"])
+        await self.plan_step(ident, progress, "turn_relay" if level == "full" and group != "cdn" else "detect", total)
+        async def persist_results(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            if not results:
+                return results
+            result_ids = await self.store.run_async(
+                self.store.save_results_batch,
+                [(result["node_id"], ident, result) for result in results],
+            )
+            events = []
+            for result, result_id in zip(results, result_ids, strict=True):
+                result["result_id"] = result_id
+                passed = result["status"] == "passed"
+                progress["done"] += 1
+                progress["succeeded" if passed else "failed"] += 1
+                events.append(("progress", {"node_id": result["node_id"], "node": result["node_name"],
+                    "status": result["status"], "latency": result.get("latency"),
+                    "score": result.get("score"), "level": result.get("level"),
+                    "done": progress["done"], "total": progress["total"]}))
+            await self.store.run_async(self.store.task_update, ident, **progress)
+            await self.store.run_async(self.store.task_events_batch, ident, events)
+            return results
+
+        pending_results: list[dict[str, Any]] = []
+        persist_lock = asyncio.Lock()
+
+        async def flush_results() -> None:
+            async with persist_lock:
+                while pending_results:
+                    batch, pending_results[:] = pending_results[:8], pending_results[8:]
+                    await persist_results(batch)
+
+        async def flush_periodically() -> None:
+            while True:
+                await asyncio.sleep(0.5)
+                await flush_results()
+
+        async def inspect(entry: dict[str, Any], probe_settings: Settings = settings, *,
+                          persist: bool = True) -> dict[str, Any] | None:
+            node = await self.store.run_async(self.store.get_node, entry["id"])
             if not node:
-                self.advance(ident, progress, False, "progress", {"node_id": entry["id"], "status": "skipped"})
+                if persist:
+                    await self.advance(ident, progress, False, "progress", {"node_id": entry["id"], "status": "skipped"})
                 return None
             try:
                 if cancel.is_set():
                     raise asyncio.CancelledError
-                result = await self.probe(node, settings, level)
+                result = await self.probe(node, probe_settings, level)
+                if node.protocol == "cdn" and probe_settings.download_bytes != settings.download_bytes:
+                    result["scope"] = scope_for(node, settings, level)[0]
                 if fast:
                     result["scope"] += ":fast"
                 result.update(node_id=node.id, node_name=node.name, host=node.host, port=node.port, protocol=node.protocol)
                 samples = result["data"].get("samples", [])
                 for sample in samples:
                     if sample.get("relay_peer_addresses") or sample.get("peer_dns_error"):
-                        self.store.task_event(ident, "tcp_target", {"node_id": node.id,
+                        await self.store.run_async(self.store.task_event, ident, "tcp_target", {"node_id": node.id,
                             **{key: sample[key] for key in ("relay_peer", "peer_dns_source", "peer_local_addresses",
                                "peer_dns_warning", "peer_dns_error") if key in sample}})
                     for step in sample.get("tcp_steps", []):
-                        self.store.task_event(ident, "tcp_step", {"node_id": node.id, **step})
+                        await self.store.run_async(self.store.task_event, ident, "tcp_step", {"node_id": node.id, **step})
                     if sample.get("connection_bind_ok"):
-                        self.store.task_event(ident, "tcp_probe", {"node_id": node.id,
+                        await self.store.run_async(self.store.task_event, ident, "tcp_probe", {"node_id": node.id,
                             **{key: sample[key] for key in ("probe", "http_status", "tls_server_hello",
                                "relay_ok", "error") if key in sample}})
                 if node.protocol == "cdn":
@@ -406,40 +462,77 @@ class TaskManager:
                     failures = [sample.get("error") or sample.get("binding_error")
                                 for sample in samples if not sample.get("success")]
                     result["failure"] = next((reason for reason in failures if reason), None)
-                    self.store.task_event(ident, "diagnostic", {"node_id": node.id, "status": result["status"],
+                    await self.store.run_async(self.store.task_event, ident, "diagnostic", {"node_id": node.id, "status": result["status"],
                         "failures": failures})
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                self.store.task_event(ident, "node_error", {"node_id": node.id, "error": type(exc).__name__})
+                await self.store.run_async(self.store.task_event, ident, "node_error", {"node_id": node.id, "error": type(exc).__name__})
                 result = {"scope": node.protocol + ":task-error", "status": "failed", "level": level,
                           "latency": None, "speed": None, "success_rate": 0, "jitter": None, "score": None,
                           "data": {"error": type(exc).__name__}, "node_id": node.id, "node_name": node.name,
                           "host": node.host, "port": node.port, "protocol": node.protocol}
-            result["result_id"] = self.store.save_result(node.id, ident, result)
-            self.advance(ident, progress, result["status"] == "passed", "progress", {
-                "node_id": node.id, "node": node.name, "status": result["status"],
-                "latency": result.get("latency"), "score": result.get("score"), "level": result.get("level")})
             return result
 
-        collected = []
+        async def run_category(entries, probe_settings: Settings, concurrency: int, *, persist: bool = True):
+            collected = []
+            remaining = iter(entries)
 
-        async def worker(entries):
-            for entry in entries:
-                if cancel.is_set():
-                    raise asyncio.CancelledError
-                if (result := await inspect(entry)) is not None:
-                    collected.append(result)
+            async def worker():
+                for entry in remaining:
+                    if cancel.is_set():
+                        raise asyncio.CancelledError
+                    if (result := await inspect(entry, probe_settings, persist=persist)) is not None:
+                        collected.append(result)
+                        if persist:
+                            pending_results.append(result)
+                            if len(pending_results) >= 8:
+                                await flush_results()
 
-        concurrency = {"cdn": settings.cdn_concurrency, "turn": settings.turn_concurrency}
-        async with asyncio.TaskGroup() as workers:
-            for category, entries in groups.items():
-                remaining = iter(entries)
-                for _ in range(min(len(entries), concurrency[category])):
-                    workers.create_task(worker(remaining))
-        return collected
+            flush_task = asyncio.create_task(flush_periodically()) if persist else None
+            try:
+                async with asyncio.TaskGroup() as workers:
+                    for _ in range(min(len(entries), concurrency)):
+                        workers.create_task(worker())
+            finally:
+                if flush_task:
+                    flush_task.cancel()
+                    await asyncio.gather(flush_task, return_exceptions=True)
+                if persist:
+                    await flush_results()
+            return collected
 
-    def compare(self, results: list[dict[str, Any]], settings: Settings):
+        batch = not ids or len(ids) > 1
+        two_stage = settings.two_stage_speedtest and batch and bool(groups.get("cdn"))
+        if two_stage:
+            preflight_settings = settings.model_copy(update={
+                "attempts": 1, "retries": 0, "download_bytes": 1,
+                "download_duration": 0.5, "request_timeout": min(settings.request_timeout, 2.5),
+                "probe_timeout": min(settings.probe_timeout, 6),
+            })
+            preflight, other = await asyncio.gather(
+                run_category(groups.get("cdn", []), preflight_settings, settings.cdn_concurrency, persist=False),
+                run_category(groups.get("turn", []), settings, settings.turn_concurrency),
+            )
+            entries_by_id = {entry["id"]: entry for entry in groups["cdn"]}
+            candidates = []
+            failed_preflight = []
+            for result in preflight:
+                if result["status"] == "passed":
+                    candidates.append(entries_by_id[result["node_id"]])
+                else:
+                    failed_preflight.append(result)
+            await persist_results(failed_preflight)
+            downloads = await run_category(candidates, settings, settings.download_concurrency) if candidates else []
+            return [*other, *[result for result in preflight if result["status"] != "passed"], *downloads]
+
+        groups_results = await asyncio.gather(*[
+            run_category(entries, settings, settings.cdn_concurrency if category == "cdn" else settings.turn_concurrency)
+            for category, entries in groups.items()
+        ])
+        return [result for values in groups_results for result in values]
+
+    async def compare(self, results: list[dict[str, Any]], settings: Settings):
         groups: dict[str, list[dict[str, Any]]] = {}
         rankings, updated, auto_disabled = [], [], []
         for result in results:
@@ -448,8 +541,8 @@ class TaskManager:
             groups.setdefault(result["scope"], []).append(result)
         comparisons = []
         for scope, values in groups.items():
-            baseline = self.store.comparison_snapshot(scope)
-            previous_ranks = self.store.recommendation_ranks(scope)
+            baseline = await self.store.run_async(self.store.comparison_snapshot, scope)
+            previous_ranks = await self.store.run_async(self.store.recommendation_ranks, scope)
             examined = {r["node_id"] for r in values}
             new = improved = worse = lost = stable = 0
             available = []
@@ -470,7 +563,7 @@ class TaskManager:
                 policy = settings.update_policy if scope.startswith("cdn:") else "top"
                 if policy == "archive_stale":
                     failures = [r["node_id"] for r in values if r["status"] == "failed"]
-                    auto_disabled.extend(self.store.stale_candidates(scope, failures, settings.stale_days))
+                    auto_disabled.extend(await self.store.run_async(self.store.stale_candidates, scope, failures, settings.stale_days))
                 if policy != "latest":
                     available.extend({**row, "result_id": row["id"]} for row in baseline.values()
                                      if row["node_id"] not in examined and row["eligible"] and row["status"] == "passed")

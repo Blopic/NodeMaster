@@ -53,7 +53,7 @@ onMounted(loadPresets)
     <div class="toolbar region-latency-actions">
       <button type="button" class="button" @click="value = defaultPreset">填入华南/广西推荐预设（参考延迟，非保证）</button>
       <button type="button" class="button quiet" :aria-expanded="showCodes" @click="showCodes = !showCodes">国家代码自查表</button>
-      <small class="muted">未列出的地区沿用全局最大延迟。</small>
+      <small class="muted">未列出的国家不会因地区规则被排除；全局最大延迟仍然生效。</small>
     </div>
     <p v-if="warning" class="error-text" role="alert">{{ warning }}</p>
     <p v-if="error" class="error-text" role="alert">{{ error }}</p>
@@ -66,7 +66,7 @@ onMounted(loadPresets)
       </div>
     </div>
     <div class="toolbar region-preset-actions">
-      <input v-model="presetName" class="preset-name" placeholder="常用预设名称" maxlength="40" @keyup.enter="savePreset" />
+      <input v-model="presetName" class="preset-name" aria-label="常用预设名称" placeholder="预设名称" maxlength="40" @keyup.enter="savePreset" />
       <button type="button" class="button quiet" :disabled="!presetName.trim() || !value.trim()" @click="savePreset">保存为常用预设</button>
       <select v-if="presets.length" aria-label="选择常用预设" @change="usePresetIndex">
         <option value="">选择已保存预设</option><option v-for="(item, index) in presets" :key="item.name" :value="index">{{ item.name }}</option>

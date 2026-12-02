@@ -33,6 +33,7 @@ async def until(store, task, expected):
 async def test_rounds_rank_keep_history_and_report_changes(tmp_path):
     store = Store(tmp_path)
     store.initialize()
+    store.set_settings({"app": Settings(two_stage_speedtest=False).model_dump()})
     ids = store.import_nodes([parse_one(ip, "cdn") for ip in ("192.0.2.1", "192.0.2.2")])["ids"]
     delays = {"192.0.2.1": 20, "192.0.2.2": 35}
     first = True
@@ -43,12 +44,12 @@ async def test_rounds_rank_keep_history_and_report_changes(tmp_path):
     manager = TaskManager(store, probe=probe)
     await manager.start()
     try:
-        one = manager.enqueue("detect", {"group": "cdn"})
+        one = await manager.enqueue("detect", {"group": "cdn"})
         assert (await until(store, one, "completed"))["report"]["comparison"][0]["new"] == 2
         assert store.list_nodes({"recommended": True})["total"] == 2
         first = False
         delays["192.0.2.1"] = 90
-        two = manager.enqueue("detect", {"group": "cdn"})
+        two = await manager.enqueue("detect", {"group": "cdn"})
         report = (await until(store, two, "completed"))["report"]["comparison"][0]
         assert report["worse"] == 1 and report["lost"] == 1
         assert store.list_nodes({"recommended": True})["total"] == 1
@@ -61,7 +62,7 @@ async def test_rounds_rank_keep_history_and_report_changes(tmp_path):
 async def test_partial_and_failed_rounds_do_not_discard_other_recommendations(tmp_path, policy):
     store = Store(tmp_path)
     store.initialize()
-    store.set_settings({"app": Settings(update_policy=policy, top_n=2).model_dump()})
+    store.set_settings({"app": Settings(update_policy=policy, top_n=2, two_stage_speedtest=False).model_dump()})
     ids = store.import_nodes([parse_one(f"192.0.2.{i}", "cdn") for i in (1, 2)])["ids"]
     delays = {ids[0]: 20, ids[1]: 50}
     failure_ids = set()
@@ -74,12 +75,12 @@ async def test_partial_and_failed_rounds_do_not_discard_other_recommendations(tm
 
     manager = await TaskManager(store, probe=probe).start()
     try:
-        full = manager.enqueue("detect", {"group": "cdn"})
+        full = await manager.enqueue("detect", {"group": "cdn"})
         await until(store, full, "completed")
         assert recommendations() == {ids[0]: 1, ids[1]: 2}
 
         delays[ids[0]] = 70
-        partial = manager.enqueue("detect", {"ids": [ids[0]]})
+        partial = await manager.enqueue("detect", {"ids": [ids[0]]})
         round_two = await until(store, partial, "completed")
         assert recommendations() == {ids[1]: 1, ids[0]: 2}
         comparison = round_two["report"]["comparison"][0]
@@ -88,7 +89,7 @@ async def test_partial_and_failed_rounds_do_not_discard_other_recommendations(tm
                 for change in comparison["rank_changes"]} == {ids[0]: (1, 2), ids[1]: (2, 1)}
 
         failure_ids.update(ids)
-        failed = manager.enqueue("detect", {"group": "cdn"})
+        failed = await manager.enqueue("detect", {"group": "cdn"})
         round_three = await until(store, failed, "completed")
         assert round_three["report"]["comparison"][0]["recommendations_kept"]
         assert round_three["report"]["comparison"][0]["lost"] == 2
@@ -125,14 +126,14 @@ async def test_workflow_and_batch_quality_only_query_distinct_public_addresses(t
 
     manager = await TaskManager(store, probe=probe, source_refresh=refresh, quality=quality).start()
     try:
-        workflow = manager.enqueue("workflow", {"group": "turn", "level": "full", "source_ids": [source_id]})
+        workflow = await manager.enqueue("workflow", {"group": "turn", "level": "full", "source_ids": [source_id]})
         await asyncio.wait_for(manager.queue.join(), 4)
         task = store.task(workflow)
         assert tuple(task[key] for key in ("state", "total", "done", "succeeded", "failed")) == ("completed", 4, 4, 4, 0), task
         assert {item["ip"] for item in task["report"]["details"] if "ip" in item} == {public}
         assert calls == [(public, False)]
 
-        batch = manager.enqueue("quality", {"source_ids": [source_id], "only_expired": False})
+        batch = await manager.enqueue("quality", {"source_ids": [source_id], "only_expired": False})
         await asyncio.wait_for(manager.queue.join(), 4)
         task = store.task(batch)
         assert tuple(task[key] for key in ("state", "total", "done", "succeeded", "failed")) == ("completed", 1, 1, 1, 0), task
@@ -164,15 +165,15 @@ async def test_concurrency_cancellation_and_recovery(tmp_path):
     await manager.start()
     assert store.task(ghost)["state"] == "interrupted"
     try:
-        ident = manager.enqueue("detect", {"group": "cdn"})
+        ident = await manager.enqueue("detect", {"group": "cdn"})
         async with asyncio.timeout(4):
             await two_started.wait()
         assert active == 2
-        queued = manager.enqueue("detect", {"group": "turn"})
-        other = manager.enqueue("detect", {"group": "turn"})
+        queued = await manager.enqueue("detect", {"group": "turn"})
+        other = await manager.enqueue("detect", {"group": "turn"})
         assert queued == other
-        assert manager.cancel(queued)
-        assert manager.cancel(ident)
+        assert await manager.cancel(queued)
+        assert await manager.cancel(ident)
         await until(store, ident, "cancelled")
         assert active == 0 and store.task(queued)["state"] == "cancelled"
         assert store.list_nodes({"status": "untested"})["total"] == 6
@@ -180,11 +181,142 @@ async def test_concurrency_cancellation_and_recovery(tmp_path):
         await manager.close()
 
 
+async def test_single_node_task_runs_while_batch_task_is_blocked(tmp_path):
+    store = Store(tmp_path)
+    store.initialize()
+    store.set_settings({"app": Settings(two_stage_speedtest=False).model_dump()})
+    ids = store.import_nodes([parse_one(f"192.0.2.{index}", "cdn") for index in (1, 2)])["ids"]
+    heavy_started = asyncio.Event()
+    release_heavy = asyncio.Event()
+
+    async def probe(node, settings, level):
+        if node.host == "192.0.2.2":
+            heavy_started.set()
+            await release_heavy.wait()
+        return example_result(node, 20)
+
+    manager = await TaskManager(store, probe=probe).start()
+    try:
+        heavy = await manager.enqueue("detect", {"group": "cdn"})
+        await asyncio.wait_for(heavy_started.wait(), 2)
+        light = await manager.enqueue("detect", {"ids": [ids[0]]})
+        assert (await until(store, light, "completed"))["succeeded"] == 1
+        assert store.task(heavy)["state"] == "running"
+    finally:
+        release_heavy.set()
+        await manager.close()
+
+
+async def test_batch_detection_groups_result_and_progress_event_writes(tmp_path):
+    store = Store(tmp_path)
+    store.initialize()
+    store.set_settings({"app": Settings(two_stage_speedtest=False).model_dump()})
+    store.import_nodes([parse_one(f"192.0.2.{index}", "cdn") for index in (1, 2, 3)])
+    result_batches = []
+    event_batches = []
+    run_async = store.run_async
+
+    async def record_batches(operation, *args, **kwargs):
+        if operation.__name__ == "save_results_batch":
+            result_batches.append(len(args[0]))
+        elif operation.__name__ == "task_events_batch":
+            event_batches.append(len(args[1]))
+        return await run_async(operation, *args, **kwargs)
+
+    store.run_async = record_batches
+
+    async def probe(node, settings, level):
+        return example_result(node, 20)
+
+    manager = await TaskManager(store, probe=probe).start()
+    try:
+        ident = await manager.enqueue("detect", {"group": "cdn"})
+        assert (await until(store, ident, "completed"))["succeeded"] == 3
+        assert result_batches == [3]
+        assert event_batches == [3]
+    finally:
+        await manager.close()
+
+
+async def test_completed_task_is_not_returned_by_in_flight_deduplication(tmp_path):
+    store = Store(tmp_path)
+    store.initialize()
+    manager = await TaskManager(store).start()
+    try:
+        first = await manager.enqueue("detect", {})
+        await until(store, first, "completed")
+        second = await manager.enqueue("detect", {})
+        assert second != first
+        assert (await until(store, second, "completed"))["id"] == second
+    finally:
+        await manager.close()
+
+
+async def test_concurrent_enqueues_deduplicate_before_creating_rows(tmp_path):
+    store = Store(tmp_path)
+    store.initialize()
+    manager = TaskManager(store)
+    create_started = asyncio.Event()
+    release_create = asyncio.Event()
+    create_calls = 0
+    run_async = store.run_async
+
+    async def gated_run_async(operation, *args, **kwargs):
+        nonlocal create_calls
+        if operation.__name__ == "create_task":
+            create_calls += 1
+            create_started.set()
+            await release_create.wait()
+        return await run_async(operation, *args, **kwargs)
+
+    store.run_async = gated_run_async
+    try:
+        options = {"group": "cdn"}
+        first = asyncio.create_task(manager.enqueue("detect", options))
+        await create_started.wait()
+        second = asyncio.create_task(manager.enqueue("detect", options))
+        await asyncio.sleep(0)
+        calls_before_release = create_calls
+        release_create.set()
+        first_id, second_id = await asyncio.gather(first, second)
+        assert calls_before_release == 1
+        assert create_calls == 1
+        assert first_id == second_id
+    finally:
+        release_create.set()
+        await manager.close()
+
+
+async def test_close_waits_for_in_progress_enqueue_to_register_task(tmp_path):
+    store = Store(tmp_path)
+    store.initialize()
+    manager = TaskManager(store)
+    create_started = asyncio.Event()
+    release_create = asyncio.Event()
+    run_async = store.run_async
+
+    async def gated_run_async(operation, *args, **kwargs):
+        if operation.__name__ == "create_task":
+            create_started.set()
+            await release_create.wait()
+        return await run_async(operation, *args, **kwargs)
+
+    store.run_async = gated_run_async
+    enqueue = asyncio.create_task(manager.enqueue("detect", {"group": "cdn"}))
+    await create_started.wait()
+    closing = asyncio.create_task(manager.close())
+    await asyncio.sleep(0)
+    release_create.set()
+    ident = await enqueue
+    await closing
+    assert store.task(ident)["state"] == "interrupted"
+
+
 async def test_cancel_keeps_last_completed_snapshot_and_partial_history(tmp_path):
     store = Store(tmp_path)
     store.initialize()
     ids = store.import_nodes([parse_one(f"192.0.2.{i}", "cdn") for i in (1, 2)])["ids"]
-    store.set_settings({"app": Settings(cdn_concurrency=1).model_dump()})
+    store.set_settings({"app": Settings(cdn_concurrency=1, two_stage_speedtest=False).model_dump()})
     block = asyncio.Event()
     is_second_round = False
 
@@ -198,12 +330,15 @@ async def test_cancel_keeps_last_completed_snapshot_and_partial_history(tmp_path
 
     manager = await TaskManager(store, probe=probe).start()
     try:
-        await until(store, manager.enqueue("detect", {}), "completed")
+        await until(store, await manager.enqueue("detect", {}), "completed")
         is_second_round = True
-        ident = manager.enqueue("detect", {})
+        ident = await manager.enqueue("detect", {})
         await asyncio.wait_for(block.wait(), 2)
+        async with asyncio.timeout(2):
+            while store.task(ident)["done"] != 1:
+                await asyncio.sleep(0.01)
         assert store.task(ident)["done"] == 1
-        assert manager.cancel(ident)
+        assert await manager.cancel(ident)
         await until(store, ident, "cancelled")
         assert store.list_nodes({"status": "passed", "recommended": True})["total"] == 2
         history = store.history(ids[1])
@@ -242,7 +377,8 @@ def test_v1_upgrade_preserves_history_recovers_current_and_backfills_quality(tmp
 async def test_auto_pause_requires_long_failures_and_a_working_control_in_same_round(tmp_path):
     store = Store(tmp_path)
     store.initialize()
-    store.set_settings({"app": Settings(update_policy="archive_stale", stale_days=30).model_dump()})
+    store.set_settings({"app": Settings(update_policy="archive_stale", stale_days=30,
+                                               two_stage_speedtest=False).model_dump()})
     ids = store.import_nodes([parse_one(f"192.0.2.{i}", "cdn") for i in (1, 2, 3)])["ids"]
     old = store.create_task("detect", {})
     store.save_result(ids[0], old, example_result(parse_one("192.0.2.1", "cdn"), None, "failed"))
@@ -256,10 +392,10 @@ async def test_auto_pause_requires_long_failures_and_a_working_control_in_same_r
 
     manager = await TaskManager(store, probe=probe).start()
     try:
-        await until(store, manager.enqueue("detect", {}), "completed")
+        await until(store, await manager.enqueue("detect", {}), "completed")
         assert store.list_nodes({"enabled": True})["total"] == 3
         passed.add(ids[2])
-        done = await until(store, manager.enqueue("detect", {}), "completed")
+        done = await until(store, await manager.enqueue("detect", {}), "completed")
         assert done["report"]["auto_disabled"] == [ids[0]]
         assert store.list_nodes({"enabled": False})["items"][0]["id"] == ids[0]
         assert len(store.history(ids[0])) == 3
@@ -357,7 +493,8 @@ def test_schedule_runs_on_event_loop_and_recovers_paused_state(tmp_path):
     with TestClient(app) as client:
         ident = client.post("/api/schedules", json=plan).raise_for_status().json()["id"]
         job = app.state.scheduler.get_job(f"schedule-{ident}")
-        assert job.next_run_time.hour == 9 and job.next_run_time.utcoffset().total_seconds() == 28800
+        assert job.next_run_time.astimezone().hour == 9
+        assert job.trigger.timezone == datetime.now().astimezone().tzinfo
         async def trigger():
             job.modify(next_run_time=datetime.now(UTC))
         client.portal.call(trigger)
@@ -395,7 +532,64 @@ def test_import_and_search_do_not_probe_and_explicit_fast_batch_covers_all_match
         checked.clear()
         batch = client.post("/api/tasks", json={"kind": "detect", "group": "cdn", "filters": {"q": "test-"}, "fast": True})
         assert wait_for_task(client, batch.raise_for_status().json()["task_id"])["succeeded"] == 3
-        assert sorted(checked) == [(f"test-{name}.example.com", 1, 0, 65_536) for name in ("one", "three", "two")]
+        expected_hosts = [f"test-{name}.example.com" for name in ("one", "three", "two")]
+        assert sorted(checked) == sorted(
+            [(host, 1, 0, 1) for host in expected_hosts] +
+            [(host, 1, 0, 65_536) for host in expected_hosts]
+        )
+
+
+async def test_cdn_batch_uses_light_preflight_and_independent_download_limit(tmp_path):
+    store = Store(tmp_path)
+    store.initialize()
+    store.set_settings({"app": Settings(cdn_concurrency=3, download_concurrency=1, attempts=2).model_dump()})
+    nodes = [parse_one(f"192.0.2.{n}", "cdn") for n in (1, 2, 3)]
+    store.import_nodes(nodes)
+    calls = []
+    active_preflight = active_downloads = max_preflight = max_downloads = 0
+
+    async def probe(node, settings, level):
+        nonlocal active_preflight, active_downloads, max_preflight, max_downloads
+        is_preflight = settings.download_bytes == 1
+        calls.append((node.host, settings.download_bytes, settings.attempts, settings.retries))
+        if is_preflight:
+            active_preflight += 1
+            max_preflight = max(max_preflight, active_preflight)
+        else:
+            active_downloads += 1
+            max_downloads = max(max_downloads, active_downloads)
+        try:
+            await asyncio.sleep(0.02)
+        finally:
+            if is_preflight:
+                active_preflight -= 1
+            else:
+                active_downloads -= 1
+        passed = not (node.host == '192.0.2.3' and is_preflight)
+        return {
+            'scope': 'cdn:batch', 'level': level, 'status': 'passed' if passed else 'failed',
+            'latency': 5 if is_preflight else 20, 'speed': None if is_preflight else 12,
+            'success_rate': 100 if passed else 0, 'jitter': None, 'score': 80 if passed else None,
+            'data': {'samples': [{'success': passed, 'resolved_ip': node.host,
+                                  'download_bytes': settings.download_bytes}]},
+        }
+
+    manager = await TaskManager(store, probe=probe).start()
+    try:
+        task_id = await manager.enqueue('detect', {'group': 'cdn'})
+        await asyncio.wait_for(manager.queue.join(), 4)
+        task = store.task(task_id)
+    finally:
+        await manager.close()
+
+    assert sorted(calls) == [
+        ('192.0.2.1', 1, 1, 0), ('192.0.2.1', 262144, 2, 1),
+        ('192.0.2.2', 1, 1, 0), ('192.0.2.2', 262144, 2, 1),
+        ('192.0.2.3', 1, 1, 0),
+    ]
+    assert max_preflight == 3
+    assert max_downloads == 1
+    assert (task['state'], task['done'], task['succeeded'], task['failed']) == ('completed', 3, 2, 1)
 
 
 def test_quality_lookup_resolves_untested_domain_without_pinging_node(tmp_path, monkeypatch):

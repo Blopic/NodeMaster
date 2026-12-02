@@ -278,7 +278,7 @@ async def public_get(client: httpx.AsyncClient, url: str, timeout: float, limit:
 
 async def refresh_source(store: Store, ident: int, settings: Settings, client: httpx.AsyncClient, *,
                          watch: bool = False) -> dict[str, Any]:
-    source = store.get_source(ident)
+    source = await store.run_async(store.get_source, ident)
     if source is None or not source["enabled"]:
         return {"status": "skipped", "reason": "source_disabled"}
     if watch and not source["remote"]:
@@ -298,8 +298,9 @@ async def refresh_source(store: Store, ident: int, settings: Settings, client: h
             content = await public_get(client, content, settings.request_timeout)
             digest = hashlib.sha256(content.encode()).hexdigest()
             if previous and digest == previous["hash"] and (watch or previous.get("eliminated")):
-                report = {"status": "passed", "unchanged": True, "current": len(store.source_candidates(ident, previous["ids"]))}
-                store.source_status(ident, "passed", report)
+                current = await store.run_async(store.source_candidates, ident, previous["ids"])
+                report = {"status": "passed", "unchanged": True, "current": len(current)}
+                await store.run_async(store.source_status, ident, "passed", report)
                 return report
         kind = "cdn" if source["kind"] in {"cdn", "official"} else "nodes"
         if fmt == "cidr":
@@ -314,10 +315,12 @@ async def refresh_source(store: Store, ident: int, settings: Settings, client: h
         replace = not watch and settings.refresh_mode == "replace" and fmt != "cidr" and not errors
         prior_ids = []
         if watch:
-            prior_ids = (store.source_candidates(ident, previous["ids"]) if previous else
-                         [row["id"] for row in store.list_nodes({"source": ident}, -1)["items"]])
-        result = store.import_nodes(nodes, ident, replace=replace, snapshot=digest if not watch and not previous and not errors else None,
-                                    staged=watch)
+            prior_ids = (await store.run_async(store.source_candidates, ident, previous["ids"]) if previous else
+                         [row["id"] for row in (await store.run_async(store.list_nodes, {"source": ident}, -1))["items"]])
+        result = await store.run_async(
+            store.import_nodes, nodes, ident, replace,
+            snapshot=digest if not watch and not previous and not errors else None, staged=watch,
+        )
         report = {"status": "partial" if errors else "passed", **result, "errors": errors[:10], "truncated": 0}
         if watch:
             report.update(snapshot={"hash": digest, "ids": result["ids"]}, previous_ids=prior_ids,
@@ -331,5 +334,8 @@ async def refresh_source(store: Store, ident: int, settings: Settings, client: h
         report = {"status": "failed", "reason": "timeout"}
     except (OSError, httpx.HTTPError, httpx.InvalidURL):
         report = {"status": "failed", "reason": "network_error"}
-    store.source_status(ident, report["status"], {k: v for k, v in report.items() if k not in {"ids", "new_ids", "snapshot", "previous_ids"}})
+    await store.run_async(
+        store.source_status, ident, report["status"],
+        {k: v for k, v in report.items() if k not in {"ids", "new_ids", "snapshot", "previous_ids"}},
+    )
     return report

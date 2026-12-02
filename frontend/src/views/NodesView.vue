@@ -7,7 +7,7 @@ import FilterChoices from '../components/FilterChoices.vue'
 import ExportDialog from '../components/ExportDialog.vue'
 import RegionLatencyInput from '../components/RegionLatencyInput.vue'
 import RelayCapabilities from '../components/RelayCapabilities.vue'
-import { copyText, copyableAddress, countryFilterKey, countryLabel, dateLabel, detectionGroups, detectionLevelLabel, errorMessage, filterParams, ipTypeLabel, ipTypes, locationLabel, metric, protocols, protocolLabel, readFilterPreset, regionFilterDiagnosticsLabel, relayModeFilters, relayStatusLabel, request, send, stateLabel, writeFilterPreset,
+import { copyText, copyableAddress, countryFilterKey, countryLabel, dateLabel, detectionGroups, detectionLevelLabel, distinctAlternateLocation, errorMessage, filterParams, ipTypeLabel, ipTypes, locationLabel, locationSourceLabel, metric, protocols, protocolLabel, readFilterPreset, regionFilterDiagnosticsLabel, relayModeFilters, relayStatusLabel, request, send, stateLabel, writeFilterPreset,
   type DetectionGroup, type Filters, type NetworkNode, type NodeWorkspace, type RegionFilterDiagnostics, type Source } from '../api'
 
 type RetainPreview = { kept: number; removed: number; token: string }
@@ -39,9 +39,10 @@ const advanced = ref(false)
 const modal = ref<'detect' | 'quality' | 'metadata' | 'retain'>()
 const delivery = ref<'copy' | 'download'>()
 const modalError = ref('')
-const form = reactive({ q: '', enabled: '', source: '', tag: '', family: '', port: '', scope: '',
+const defaultFilters = () => ({ q: '', enabled: '', source: '', tag: '', family: '', port: '', scope: '',
   max_latency: '', region_latency_limits: '', per_region_limit: '', relay_mode: '',
   min_speed: '', min_success: '', max_jitter: '', min_score: '', min_quality_score: '', recommended: false, sort: 'recent', ascending: false })
+const form = reactive(defaultFilters())
 const choiceKeys = ['protocol', 'status', 'country', 'ip_type'] as const
 const choices = reactive({ protocol: [] as string[], status: [] as string[], country: [] as string[], ip_type: [] as string[] })
 for (const key of choiceKeys) {
@@ -73,6 +74,7 @@ const rowGroups = computed(() => {
   }
   return Array.from(groups, ([country, rows]) => ({ country, rows }))
 })
+const alternateLocation = (row: NetworkNode) => distinctAlternateLocation(row.location, row.alternate_location ?? row.database_location)
 const detection = reactive({ group: 'all' as DetectionGroup, scope: 'filtered', onlyExpired: true, onlyPassed: false, fast: true })
 const singleTarget = ref<NetworkNode>()
 const speedGroups = ['all', 'cdn', 'turn_server', 'turn_relay'] as const
@@ -141,6 +143,15 @@ function apply() {
   applied.value = makeFilters()
   if (page.value === 1) void load()
   else page.value = 1
+}
+function resetFilters() {
+  Object.assign(form, defaultFilters())
+  for (const key of choiceKeys) choices[key] = []
+  apply()
+}
+function clearRegionLatencyLimit() {
+  form.region_latency_limits = ''
+  apply()
 }
 async function restoreFilters() {
   // The TURN shortcut selects a category without replacing its saved filters.
@@ -294,27 +305,40 @@ onMounted(async () => {
         <FilterChoices v-if="workspace !== 'cdn'" v-model="choices.ip_type" label="IP 类型" :options="Object.entries(ipTypes).map(([value, label]) => ({ value, label }))" />
         <button type="button" class="button quiet advanced-toggle" :aria-expanded="advanced" @click="advanced = !advanced"><ListFilter :size="16" aria-hidden="true" /> 高级筛选<span v-if="advancedFilterCount" class="filter-count">{{ advancedFilterCount }}</span></button>
       </div>
-      <div v-if="advanced" class="form-grid advanced-filters">
-        <label class="field">节点启用状态<select v-model="form.enabled"><option value="">所有节点</option><option value="true">已启用</option><option value="false">已停用</option></select></label>
-        <label class="field">来源<select v-model="form.source"><option value="">所有来源</option><option v-for="source in sources" :key="source.id" :value="String(source.id)">{{ source.name }}</option></select></label>
-        <label class="field">标签<input v-model="form.tag" /></label>
-        <label v-if="workspace === 'cdn' || workspace === 'all'" class="field">CDN 地址版本<select v-model="form.family"><option value="">全部</option><option value="4">IPv4</option><option value="6">IPv6</option></select></label>
-        <label class="field">端口<input v-model="form.port" type="number" min="1" max="65535" /></label>
-        <label class="field">最低测速评分<input v-model="form.min_score" type="number" min="0" max="100" step="any" /></label>
-        <label class="field">最低 IP 风险参考分<input v-model="form.min_quality_score" type="number" min="0" max="100" step="any" /></label>
-        <label class="field">最大延迟（ms）<input v-model="form.max_latency" type="number" min="0" step="any" /></label>
-        <template v-if="workspace === 'cdn' || workspace === 'all'">
-          <label class="field">每地区择优数量<input v-model="form.per_region_limit" type="number" min="0" step="1" placeholder="不限" /></label>
-          <RegionLatencyInput v-model="form.region_latency_limits" />
-        </template>
-        <label v-if="workspace === 'cdn' || workspace === 'all'" class="field">最低下载速度（Mbps）<input v-model="form.min_speed" type="number" min="0" step="any" /></label>
-        <label class="field">最低成功率（%）<input v-model="form.min_success" type="number" min="0" max="100" step="any" /></label>
-        <label class="field">最大抖动（ms）<input v-model="form.max_jitter" type="number" min="0" step="any" /></label>
-        <label class="field">检测条件标识<input v-model="form.scope" placeholder="从节点历史中复制" /></label>
-        <label v-if="workspace === 'turn'" class="field"><span>验证模式</span><select v-model="form.relay_mode"><option value="">所有中继验证模式</option><option v-for="(label, mode) in relayModeFilters" :key="mode" :value="mode">{{ label }}</option></select></label>
-        <label class="field"><span>排序</span><select v-model="form.sort"><option value="recent">最近导入</option><option value="region">按地区分类</option><option value="name">名称</option><option value="latency">延迟</option><option value="speed">速度</option><option value="score">测速评分</option><option value="quality">IP 风险参考分</option><option value="success">成功率</option><option value="jitter">抖动</option></select></label>
-        <div class="filter-checks"><label class="check"><input v-model="form.ascending" type="checkbox" />升序</label><label class="check"><input v-model="form.recommended" type="checkbox" />仅推荐列表</label></div>
-        <div class="toolbar advanced-actions"><button type="submit" class="button primary">应用筛选</button><button type="button" class="button quiet" :disabled="busy || loading" @click="saveFilters">保存筛选配置</button></div>
+      <div v-if="advanced" class="advanced-filters">
+        <section class="filter-group" aria-labelledby="basic-filter-heading">
+          <h3 id="basic-filter-heading">基础过滤</h3>
+          <div class="filter-group-fields">
+            <label class="field">节点启用状态<select v-model="form.enabled"><option value="">所有节点</option><option value="true">已启用</option><option value="false">已停用</option></select></label>
+            <label class="field">来源<select v-model="form.source"><option value="">所有来源</option><option v-for="source in sources" :key="source.id" :value="String(source.id)">{{ source.name }}</option></select></label>
+            <label class="field">标签<input v-model="form.tag" /></label>
+            <label v-if="workspace === 'cdn' || workspace === 'all'" class="field">CDN 地址版本<select v-model="form.family"><option value="">全部</option><option value="4">IPv4</option><option value="6">IPv6</option></select></label>
+            <label class="field">端口<input v-model="form.port" type="number" min="1" max="65535" /></label>
+            <label class="field">检测条件标识<input v-model="form.scope" placeholder="从节点历史中复制" /></label>
+            <label v-if="workspace === 'turn'" class="field"><span>验证模式</span><select v-model="form.relay_mode"><option value="">所有中继验证模式</option><option v-for="(label, mode) in relayModeFilters" :key="mode" :value="mode">{{ label }}</option></select></label>
+          </div>
+        </section>
+        <section class="filter-group" aria-labelledby="performance-filter-heading">
+          <h3 id="performance-filter-heading">性能阈值</h3>
+          <div class="filter-group-fields">
+            <label class="field">最低测速评分<input v-model="form.min_score" type="number" min="0" max="100" step="any" /></label>
+            <label class="field">最低 IP 风险参考分<input v-model="form.min_quality_score" type="number" min="0" max="100" step="any" /></label>
+            <label class="field">最大延迟（ms）<input v-model="form.max_latency" type="number" min="0" step="any" /></label>
+            <label v-if="workspace === 'cdn' || workspace === 'all'" class="field">最低下载速度（Mbps）<input v-model="form.min_speed" type="number" min="0" step="any" /></label>
+            <label class="field">最低成功率（%）<input v-model="form.min_success" type="number" min="0" max="100" step="any" /></label>
+            <label class="field">最大抖动（ms）<input v-model="form.max_jitter" type="number" min="0" step="any" /></label>
+            <label class="field"><span>排序</span><select v-model="form.sort"><option value="recent">最近导入</option><option value="region">按地区分类</option><option value="name">名称</option><option value="latency">延迟</option><option value="speed">速度</option><option value="score">测速评分</option><option value="quality">IP 风险参考分</option><option value="success">成功率</option><option value="jitter">抖动</option></select></label>
+            <div class="filter-checks"><label class="check"><input v-model="form.ascending" type="checkbox" />升序</label><label class="check"><input v-model="form.recommended" type="checkbox" />仅推荐列表</label></div>
+          </div>
+        </section>
+        <section v-if="workspace === 'cdn' || workspace === 'all'" class="filter-group region-filter-group" aria-labelledby="region-filter-heading">
+          <h3 id="region-filter-heading">地区规则</h3>
+          <div class="filter-group-fields">
+            <label class="field">每地区择优数量<input v-model="form.per_region_limit" type="number" min="0" step="1" placeholder="不限" /></label>
+            <RegionLatencyInput v-model="form.region_latency_limits" />
+          </div>
+        </section>
+        <div class="toolbar advanced-actions"><button type="submit" class="button primary">应用筛选</button><button type="button" class="button" @click="resetFilters">重置筛选</button><button type="button" class="button quiet" :disabled="busy || loading" @click="saveFilters">保存筛选配置</button></div>
       </div>
     </form>
     <p v-if="presetError" class="error-text" role="alert">{{ presetError }}</p>
@@ -345,12 +369,12 @@ onMounted(async () => {
           <RelayCapabilities v-if="row.protocol === 'turn' || row.protocol === 'turns'" :capabilities="row.relay_capabilities" />
         </td>
         <td>{{ metric(row.latency, ' ms') }}</td><td v-if="workspace === 'cdn' || workspace === 'all'">{{ metric(row.speed, ' Mbps') }}</td>
-        <td><span>{{ locationLabel(row.location) }}</span><small v-if="row.location?.colo" class="muted block">实测边缘地区（筛选优先）</small><small v-if="row.protocol !== 'cdn'" class="muted block">{{ ipTypeLabel(row.ip_type) }}</small><small v-if="row.database_location" class="muted block">IP 归属：{{ locationLabel(row.database_location) }}</small><a v-if="row.database_location?.provider === 'dbip'" class="muted block" href="https://db-ip.com" target="_blank" rel="noreferrer">IP Geolocation by DB-IP</a><small v-if="row.quality_score != null" class="muted block">风险参考分 {{ metric(row.quality_score) }}</small></td><td>{{ dateLabel(row.tested) }}</td>
+        <td><span>{{ locationLabel(row.location) }}</span><small v-if="locationSourceLabel(row.location)" class="muted block">主来源：{{ locationSourceLabel(row.location) }}</small><small v-if="alternateLocation(row) && locationSourceLabel(alternateLocation(row))" class="muted block">辅助来源：{{ locationSourceLabel(alternateLocation(row)) }} · {{ locationLabel(alternateLocation(row)) }}</small><small v-if="row.protocol !== 'cdn'" class="muted block">{{ ipTypeLabel(row.ip_type) }}</small><a v-if="row.location?.provider === 'dbip' || alternateLocation(row)?.provider === 'dbip'" class="muted block" href="https://db-ip.com" target="_blank" rel="noreferrer">IP Geolocation by DB-IP</a><small v-if="row.quality_score != null" class="muted block">风险参考分 {{ metric(row.quality_score) }}</small></td><td>{{ dateLabel(row.tested) }}</td>
         <td><div class="toolbar"><button type="button" class="button quiet" :aria-label="'查看 ' + row.name + ' 详情'" @click="detail = row.id">详情</button>
           <button v-if="row.enabled && ['cdn', 'turn', 'turns', 'stun'].includes(row.protocol)" type="button" class="button quiet" :aria-label="'测速 ' + row.name" @click="open('detect', row)">测速</button></div></td>
       </tr></tbody>
     </table></div>
-    <div v-else class="empty-state" role="status"><strong>{{ loading ? '正在读取节点…' : '没有符合条件的节点' }}</strong><span v-if="!loading && filterDiagnostics">{{ regionFilterDiagnosticsLabel(filterDiagnostics) || '请检查当前筛选条件。' }}</span><span v-if="!loading">可以导入新节点，或试试调整筛选条件。</span></div>
+    <div v-else class="empty-state" role="status"><strong>{{ loading ? '正在读取节点…' : '没有符合条件的节点' }}</strong><span v-if="!loading && filterDiagnostics">{{ regionFilterDiagnosticsLabel(filterDiagnostics) || '请检查当前筛选条件。' }}</span><span v-if="!loading">可以导入新节点，或试试调整筛选条件。</span><div v-if="!loading && total === 0 && filterDiagnostics?.filtered && applied.region_latency_limits" class="toolbar empty-state-actions"><button type="button" class="button primary" @click="clearRegionLatencyLimit">清除地区延迟上限</button><button type="button" class="button" @click="resetFilters">重置筛选</button></div></div>
     <footer class="table-footer"><span>第 {{ page }} / {{ pages }} 页 · 每页 {{ pageSize }} 条</span><div class="toolbar"><button type="button" class="button icon-button" aria-label="上一页" :disabled="page <= 1 || loading" @click="page--"><ChevronLeft :size="18" aria-hidden="true" /></button><button type="button" class="button icon-button" aria-label="下一页" :disabled="page >= pages || loading" @click="page++"><ChevronRight :size="18" aria-hidden="true" /></button></div></footer>
   </section>
   <NodeDetail v-if="detail !== undefined" :id="detail" @close="detail = undefined" @quality-checked="qualityChecked" />

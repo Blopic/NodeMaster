@@ -40,7 +40,8 @@ def scope_for(node: Node, settings: Settings, level: str) -> tuple[str, dict[str
     if node.protocol == "cdn":
         spec = {"domain": settings.cdn_domain, "sni": settings.cdn_sni or settings.cdn_domain,
                 "host": settings.cdn_host or settings.cdn_domain, "scheme": settings.cdn_scheme,
-                "port": node.port, "path": settings.cdn_path, "download_bytes": settings.download_bytes}
+                "port": node.port, "path": settings.cdn_path, "download_bytes": settings.download_bytes,
+                "download_duration": settings.download_duration, "latency_metric": settings.latency_metric}
     else:
         spec = {"protocol": node.protocol, "transport": node.transport, "port": node.port, "level": level,
                 "echo": [settings.relay_host, settings.relay_port] if level == "full" and settings.relay_host else None}
@@ -103,39 +104,66 @@ async def cdn_sample(node: Node, settings: Settings, row: dict[str, Any], contex
         start = perf_counter()
         writer.write(http.send(request) + http.send(h11.EndOfMessage()))
         count = 0
-        download_start = None
+        response_at = None
+        body_at = None
+        download_limit = None
+        request_deadline = start + settings.request_timeout
         async with asyncio.timeout(settings.request_timeout):
             await writer.drain()
-            while True:
-                event = http.next_event()
-                if event is h11.NEED_DATA:
-                    data = await reader.read(16384)
-                    if data and "ttfb_ms" not in row:
-                        row["ttfb_ms"] = milliseconds(start)
-                    http.receive_data(data)
-                elif isinstance(event, h11.Response):
-                    row["http_status"] = event.status_code
-                    if not 200 <= event.status_code < 300:
-                        row.update(error="http_status", http_ms=milliseconds(start))
-                        return False
-                    domain = settings.cdn_sni or settings.cdn_domain
-                    if settings.cdn_scheme == "https" and domain.endswith(".cloudflare.com") and host.split(":", 1)[0] == domain:
-                        ray = dict(event.headers).get(b"cf-ray", b"")
-                        if match := re.fullmatch(rb"[0-9a-fA-F]{16,32}-([A-Z]{3})", ray):
-                            row["cdn_colo"] = match[1].decode("ascii")
-                    download_start = perf_counter()
-                elif isinstance(event, h11.Data):
-                    count += min(len(event.data), settings.download_bytes - count)
-                    if count >= settings.download_bytes:
+        while True:
+            event = http.next_event()
+            if event is h11.NEED_DATA:
+                if response_at is None:
+                    remaining = request_deadline - perf_counter()
+                    if remaining <= 0:
+                        raise TimeoutError
+                else:
+                    remaining = settings.download_duration - (perf_counter() - response_at)
+                    if remaining <= 0:
+                        download_limit = "duration"
                         break
-                elif isinstance(event, h11.EndOfMessage):
+                try:
+                    async with asyncio.timeout(remaining):
+                        data = await reader.read(16384)
+                except TimeoutError:
+                    if response_at is not None:
+                        download_limit = "duration"
+                        break
+                    raise
+                if data and "ttfb_ms" not in row:
+                    row["ttfb_ms"] = milliseconds(start)
+                http.receive_data(data)
+            elif isinstance(event, h11.Response):
+                row["http_status"] = event.status_code
+                if not 200 <= event.status_code < 300:
+                    row.update(error="http_status", http_ms=milliseconds(start))
+                    return False
+                domain = settings.cdn_sni or settings.cdn_domain
+                if settings.cdn_scheme == "https" and domain.endswith(".cloudflare.com") and host.split(":", 1)[0] == domain:
+                    ray = dict(event.headers).get(b"cf-ray", b"")
+                    if match := re.fullmatch(rb"[0-9a-fA-F]{16,32}-([A-Z]{3})", ray):
+                        row["cdn_colo"] = match[1].decode("ascii")
+                response_at = perf_counter()
+            elif isinstance(event, h11.Data):
+                if event.data and body_at is None:
+                    body_at = perf_counter()
+                count += min(len(event.data), settings.download_bytes - count)
+                if count >= settings.download_bytes:
+                    download_limit = "bytes"
                     break
-                elif event is h11.PAUSED or isinstance(event, h11.ConnectionClosed):
-                    raise h11.RemoteProtocolError("HTTP response did not finish")
-        row.update(stage="http_complete", http_ms=milliseconds(start), download_bytes=count, latency_ms=row.get("ttfb_ms"))
-        # Floor protects short in-memory responses from producing an infinite rate.
-        if count and download_start is not None:
-            row["speed_mbps"] = round(count * 8 / max(0.001, perf_counter() - download_start) / 1_000_000, 3)
+            elif isinstance(event, h11.EndOfMessage):
+                break
+            elif event is h11.PAUSED or isinstance(event, h11.ConnectionClosed):
+                raise h11.RemoteProtocolError("HTTP response did not finish")
+        download_ms = (perf_counter() - body_at) * 1000 if body_at is not None else 0
+        latency_key = "tcp_ms" if settings.latency_metric == "tcp" else "ttfb_ms"
+        row.update(stage="http_complete", http_ms=milliseconds(start), download_bytes=count,
+                   download_ms=round(download_ms, 2), latency_ms=row.get(latency_key))
+        if download_limit:
+            row["download_limit"] = download_limit
+        # A one-millisecond floor avoids unstable rates for very small in-memory fixtures.
+        if count and body_at is not None:
+            row["speed_mbps"] = round(count * 8 / max(1, download_ms) / 1_000, 3)
         return True
     finally:
         if writer is not None:
@@ -562,7 +590,8 @@ async def detect(node: Node, settings: Settings, level: str = "standard", *, ssl
     latency = round(statistics.median(latencies), 2) if latencies else None
     jitter = round(statistics.pstdev(latencies), 2) if len(latencies) > 1 else None
     speed = round(statistics.median(speeds), 3) if speeds else None
-    score, parts = score_result(settings, latency, speed, rate, jitter, cdn) if passed else (None, {})
+    score_jitter = jitter if len(latencies) >= 3 else None
+    score, parts = score_result(settings, latency, speed, rate, score_jitter, cdn) if passed else (None, {})
     status = "passed" if passed else "partial" if any(r.get("endpoint_reachable") for r in trials) else "failed"
     return {"scope": scope, "level": level, "status": status, "latency": latency, "speed": speed,
             "jitter": jitter, "success_rate": rate, "score": score,
