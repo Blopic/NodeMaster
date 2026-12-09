@@ -7,13 +7,13 @@ import FilterChoices from '../components/FilterChoices.vue'
 import ExportDialog from '../components/ExportDialog.vue'
 import RegionLatencyInput from '../components/RegionLatencyInput.vue'
 import RelayCapabilities from '../components/RelayCapabilities.vue'
-import { copyText, copyableAddress, countryFilterKey, countryLabel, dateLabel, detectionGroups, detectionLevelLabel, distinctAlternateLocation, errorMessage, filterParams, ipTypeLabel, ipTypes, locationLabel, locationSourceLabel, metric, protocols, protocolLabel, readFilterPreset, regionFilterDiagnosticsLabel, relayModeFilters, relayStatusLabel, request, send, stateLabel, writeFilterPreset,
-  type DetectionGroup, type Filters, type NetworkNode, type NodeWorkspace, type RegionFilterDiagnostics, type Source } from '../api'
+import { copyText, copyableAddress, countryFilterKey, countryLabel, dateLabel, detectionGroups, detectionLevelLabel, distinctAlternateLocation, errorMessage, filterParams, ipTypeLabel, ipTypes, locationLabel, locationSourceLabel, metric, networkWarningMessage, protocols, protocolLabel, readFilterPreset, regionFilterDiagnosticsLabel, relayModeFilters, request, send, stateLabel, writeFilterPreset,
+  type DetectionGroup, type Filters, type NetworkNode, type NetworkStatus, type NodeWorkspace, type RegionFilterDiagnostics, type Source, type Summary } from '../api'
 
-type RetainPreview = { kept: number; removed: number; token: string }
+type RetainPreview = { kept: number; removed: number; mode?: 'disable' | 'delete'; token: string }
 const props = defineProps<{ preset: Record<string, string | boolean>; workspace: NodeWorkspace }>()
 const emit = defineEmits<{ task: [id: number]; focusTask: [id: number]; import: []; workspace: [value: NodeWorkspace] }>()
-const workspaces = { cdn: 'CDN / 优选节点', turn: 'TURN / STUN', other: '其他节点' } as const
+const workspaces = { cdn: 'CDN / 优选节点', turn: 'TURN / STUN' } as const
 const presetPath = '/api/nodes/filter-preset?workspace=' + props.workspace
 const pageSize = 25
 const rows = ref<NetworkNode[]>([])
@@ -35,6 +35,9 @@ const restoringPreset = ref(true)
 const presetError = ref('')
 const error = ref('')
 const message = ref('')
+const networkStatus = ref<NetworkStatus>()
+const hideNetworkWarning = ref(false)
+const networkWarning = computed(() => (props.workspace === 'turn' || hideNetworkWarning.value) ? '' : networkWarningMessage(networkStatus.value))
 const advanced = ref(false)
 const modal = ref<'detect' | 'quality' | 'metadata' | 'retain'>()
 const delivery = ref<'copy' | 'download'>()
@@ -49,9 +52,10 @@ for (const key of choiceKeys) {
   const value = props.preset[key]
   if (typeof value === 'string' && value) choices[key] = [value]
 }
-if (props.preset.recommended) { form.recommended = true; advanced.value = true }
+if (props.preset.recommended) form.recommended = true
+if (typeof props.preset.enabled === 'string' && props.preset.enabled) form.enabled = props.preset.enabled
 if (typeof props.preset.min_quality_score === 'string') {
-  form.min_quality_score = props.preset.min_quality_score; form.sort = 'quality'; advanced.value = true
+  form.min_quality_score = props.preset.min_quality_score; form.sort = 'quality'
 }
 const applied = ref<Filters>(makeFilters())
 const advancedKeys = ['enabled', 'source', 'tag', 'family', 'port', 'scope', 'max_latency', 'region_latency_limits', 'per_region_limit', 'min_speed',
@@ -63,6 +67,7 @@ const advancedFilterCount = computed(() => advancedKeys.reduce((count, key) => {
   return count + (value !== '' && value !== false && !(key === 'sort' && value === 'recent') ? 1 : 0)
 }, 0))
 const retainPreview = ref<RetainPreview>()
+const retainMode = ref<'disable' | 'delete'>('disable')
 const rowGroups = computed(() => {
   if (applied.value.sort !== 'region') return [{ country: null, rows: rows.value }]
   const groups = new Map<string | null, NetworkNode[]>()
@@ -80,13 +85,13 @@ const singleTarget = ref<NetworkNode>()
 const speedGroups = ['all', 'cdn', 'turn_server', 'turn_relay'] as const
 const isTurn = (protocol: unknown) => ['turn', 'turns', 'stun'].includes(String(protocol))
 const visibleProtocols = protocols.filter(protocol => props.workspace === 'all' ||
-  (props.workspace === 'cdn' ? protocol === 'cdn' : props.workspace === 'turn' ? isTurn(protocol) : protocol !== 'cdn' && !isTurn(protocol)))
+  (props.workspace === 'cdn' ? protocol === 'cdn' : isTurn(protocol)))
 const regionOptions = computed(() => {
   const counts = new Map((filteredRegions.value ?? regions.value).map(row => [countryFilterKey(row.country), row.count]))
   const values = new Set([...regions.value.map(row => countryFilterKey(row.country)), ...counts.keys(), ...choices.country])
   return [...values].map(value => ({ value, label: countryLabel(value === 'unknown' ? null : value) + '（' + (counts.get(value) ?? 0) + '）' }))
 })
-const statuses = ['untested', 'passed', 'partial', 'failed', 'unsupported']
+const statuses = ['untested', 'passed', 'partial', 'failed']
 const allowedSpeedGroups = computed(() => {
   const protocol = singleTarget.value?.protocol
   if (protocol === 'cdn') return ['cdn'] as const
@@ -139,6 +144,7 @@ async function load() {
   finally { if (requestId === version) loading.value = false }
 }
 function apply() {
+  if (filterForm.value && !filterForm.value.reportValidity()) return
   error.value = ''; message.value = ''; picked.value = []
   applied.value = makeFilters()
   void persistPreset()
@@ -148,6 +154,7 @@ function apply() {
 function resetFilters() {
   Object.assign(form, defaultFilters())
   for (const key of choiceKeys) choices[key] = []
+  advanced.value = false
   apply()
 }
 function clearRegionLatencyLimit() {
@@ -170,7 +177,6 @@ async function restoreFilters() {
   if (props.workspace === 'cdn') choices.ip_type = []
   choices.protocol = choices.protocol.filter(value => visibleProtocols.includes(value))
   choices.country = [...new Set(choices.country.map(countryFilterKey))]
-  if (advancedKeys.some(key => filters[key] != null && !(key === 'sort' && filters[key] === 'recent'))) advanced.value = true
   applied.value = makeFilters()
 }
 function presetFilters() {
@@ -184,29 +190,29 @@ async function persistPreset() {
   try { await writeFilterPreset(presetPath, { filters: presetFilters() }) }
   catch (e) { presetError.value = errorMessage(e) }
 }
-function saveFilters() {
-  if (!filterForm.value?.reportValidity()) return
-  return run(async () => {
-    await writeFilterPreset(presetPath, { filters: presetFilters() })
-    presetError.value = ''
-    message.value = '筛选配置已保存。'
-  })
-}
 function previewRetain() {
+  retainMode.value = 'disable'
   open('retain')
+  return updateRetain()
+}
+function changeRetainMode(mode: 'disable' | 'delete') {
+  retainMode.value = mode
   return updateRetain()
 }
 function updateRetain(token?: string) {
   return run(async () => {
     retainPreview.value = undefined
-    const result = await send<RetainPreview>('/api/nodes/retain', { filters: applied.value, token })
+    const mode = retainMode.value
+    const result = await send<RetainPreview>('/api/nodes/retain', { filters: applied.value, token, mode })
     if (token === undefined) {
       retainPreview.value = result
       return
     }
     picked.value = []
     modal.value = undefined
-    message.value = '已保留 ' + result.kept + ' 个节点，移出 ' + result.removed + ' 个。'
+    message.value = mode === 'disable'
+      ? `已保留 ${result.kept} 个启用节点，停用其余 ${result.removed} 个（可随时重新启用，不阻塞订阅刷新）。`
+      : `已保留 ${result.kept} 个节点，软删除移出 ${result.removed} 个（可在「设置 → 任务与限制」恢复或彻底清除）。`
     await Promise.all([load(), refreshRegions()])
   }, true)
 }
@@ -219,6 +225,7 @@ function open(kind: NonNullable<typeof modal.value>, target?: NetworkNode) {
   modalError.value = ''
   singleTarget.value = target
   detection.scope = picked.value.length ? 'picked' : 'filtered'
+  detection.onlyExpired = true
   detection.onlyPassed = kind === 'quality' && props.workspace === 'turn' && !target
   const activeProtocols = applied.value.protocol
   detection.group = target?.protocol === 'stun' || (!target && Array.isArray(activeProtocols) && activeProtocols.length === 1 && activeProtocols[0] === 'stun') ? 'turn_server' :
@@ -289,6 +296,9 @@ onMounted(async () => {
   void load()
   void refreshRegions()
   void request<Source[]>('/api/sources').then(result => { sources.value = result }).catch(e => { error.value = errorMessage(e) })
+  if (props.workspace !== 'turn') {
+    void request<Summary>('/api/summary').then(result => { networkStatus.value = result.network_status }).catch(() => {})
+  }
 })
 </script>
 
@@ -344,13 +354,13 @@ onMounted(async () => {
             <RegionLatencyInput v-model="form.region_latency_limits" />
           </div>
         </section>
-        <div class="toolbar advanced-actions"><button type="button" class="button quiet" :disabled="busy || loading" @click="saveFilters">保存筛选配置</button></div>
       </div>
     </form>
+    <div v-if="networkWarning" class="warning-banner" role="status"><span>{{ networkWarning }}</span><button type="button" class="button quiet" @click="hideNetworkWarning = true">忽略提示</button></div>
     <p v-if="presetError" class="error-text" role="alert">{{ presetError }}</p>
     <p v-if="error" class="error-text" role="alert">{{ error }}</p><p v-if="message" class="notice" role="status">{{ message }}</p>
     <div class="toolbar table-actions">
-      <button v-if="workspace !== 'other'" type="button" class="button primary" :disabled="busy || !total" @click="open('detect')"><Play :size="15" aria-hidden="true" /> {{ workspace === 'turn' ? '批量 TURN 测试' : picked.length ? '测速所选节点' : '批量测速' }}</button>
+      <button type="button" class="button primary" :disabled="busy || !total" @click="open('detect')"><Play :size="15" aria-hidden="true" /> {{ workspace === 'turn' ? '批量 TURN 测试' : picked.length ? '测速所选节点' : '批量测速' }}</button>
       <button type="button" class="button" :disabled="busy || !total" @click="open('quality')">查询 IP 质量</button>
       <button type="button" class="button" :disabled="busy || loading || !total" @click="delivery = 'copy'"><Copy :size="15" aria-hidden="true" /> 批量复制</button>
       <button type="button" class="button" :disabled="busy || loading || !total" @click="delivery = 'download'"><ArrowDownToLine :size="16" aria-hidden="true" /> 批量导出</button>
@@ -370,7 +380,7 @@ onMounted(async () => {
           </button>
           <small v-if="row.tags.length" class="muted block">{{ row.tags.join(' · ') }}</small></td>
         <td>{{ protocolLabel(row.protocol) }}<small class="muted block">{{ row.transport.toUpperCase() }}</small></td>
-        <td><span class="state-chip" :data-state="row.enabled ? row.status : 'untested'">{{ row.enabled ? relayStatusLabel(row.status, row.relay_error) : '已停用' }}</span>
+        <td><span class="state-chip" :data-state="row.enabled ? row.status : 'untested'">{{ row.enabled ? stateLabel(row.status) : '已停用' }}</span>
           <small v-if="row.level" class="muted block">{{ detectionLevelLabel(row.level, row.relay_mode) }}</small>
           <RelayCapabilities v-if="row.protocol === 'turn' || row.protocol === 'turns'" :capabilities="row.relay_capabilities" />
         </td>
@@ -384,7 +394,7 @@ onMounted(async () => {
     <footer class="table-footer"><span>第 {{ page }} / {{ pages }} 页 · 每页 {{ pageSize }} 条</span><div class="toolbar"><button type="button" class="button icon-button" aria-label="上一页" :disabled="page <= 1 || loading" @click="page--"><ChevronLeft :size="18" aria-hidden="true" /></button><button type="button" class="button icon-button" aria-label="下一页" :disabled="page >= pages || loading" @click="page++"><ChevronRight :size="18" aria-hidden="true" /></button></div></footer>
   </section>
   <NodeDetail v-if="detail !== undefined" :id="detail" @close="detail = undefined" @quality-checked="qualityChecked" />
-  <ExportDialog v-if="delivery" :action="delivery" :scopes="deliveryScopes" :can-use-clash="workspace === 'other' || workspace === 'all'"
+  <ExportDialog v-if="delivery" :action="delivery" :scopes="deliveryScopes" :relay="workspace === 'turn'"
     @close="delivery = undefined" @done="deliveryDone" />
   <Modal v-if="modal" :title="{ detect: singleTarget ? '节点测速' : '批量测速', quality: '查询 IP 质量', metadata: '给所选节点加标签', retain: '用筛选结果覆盖节点' }[modal]" @close="modal = undefined">
     <p v-if="modalError" class="error-text" role="alert">{{ modalError }}</p>
@@ -397,7 +407,8 @@ onMounted(async () => {
       </select></label>
       <template v-if="modal === 'detect'">
         <label v-if="allowedSpeedGroups.length > 1" class="field">测试项目<select v-model="detection.group"><option v-for="group in allowedSpeedGroups" :key="group" :value="group">{{ detectionGroups[group] }}</option></select></label>
-        <label class="field">测速方式<select v-model="detection.fast"><option :value="true">快速测速（单次采样）</option><option :value="false">按设置测速</option></select></label>
+        <label class="field">测速方式<select v-model="detection.fast"><option :value="true">快速测速（单次采样、不重试、上限 64 KiB，沿用超时设置）</option><option :value="false">按设置测速</option></select></label>
+        <label v-if="!singleTarget" class="check"><input :checked="!detection.onlyExpired" type="checkbox" @change="detection.onlyExpired = !($event.target as HTMLInputElement).checked" /> 穿透冷却期（强制复测处于自动冷却中的节点）</label>
         <p v-if="detection.group === 'turn_relay'" class="muted">中继测试使用「设置 → 检测目标」中保存的验证方式和目标。</p>
         <p v-else-if="!singleTarget" class="muted">只测试已启用且支持所选项目的节点。</p>
       </template>
@@ -407,15 +418,19 @@ onMounted(async () => {
       <div class="dialog-actions"><button type="submit" class="button primary" :disabled="busy || (!singleTarget && detection.scope === 'picked' && !picked.length)">加入队列</button></div>
     </form>
     <div v-else-if="modal === 'retain'" class="stack">
+      <label class="field">处理方式<select :value="retainMode" :disabled="busy" @change="changeRetainMode(($event.target as HTMLSelectElement).value as 'disable' | 'delete')">
+        <option value="disable">仅停用未命中节点（推荐，随时可启用且不阻塞订阅刷新）</option>
+        <option value="delete">移出未命中节点（软删除，来源刷新默认跳过）</option>
+      </select></label>
       <template v-if="retainPreview">
-        <p>保留当前分类中符合条件的 <strong>{{ retainPreview.kept }}</strong> 个节点（含其他页），移出该分类其余 <strong>{{ retainPreview.removed }}</strong> 个节点。</p>
-        <p v-if="retainPreview.kept && retainPreview.removed" class="muted">覆盖前会备份。测速历史会保留，来源刷新也会跳过移出的节点。</p>
-        <p v-else class="muted">{{ retainPreview.kept ? '所有节点都符合筛选条件，无需覆盖。' : '筛选结果为空，请调整条件后重试。' }}</p>
+        <p>保留当前分类中符合条件的 <strong>{{ retainPreview.kept }}</strong> 个节点（含其他页），{{ retainMode === 'disable' ? '停用' : '移出' }}该分类其余 <strong>{{ retainPreview.removed }}</strong> 个{{ retainMode === 'disable' ? '启用' : '' }}节点。</p>
+        <p v-if="retainPreview.kept && retainPreview.removed" class="muted">{{ retainMode === 'disable' ? '操作前会自动备份。未命中节点仅设为已停用，保留测速历史且后续订阅刷新不会跳过。' : '操作前会自动备份。节点为软删除（保留历史），后续可在「设置 → 任务与限制」恢复或彻底物理清除。' }}</p>
+        <p v-else class="muted">{{ retainPreview.kept ? '所有节点都符合筛选条件，无需处理。' : '筛选结果为空，请调整条件后重试。' }}</p>
       </template>
       <p v-else-if="busy" class="muted" role="status">正在更新节点列表…</p>
       <div class="dialog-actions">
         <button type="button" class="button" @click="modal = undefined">取消</button>
-        <button v-if="retainPreview" type="button" class="button danger" :disabled="busy || !retainPreview.kept || !retainPreview.removed" @click="updateRetain(retainPreview.token)">确认覆盖</button>
+        <button v-if="retainPreview" type="button" :class="retainMode === 'delete' ? 'button danger' : 'button primary'" :disabled="busy || !retainPreview.kept || !retainPreview.removed" @click="updateRetain(retainPreview.token)">{{ retainMode === 'disable' ? '确认仅停用' : '确认移出' }}</button>
         <button v-else-if="!busy" type="button" class="button" @click="updateRetain()">重新预览</button>
       </div>
     </div>

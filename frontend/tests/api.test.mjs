@@ -6,7 +6,7 @@ import ts from 'typescript'
 const source = await readFile(new URL('../src/api.ts', import.meta.url), 'utf8')
 const nodesView = await readFile(new URL('../src/views/NodesView.vue', import.meta.url), 'utf8')
 const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } })
-const { locationLabel, locationSourceLabel, distinctAlternateLocation, diagnosticLabel, parseRegionLatencyRules, appendRegionLatencyRule, invalidRegionLatencyRules, regionFilterDiagnosticsLabel, suggestionEmptyMessage } = await import('data:text/javascript;base64,' + Buffer.from(outputText).toString('base64'))
+const { locationLabel, locationSourceLabel, distinctAlternateLocation, diagnosticLabel, networkWarningMessage, protocols, sourceFileLinks, parseRegionLatencyRules, appendRegionLatencyRule, invalidRegionLatencyRules, regionFilterDiagnosticsLabel, suggestionEmptyMessage } = await import('data:text/javascript;base64,' + Buffer.from(outputText).toString('base64'))
 
 test('mapped edge cities display Chinese location without duplicate country or unknown region', () => {
   for (const [colo, country, city, expected] of [
@@ -68,4 +68,32 @@ test('empty recommendation diagnostics retain the normal guidance message', () =
   assert.equal(suggestionEmptyMessage(empty, 'cdn'), '可运行所选项目的检测，或放宽推荐门槛。')
   assert.equal(suggestionEmptyMessage(empty, 'turn'), '请先完成 TURN 中继测试，或放宽推荐门槛。')
   assert.match(suggestionEmptyMessage({ total_before: 3, filtered: 2, counts: { over_limit: 2 }, regions: [] }, 'cdn'), /其中 2 个被「按地区延迟上限」过滤/)
+})
+
+test('granular CDN timeout diagnostics, pruned protocols, and TUN warning messages', async () => {
+  assert.equal(diagnosticLabel('tcp_timeout'), 'TCP 建连超时')
+  assert.equal(diagnosticLabel('tls_timeout'), 'TLS 握手超时')
+  assert.equal(diagnosticLabel('http_timeout'), 'HTTP 响应超时')
+  assert.deepEqual(protocols, ['cdn', 'turn', 'turns', 'stun'])
+  assert.match(networkWarningMessage({ proxy_env: false, quality_proxy_configured: false, cdn_direct_probe: true, latency_metric: 'ttfb', suspected_tun_count: 5 }), /5 个已通过的 CDN 节点/)
+  assert.match(networkWarningMessage({ proxy_env: true, quality_proxy_configured: false, cdn_direct_probe: true, latency_metric: 'tcp', suspected_tun_count: 0 }), /HTTP 首字节延迟/)
+  assert.equal(networkWarningMessage({ proxy_env: true, quality_proxy_configured: false, cdn_direct_probe: true, latency_metric: 'ttfb', suspected_tun_count: 0 }), '')
+  assert.ok(!nodesView.includes('advanced.value = true'))
+  assert.ok(!nodesView.includes('saveFilters'))
+  const overviewView = await readFile(new URL('../src/views/OverviewView.vue', import.meta.url), 'utf8')
+  const nodeDetail = await readFile(new URL('../src/components/NodeDetail.vue', import.meta.url), 'utf8')
+  const styleCss = await readFile(new URL('../src/style.css', import.meta.url), 'utf8')
+  assert.ok(overviewView.includes('alternate_location'))
+  assert.ok(overviewView.includes('thresholdCount'))
+  assert.ok(nodeDetail.includes('alternate_location'))
+  assert.ok(styleCss.includes('.filters > .toolbar'))
+})
+
+test('sourceFileLinks recognizes GitHub raw/blob/gist extensionless links and rejects unmatched brackets', () => {
+  assert.equal(diagnosticLabel('proxy_error'), '代理连接失败或被拒绝')
+  assert.equal(sourceFileLinks('https://raw.githubusercontent.com/org/repo/refs/heads/main/ips'), true)
+  assert.equal(sourceFileLinks('<https://www.github.com/org/repo/blob/main/best.list>'), true)
+  assert.equal(sourceFileLinks('`https://gist.githubusercontent.com/org/abc123/raw`'), true)
+  assert.equal(sourceFileLinks('<https://example.com/ips.txt'), false)
+  assert.equal(sourceFileLinks('https://github.com/org/repo/tree/main/dir'), false)
 })

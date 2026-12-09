@@ -14,9 +14,8 @@ import yaml
 
 from .network_info import IP_TYPE_LABELS
 
-PROTOCOLS = ("cdn", "turn", "turns", "stun", "ss", "vmess", "vless", "trojan", "socks5", "http", "https")
+PROTOCOLS = ("cdn", "turn", "turns", "stun")
 TURN_TYPES = ("turn", "turns", "stun")
-CLASH_TYPES = ("ss", "vmess", "vless", "trojan", "socks5", "http", "https")
 MAX_INPUT = 2 * 1024 * 1024
 DOMAIN = re.compile(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 TEXT_ENDPOINT = re.compile(r"(?:[\w.-]+:\d+|\[[\da-fA-F:.]+\]:\d+)")
@@ -63,8 +62,7 @@ def is_placeholder_host(value: str) -> bool:
 
 def defaults(protocol: str) -> tuple[int, str]:
     return {"cdn": (443, "tcp"), "turn": (3478, "udp"), "stun": (3478, "udp"),
-            "turns": (5349, "tls"), "http": (80, "tcp"), "https": (443, "tls"),
-            "socks5": (1080, "tcp")}.get(protocol, (443, "tcp"))
+            "turns": (5349, "tls")}.get(protocol, (443, "tcp"))
 
 
 @dataclass(slots=True)
@@ -97,31 +95,11 @@ def uri_record(uri: str) -> dict[str, Any]:
     scheme, sep, tail = uri.partition(":")
     protocol = scheme.lower()
     if not sep or protocol not in PROTOCOLS:
-        raise NodeInputError("未知协议或缺少协议前缀")
+        raise NodeInputError("未知协议或不支持该节点类型（仅支持 CDN、TURN、TURNS、STUN）")
     body = tail.removeprefix("//")
-    if protocol == "vmess" and "@" not in body:
-        payload = json.loads(decode_b64(body))
-        if not isinstance(payload, dict):
-            raise NodeInputError("VMess 配置无效")
-        return {"protocol": protocol, "name": payload.get("ps"), "host": payload.get("add"),
-                "port": payload.get("port"), "transport": payload.get("net") or "tcp",
-                "config": {k: v for k, v in payload.items() if k not in {"v", "ps", "add", "port", "net"}}}
-    if protocol == "ss":
-        location, marker, fragment = body.partition("#")
-        if "@" not in location:
-            location = decode_b64(location)
-        credentials, address = location.rsplit("@", 1)
-        credentials = unquote(credentials)
-        if ":" not in credentials:
-            credentials = decode_b64(credentials)
-        cipher, password = credentials.split(":", 1)
-        parts = urlsplit("ss://" + address + (marker + fragment if marker else ""))
-        options = dict(parse_qsl(parts.query, keep_blank_values=True, max_num_fields=100))
-        return dict(protocol=protocol, host=parts.hostname, port=parts.port, name=unquote(parts.fragment),
-                    config={"cipher": cipher, "password": password, **options})
     parts = urlsplit(protocol + "://" + body)
     options = dict(parse_qsl(parts.query, keep_blank_values=True, max_num_fields=100))
-    transport = options.pop("transport", None) or (options.pop("type", None) if protocol in {"vless", "vmess", "trojan"} else None)
+    transport = options.pop("transport", None)
     if protocol == "turns" and transport == "tcp":
         transport = "tls"
     if protocol in TURN_TYPES and parts.path not in {"", "/"}:
@@ -129,8 +107,7 @@ def uri_record(uri: str) -> dict[str, Any]:
     if protocol not in TURN_TYPES and parts.path not in {"", "/"}:
         options["path"] = parts.path
     if parts.username is not None:
-        key = {"vless": "uuid", "vmess": "uuid", "trojan": "password"}.get(protocol, "username")
-        options[key] = unquote(parts.username)
+        options["username"] = unquote(parts.username)
     if parts.password is not None:
         options["password"] = unquote(parts.password)
     return dict(protocol=protocol, host=parts.hostname, port=parts.port, name=unquote(parts.fragment),
@@ -179,9 +156,8 @@ def parse_one(value: str | dict[str, Any], kind: str = "nodes", cdn_port: int = 
         if not isinstance(record, dict):
             raise NodeInputError("节点记录必须是对象")
         protocol = str(record.get("protocol") or record.get("type") or ("cdn" if kind == "cdn" else "")).lower()
-        protocol = {"socks": "socks5", "shadowsocks": "ss"}.get(protocol, protocol)
         if protocol not in PROTOCOLS or (kind == "cdn" and protocol != "cdn"):
-            raise NodeInputError("节点类型与导入方式不匹配")
+            raise NodeInputError("节点类型不支持或与导入方式不匹配（仅支持 CDN、TURN、TURNS、STUN）")
         host = clean_host(str(record.get("host") or record.get("server") or record.get("ip") or ""))
         port_default, transport_default = defaults(protocol)
         raw_port = record.get("port")
@@ -356,7 +332,7 @@ def parse_payload(text: str, fmt: str, kind: str, cdn_port: int = 443) -> tuple[
             if kind != "cdn" and ":" not in text and not text.startswith("{"):
                 try:
                     decoded = decode_b64(text)
-                    if re.search(r"(?im)^\s*(?:turns?|stun|ss|vmess|vless|trojan|https?|socks5):", decoded):
+                    if re.search(r"(?im)^\s*(?:turns?|stun):", decoded):
                         text = decoded
                 except (ValueError, UnicodeError, binascii.Error):
                     pass
@@ -388,44 +364,6 @@ def parse_payload(text: str, fmt: str, kind: str, cdn_port: int = 443) -> tuple[
         except NodeInputError as exc:
             errors.append({"row": row_numbers[i - 1] if row_numbers else i, "message": str(exc)})
     return nodes, errors
-
-
-def clash_config(node: Node, sensitive: bool) -> dict[str, Any] | None:
-    if node.protocol not in CLASH_TYPES:
-        return None
-    options = node.config.copy() if sensitive else {}
-    if isinstance(node.original, str) and sensitive:
-        if node.protocol == "vmess" and "id" in options:
-            if node.transport not in {"tcp", "ws"} or options.get("type", "none") not in {"", "none"}:
-                return None
-            vmess = options
-            options = {"uuid": vmess["id"], "alterId": int(vmess.get("aid") or 0),
-                       "cipher": vmess.get("scy") or "auto", "tls": vmess.get("tls") == "tls",
-                       **({"servername": vmess["sni"]} if vmess.get("sni") else {})}
-            if node.transport == "ws":
-                options["ws-opts"] = {"path": vmess.get("path") or "/", "headers": {"Host": vmess.get("host") or node.host}}
-        elif node.protocol in {"vless", "trojan", "vmess"}:
-            uri_options = options
-            allowed = {"uuid", "password", "security", "sni", "host", "path", "encryption", "flow"}
-            if uri_options.keys() - allowed or node.transport not in {"tcp", "ws"} or uri_options.get("security") not in {None, "none", "tls"} or uri_options.get("encryption") not in {None, "none"}:
-                return None
-            options = {k: v for k, v in uri_options.items() if k in {"uuid", "password", "flow"}}
-            if uri_options.get("security") == "tls" and node.protocol != "trojan":
-                options["tls"] = True
-            if uri_options.get("sni"):
-                options["sni" if node.protocol == "trojan" else "servername"] = uri_options["sni"]
-            if node.transport == "ws":
-                options["ws-opts"] = {"path": uri_options.get("path") or "/", "headers": {"Host": uri_options.get("host") or node.host}}
-        elif node.protocol == "ss" and options.keys() - {"password", "cipher"}:
-            return None
-        elif node.protocol in {"http", "https", "socks5"} and options.keys() - {"username", "password"}:
-            return None
-    if node.protocol in {"vmess", "vless", "trojan"} and node.transport != "tcp":
-        options["network"] = node.transport
-    if node.protocol == "https":
-        options["tls"] = True
-    return {**options, "name": node.name, "type": "http" if node.protocol == "https" else node.protocol,
-            "server": node.host, "port": node.port}
 
 
 def endpoint(host: str, port: int) -> str:
@@ -475,17 +413,6 @@ def template_value(value: Any) -> Any:
 def render_export(nodes: list[Node], fmt: str, sensitive: bool = False, template: str = "",
                   metadata: dict[int, dict[str, Any]] | None = None, *, suffix: str = "",
                   preferred_endpoint: str = "", addresses_only: bool = False) -> str:
-    if fmt == "clash":
-        proxies = [proxy for n in nodes if (proxy := clash_config(n, sensitive)) is not None]
-        used: set[str] = set()
-        for proxy in proxies:
-            name = proxy["name"]
-            suffix = 2
-            while proxy["name"] in used:
-                proxy["name"] = f"{name} ({suffix})"
-                suffix += 1
-            used.add(proxy["name"])
-        return yaml.safe_dump({"proxies": proxies}, allow_unicode=True, sort_keys=False)
     records = [n.public_fields() | ({"config": n.config} if sensitive else {}) for n in nodes]
     if metadata and fmt in {"json", "yaml", "csv"}:
         for node, record in zip(nodes, records):

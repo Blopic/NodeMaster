@@ -1,5 +1,24 @@
 # 更新日志
 
+## 0.3.3 · 2026-12-09
+
+- **方案 A 节点生命周期状态机**：为 `nodes` 表新增 `fail_streak`、`last_fail_counted`、`cooldown_until`、`lifecycle`（`active` / `cooldown` / `quarantined`）及 `has_auth`（仅存储布尔标记，不暴露凭据）；按失败分级计权——环境/代理/DNS 类错误计 `0`（不累计且不受 `watch` 淘汰误伤）、瞬态超时计 `1`、认证/协议/证书类硬错计 `2`（含 TURN 拒连的 `partial` 状态），1 小时内同类失败去重；达到冷却阈值后按 `1x / 2x / 6x` 退避冷却，常规批量测速自动跳过冷却中节点，达到软隔离阈值后自动停用（不软删除）；显式 `only_expired=false`（`--all-items`）可穿透冷却，手动定向检测或检测通过时自动清零失败计数并复活启用；「用筛选结果覆盖节点」默认改为停用（`disable`）并校验跨模式确认令牌防误删。
+- **已移出/淘汰节点恢复与物理清除**：新增 `/api/nodes/restore`、`/api/nodes/purge`（需 `confirm=true`，执行前自动备份并按外键顺序清理 `recommendations`、`node_sources`、`results` 与 `nodes`）以及 `/api/sources/{id}/reset-eliminated`；来源刷新与 `refresh` 任务支持 `restore_deleted=true` 重新激活曾移出/已淘汰节点；设置页「存储与维护」和来源页同步提供状态统计、恢复已移出/软隔离节点、强制刷新恢复与彻底物理清除操作。
+- **订阅/GitHub 直链超时与来源刷新加固**：巩固独立 `source_timeout`（默认 `15` 秒）、代理模式下先公网 DNS 与逐跳重定向 SSRF 校验再域名 `CONNECT` 复用连接池、4 路并发刷新与 `proxy_error` / `tls_failed` 细分诊断，以及 GitHub 多种 raw/blob/gist 链接规范化与目录/主页拒绝；修复 `PATCH /api/sources/{id}` 空请求体返回 500 的问题（现返回 422）。
+- **TURN 直连测速与错误分类完善**：巩固 `cdn_direct_probe` 对 UDP/TCP TURN/STUN 测速的强制直连与 `ProbeProxyError` 错误码透传（`udp_proxy_required` 不再被归为 `network_error` 且不无效重试），以及 HTTPS CDN 仅在 TLS 握手成功后判可达并细分 `tcp_timeout` / `tls_timeout` / `http_timeout`。
+- **轻量 CLI 扩展与边界修复**：`python -m nodemaster` 新增 `maintain --restore-deleted` / `--include-quarantined` / `--purge-deleted --confirm` / `--clear-eliminated` 与 `run refresh --restore-deleted`；修复 IPv6 已带方括号地址拼接、非法 URL/端口与非有限 `--http-timeout` 校验、空输出写 0 字节、`ReadTimeout`（退出码 `3`）与 `ConnectError`（退出码 `2`）区分、200 非 JSON 响应报错、`import` 自动回退 GB18030 解码与 `restored`/`excluded` 输出、`export` 冲突参数校验以及 `sources` 空状态兼容。
+- **隐藏 Bug 审计与并发安全修复**：修复取消排队任务后立即重提交同载荷导致 worker 抛 `KeyError` 崩溃的问题；活动任务期间执行 `/api/nodes/purge` 返回 `409` 防并发外键冲突，`save_results_batch` 与 `finish_task` 容错忽略已消失节点；`purge_deleted_nodes(ids=..., clear_eliminated=True)` 严格按指定 `ids` 范围清理淘汰标记；修复空/逗号 `region_latency_limits` 及非 CDN 工作区在地区规则下仍严格遵守 `max_latency` 上限。
+
+## 0.3.2 · 2026-12-08
+
+- **双通道代理与测速防失真**：新增 `quality_proxy_url`（专用于 IP 质量查询、远程订阅刷新、DoH 与离线 GeoIP 更新，支持代际引用计数租约热切换）与 `cdn_direct_probe`（默认开启，CDN / TURN / STUN 测速强制直连并忽略系统代理环境变量）；默认延迟口径切为 `ttfb`，默认 TURN 中继模式切为 `tcp`（目标 `1.1.1.1:80`）；总览页与节点页新增代理/TUN 失真提醒横幅。
+- **修复远程来源/GitHub 直链批量超时**：新增独立 `source_timeout`（默认 `15` 秒，与单节点 `request_timeout` 解耦）；通过代理刷新来源时先完成公网 DNS 与逐跳重定向 SSRF 校验，再使用域名 `CONNECT` 并复用 TLS keep-alive 连接池；支持 4 路并发刷新来源与 `proxy_error`/`tls_failed` 诊断细分；增强 GitHub 链接规范化（兼容 `www.github.com`、`raw.github.com`、`refs/heads/...`、`?raw=true` 剥离，明确拒绝目录/仓库主页链接，前端自动识别无后缀 raw/blob/gist 与 `.list`/`.ips`/`.cidr`）。
+- **修复系统代理下 TURN 批量失败与误判**：`open_udp_probe()` 支持 `force_direct`；`classify()` 正确透传 `ProbeProxyError` 错误码（不再将 `udp_proxy_required` 吞为 `network_error`）并避免无效重试；HTTPS CDN 仅在 `start_tls()` 成功后记为可达，TCP 通但 TLS 超时改为 `failed` 并细分 `tcp_timeout` / `tls_timeout` / `http_timeout`；快速测速不再强行压缩 `connect_timeout` / `request_timeout`；预检流式写入失败进度避免进度条卡在 `0/N`。
+- **IP 质量与 TURN DoH 稳定性**：质量查询增加每服务 `Semaphore(2)` 与独立 `quality_timeout`（默认 `10` 秒），冷却触发及正常响应后重置连续超时计数，离线 MMDB 缓存不再将全量在线失败掩盖为 `partial`；TURN DoH 增加 120 秒缓存、单飞去重与主备 DNS 超时预算分配，隔离 `198.18.0.0/15` Fake-IP；支持自定义 Cloudflare Worker 域名提取 `cf-ray` 并补齐 `AKL`/`AKX`/`BOG`/`DXB`/`FUK`/`HAN`/`IST`/`SCL`/`TLL` 机房映射。
+- **精简与数据维护**：移除未使用的 `element-plus` / `axios` 前端依赖、4 个未用后端接口及 7 种不可测速代理协议、`clash` 导出与 `other` 工作区，聚焦 EdgeTunnel（CDN + TURN/STUN）；新增自动备份修剪（默认保留 `3` 份）与历史清理（默认 `30` 天，12 小时定时任务 + `/api/maintenance/status` & `/api/maintenance/cleanup`）。
+- **新增轻量命令行接口（CLI）**：支持 `python -m nodemaster {status|sources|run|task|recommend|export|import|maintain}`（通过本机 HTTP API 调度并强制 `trust_env=False`，便于定时脚本与自动化集成）。
+- **界面与细节修复**：修复工具栏对齐、节点管理默认展开高级筛选、`database_first` 辅助地区展示、详情页历史结束日期 UTC+8 边界、任务告警列表折叠、批量标签追加上限保护及旧库 `update_policy="mark"` 兼容迁移。
+
 ## 0.3.1 · 2026-12-02
 
 - 优化 TURN 主筛选栏，将验证模式、应用与重置操作放到常用位置；应用筛选时保存条件，导航返回节点管理时保留上次工作区。

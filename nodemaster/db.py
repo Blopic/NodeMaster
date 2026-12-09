@@ -81,4 +81,12 @@ SCHEMA = (
     """
     CREATE INDEX results_edge_location ON results (edge_location);
     """,
+    """
+    ALTER TABLE nodes ADD COLUMN fail_streak INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE nodes ADD COLUMN last_fail_counted TEXT;
+    ALTER TABLE nodes ADD COLUMN cooldown_until TEXT;
+    ALTER TABLE nodes ADD COLUMN lifecycle TEXT NOT NULL DEFAULT 'active';
+    ALTER TABLE nodes ADD COLUMN has_auth INTEGER NOT NULL DEFAULT 0;
+    CREATE INDEX nodes_lifecycle ON nodes (lifecycle, cooldown_until);
+    """,
 )

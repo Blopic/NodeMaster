@@ -3,6 +3,7 @@ import ipaddress
 import json
 import logging
 import os
+import threading
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from math import isfinite
@@ -11,6 +12,7 @@ from tempfile import NamedTemporaryFile
 from time import monotonic
 from typing import Any, Literal
 from urllib.parse import urlsplit
+from urllib.request import getproxies
 
 import httpx
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -30,17 +32,18 @@ from .quality import KEY_PROVIDERS, QualityService, quality_profile
 from .offline_geo import OfflineGeoDatabase, database_status, update_databases
 from .sources import FakeIPResolution, limited_get, normalize_url, pasted_source_url, public_address, public_get, public_host, refresh_source, resolve_public
 from .turn_tcp import resolve_tcp_target
-from .store import Store, parse_region_latency_limits
+from .store import LIFECYCLE_STATES, Store, parse_region_latency_limits
 
 LOG = logging.getLogger("nodemaster")
 WEB_ROOT = Path(__file__).parent / "static"
 PLAN_ZONE = datetime.now().astimezone().tzinfo
 FILTER_NUMBERS = {"min_score", "min_quality_score", "max_latency", "min_speed", "min_success", "max_jitter"}
 FILTER_CHOICES = {"protocol": PROTOCOLS, "status": {"untested", "unsupported", "passed", "partial", "failed"},
-                  "country": None, "ip_type": IP_TYPES, "relay_mode": {"udp", "echo", "stun", "tcp"}}
-PRESET_FILTERS = FILTER_NUMBERS | {"q", "protocol", "status", "country", "ip_type", "enabled", "source", "tag", "family", "port", "scope", "sort", "ascending", "recommended", "region_latency_limits", "per_region_limit", "relay_mode"}
+                  "country": None, "ip_type": IP_TYPES, "relay_mode": {"udp", "echo", "stun", "tcp"},
+                  "lifecycle": set(LIFECYCLE_STATES)}
+PRESET_FILTERS = FILTER_NUMBERS | {"q", "protocol", "status", "country", "ip_type", "enabled", "source", "tag", "family", "port", "scope", "sort", "ascending", "recommended", "region_latency_limits", "per_region_limit", "relay_mode", "lifecycle"}
 SUGGESTION_FILTERS = {"country", "ip_type", "min_success", "min_quality_score", "max_latency", "min_speed", "per_region_limit", "region_latency_limits", "relay_mode"}
-Workspace = Literal["cdn", "turn", "other", "all"]
+Workspace = Literal["cdn", "turn", "all"]
 SuggestionGroup = Literal["cdn", "turn", "turn_server", "all"]
 SuggestionPresetGroup = Literal["cdn", "turn", "turn_server"]
 SuggestionMode = Literal["combined", "overall", "latency", "stability", "quality"]
@@ -126,6 +129,21 @@ class NodeSelection(Body):
 
 class RetainBody(NodeSelection):
     token: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    mode: Literal["disable", "delete"] = "disable"
+
+
+class RestoreBody(Body):
+    workspace: Workspace = "all"
+    source_id: int | None = Field(default=None, ge=1)
+    ids: list[int] | None = Field(default=None, max_length=5000)
+    include_quarantined: bool = False
+
+
+class PurgeBody(Body):
+    workspace: Workspace = "all"
+    ids: list[int] | None = Field(default=None, max_length=5000)
+    clear_eliminated: bool = False
+    confirm: bool = False
 
 
 class SuggestionPreset(NodeSelection):
@@ -141,7 +159,7 @@ class RecommendationSelection(NodeSelection):
 
 
 class ExportBody(NodeSelection):
-    format: Literal["txt", "csv", "json", "yaml", "clash", "template"]
+    format: Literal["txt", "csv", "json", "yaml", "template"]
     sensitive: bool = False
     confirm: bool = False
     template: str = Field(default="$address", max_length=1000)
@@ -158,7 +176,7 @@ class TaskBody(Body):
     model_config = {"extra": "forbid", "populate_by_name": True}
     kind: Literal["detect", "refresh", "quality", "workflow", "watch"] = "detect"
     group: Literal["all", "cdn", "turn", "turn_server", "turn_relay"] = "all"
-    ids: list[int] = Field(default_factory=list)
+    ids: list[int] = Field(default_factory=list, max_length=5000)
     source_ids: list[int] = Field(default_factory=list, max_length=100, alias="sources")
     level: Literal["quick", "standard", "full"] = "standard"
     fast: bool = False
@@ -167,6 +185,7 @@ class TaskBody(Body):
     subtasks: list[Literal["refresh", "detect", "quality"]] = Field(default_factory=list, max_length=3)
     eliminate: int = Field(default=0, ge=0)
     only_passed: bool = False
+    restore_deleted: bool = False
 
 
 class ScheduleBody(Body):
@@ -238,7 +257,7 @@ def check_filters(query: dict[str, Any]) -> dict[str, Any]:
         raise error(422, "排序字段无效")
     if values.get("family") not in {None, 4, 6} or values.get("group") not in {None, "turn"}:
         raise error(422, "地址版本或协议组无效")
-    if values.get("workspace") not in {None, "cdn", "turn", "other", "all"}:
+    if values.get("workspace") not in {None, "cdn", "turn", "all"}:
         raise error(422, "节点分类无效")
     return values
 
@@ -286,9 +305,119 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
     hostnames = sorted(set(allowed_hosts or ["127.0.0.1", "localhost", "[::1]", f"127.0.0.1:{port}", "testserver"]))
     scheduler = AsyncIOScheduler(timezone=PLAN_ZONE)
 
+    class _ClientGen:
+        def __init__(self, proxy_url: str, quality_http: httpx.AsyncClient, source_http: httpx.AsyncClient):
+            self.proxy_url = proxy_url
+            self.quality_http = quality_http
+            self.source_http = source_http
+            self.active = 0
+            self.retired = False
+            self.closed = False
+
+    preset_lock = threading.Lock()
+    client_lock: asyncio.Lock | None = None
+    client_lock_loop: asyncio.AbstractEventLoop | None = None
+    current_gen: _ClientGen | None = None
+    retired_gens: set[_ClientGen] = set()
+    closing_tasks: set[asyncio.Task[None]] = set()
+
+    def get_client_lock() -> asyncio.Lock:
+        nonlocal client_lock, client_lock_loop
+        loop = asyncio.get_running_loop()
+        if client_lock is None or client_lock_loop is not loop:
+            client_lock = asyncio.Lock()
+            client_lock_loop = loop
+        return client_lock
+
+    async def _close_gen(gen: _ClientGen) -> None:
+        try:
+            await gen.source_http.aclose()
+        finally:
+            await gen.quality_http.aclose()
+
+    def _start_close(gen: _ClientGen) -> asyncio.Task[None] | None:
+        if not gen.retired or gen.active > 0 or gen.closed:
+            return None
+        gen.closed = True
+        retired_gens.discard(gen)
+        task = asyncio.create_task(_close_gen(gen))
+        closing_tasks.add(task)
+        task.add_done_callback(closing_tasks.discard)
+        return task
+
+    def build_http_clients(proxy_url: str) -> tuple[httpx.AsyncClient, httpx.AsyncClient]:
+        common: dict[str, Any] = {"headers": {"User-Agent": "NodeMaster/1"}}
+        if proxy_url:
+            common.update(trust_env=False, proxy=proxy_url)
+        else:
+            common["trust_env"] = True
+        quality_client = httpx.AsyncClient(
+            timeout=httpx.Timeout(12), follow_redirects=False,
+            limits=httpx.Limits(max_connections=32, max_keepalive_connections=12), **common,
+        )
+        # Pinned requests always send Connection: close; domain-based proxy requests can safely reuse TLS pools.
+        source_client = httpx.AsyncClient(
+            timeout=httpx.Timeout(15),
+            limits=httpx.Limits(max_connections=16, max_keepalive_connections=8), **common,
+        )
+        return quality_client, source_client
+
+    async def sync_http_clients(proxy_url: str) -> None:
+        nonlocal current_gen
+        if current_gen is None or proxy_url == current_gen.proxy_url:
+            return
+        async with get_client_lock():
+            if current_gen is None or proxy_url == current_gen.proxy_url:
+                return
+            old_gen = current_gen
+            new_q, new_s = build_http_clients(proxy_url)
+            new_gen = _ClientGen(proxy_url, new_q, new_s)
+            current_gen = new_gen
+            app.state.http = new_q
+            app.state.source_http = new_s
+            app.state.quality_service.client = new_q
+            old_gen.retired = True
+            retired_gens.add(old_gen)
+            close_task = _start_close(old_gen)
+        if close_task is not None:
+            await asyncio.shield(close_task)
+
+    @asynccontextmanager
+    async def lease_quality_client():
+        gen = current_gen
+        service = app.state.quality_service
+        if gen is None or service.client is not gen.quality_http:
+            yield service.client
+            return
+        gen.active += 1
+        try:
+            yield gen.quality_http
+        finally:
+            gen.active -= 1
+            close_task = _start_close(gen)
+            if close_task is not None:
+                await asyncio.shield(close_task)
+
+    @asynccontextmanager
+    async def lease_source_client():
+        gen = current_gen
+        if gen is None or app.state.source_http is not gen.source_http:
+            yield app.state.source_http
+            return
+        gen.active += 1
+        try:
+            yield gen.source_http
+        finally:
+            gen.active -= 1
+            close_task = _start_close(gen)
+            if close_task is not None:
+                await asyncio.shield(close_task)
+
     async def quality(ip: str, **kwargs):
         service = app.state.quality_service
-        service.settings = await async_settings()
+        cfg = await async_settings()
+        await sync_http_clients(cfg.quality_proxy_url)
+        service.settings = cfg
         keys = await asyncio.gather(*(db(store.get_setting, key + "_key", "", secret=True)
                                       for key in KEY_PROVIDERS))
         service.keys = dict(zip(KEY_PROVIDERS, keys, strict=True))
@@ -296,29 +425,29 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        quality_http = httpx.AsyncClient(
-            timeout=httpx.Timeout(8), follow_redirects=False, trust_env=True,
-            headers={"User-Agent": "NodeMaster/1"},
-            limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
-        )
-        # Pinned source connections can share an IP but must always open with their own TLS hostname.
-        source_http = httpx.AsyncClient(
-            timeout=httpx.Timeout(8), trust_env=True, headers={"User-Agent": "NodeMaster/1"},
-            limits=httpx.Limits(max_connections=16, max_keepalive_connections=0),
-        )
+        nonlocal current_gen
+        initial = await async_settings()
+        quality_http, source_http = build_http_clients(initial.quality_proxy_url)
+        current_gen = _ClientGen(initial.quality_proxy_url, quality_http, source_http)
         app.state.http = quality_http
-        app.state.quality_service = QualityService(store, await async_settings(), quality_http)
+        app.state.source_http = source_http
+        app.state.quality_service = QualityService(store, initial, quality_http,
+                                                   client_provider=lease_quality_client)
         async def refresh(source_id: int, **kwargs):
-            return await refresh_source(store, source_id, await async_settings(), source_http, **kwargs)
+            cfg = await async_settings()
+            await sync_http_clients(cfg.quality_proxy_url)
+            async with lease_source_client() as client:
+                return await refresh_source(store, source_id, cfg, client, use_proxy_host=True, **kwargs)
         app.state.manager = TaskManager(store, probe=detect if probe is None else probe,
                                         quality=quality, source_refresh=refresh, resolve_quality=resolve_quality)
         await app.state.manager.start()
-        async def clean_quality():
+        async def clean_maintenance():
             try:
-                await db(store.clean_quality, (await async_settings()).quality_retention_days)
+                cfg = await async_settings()
+                await db(store.clean_history, cfg.quality_retention_days, cfg.history_retention_days, cfg.backup_keep_count)
             except Exception:
-                LOG.exception("Local cache cleanup failed")
-        scheduler.add_job(clean_quality, "interval", hours=12, id="clean-quality", replace_existing=True)
+                LOG.exception("Local maintenance cleanup failed")
+        scheduler.add_job(clean_maintenance, "interval", hours=12, id="clean-quality", replace_existing=True)
         scheduler.start(paused=True)
         try:
             for row in await db(store.schedules):
@@ -328,8 +457,25 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
         finally:
             scheduler.shutdown(wait=False)
             await app.state.manager.close()
-            await source_http.aclose()
-            await quality_http.aclose()
+            inflight = list(app.state.quality_service.inflight.values())
+            for task in inflight:
+                task.cancel()
+            if inflight:
+                await asyncio.gather(*inflight, return_exceptions=True)
+            pending = list(retired_gens)
+            if current_gen is not None:
+                current_gen.retired = True
+                pending.append(current_gen)
+                current_gen = None
+            for gen in pending:
+                if not gen.closed:
+                    gen.closed = True
+                    retired_gens.discard(gen)
+                    task = asyncio.create_task(_close_gen(gen))
+                    closing_tasks.add(task)
+                    task.add_done_callback(closing_tasks.discard)
+            if closing_tasks:
+                await asyncio.gather(*list(closing_tasks), return_exceptions=True)
 
     app = FastAPI(title="NodeMaster", version=__version__, lifespan=lifespan)
     app.state.store, app.state.directory, app.state.scheduler = store, directory, scheduler
@@ -383,20 +529,21 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
             raise error(500, "无法读取 node-filters.json，请检查文件格式") from exc
 
     def write_filter_preset(key: str, value: Any) -> None:
-        presets = filter_presets()
-        presets[key] = value
-        temporary = None
-        try:
-            with NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as stream:
-                temporary = Path(stream.name)
-                json.dump(presets, stream, ensure_ascii=False, indent=2, allow_nan=False)
-                stream.write("\n")
-            temporary.replace(directory / "node-filters.json")
-        except OSError as exc:
-            raise error(500, "无法写入 node-filters.json") from exc
-        finally:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
+        with preset_lock:
+            presets = filter_presets()
+            presets[key] = value
+            temporary = None
+            try:
+                with NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as stream:
+                    temporary = Path(stream.name)
+                    json.dump(presets, stream, ensure_ascii=False, indent=2, allow_nan=False)
+                    stream.write("\n")
+                temporary.replace(directory / "node-filters.json")
+            except OSError as exc:
+                raise error(500, "无法写入 node-filters.json") from exc
+            finally:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
 
     async def resolve_quality(host: str) -> str:
         app_settings = await async_settings()
@@ -405,7 +552,8 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
                 return (await resolve_public(host))[0]
         except FakeIPResolution:
             try:
-                return (await resolve_tcp_target(host, 443, app_settings.connect_timeout, {}))[0]
+                kwargs = {"proxy_url": app_settings.quality_proxy_url} if app_settings.quality_proxy_url else {}
+                return (await resolve_tcp_target(host, 443, app_settings.connect_timeout, {}, **kwargs))[0]
             except ValueError as exc:
                 raise NodeInputError(str(exc)) from exc
 
@@ -446,7 +594,10 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
 
     @app.get("/api/summary")
     async def summary():
-        return await db(store.summary)
+        data = await db(store.summary)
+        proxies = getproxies()
+        data["network_status"]["proxy_env"] = any(bool(proxies.get(k)) for k in ("http", "https", "all"))
+        return data
 
     @app.get("/api/nodes")
     async def list_nodes(q: str | None = None, protocol: list[str] | None = Query(default=None), transport: str | None = None,
@@ -454,6 +605,7 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
         status: list[str] | None = Query(default=None), family: int | None = Query(default=None, ge=4, le=6),
         port: int | None = Query(default=None, ge=1, le=65535), source: int | None = Query(default=None, ge=1),
         tag: str | None = None, country: list[str] | None = Query(default=None), ip_type: list[str] | None = Query(default=None),
+        lifecycle: list[str] | None = Query(default=None),
         workspace: Workspace | None = None,
         enabled: bool | None = None, recommended: bool = False,
         min_score: float | None = Query(default=None, ge=0, le=100), max_latency: float | None = Query(default=None, ge=0),
@@ -461,7 +613,7 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
         min_speed: float | None = Query(default=None, ge=0), min_success: float | None = Query(default=None, ge=0, le=100),
         max_jitter: float | None = Query(default=None, ge=0), scope: str | None = None,
         relay_mode: Literal["udp", "echo", "stun", "tcp"] | None = None,
-        region_latency_limits: str | None = Query(default=None, max_length=1000),
+        region_latency_limits: str | None = Query(default=None, max_length=2048),
         per_region_limit: str | None = Query(default=None, max_length=32),
         sort: str = "recent", ascending: bool = False,
         limit: int = Query(default=50, ge=1, le=250), offset: int = Query(default=0, ge=0, le=1_000_000)):
@@ -472,11 +624,6 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
     @app.get("/api/nodes/regions")
     async def node_regions(workspace: Workspace | None = None):
         return await db(store.node_regions, workspace)
-
-    @app.post("/api/nodes/addresses")
-    async def node_addresses(request: Request):
-        body = await get_model(request, NodeSelection)
-        return await db(store.node_addresses, check_filters(body.filters))
 
     @app.get("/api/nodes/filter-preset")
     async def read_filter_preset(workspace: Workspace = "all"):
@@ -498,8 +645,41 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
         body = await get_model(request, RetainBody)
         filters = check_filters(body.filters)
         try:
-            return await db(store.retain_nodes, filters, body.token)
+            return await db(store.retain_nodes, filters, body.token, mode=body.mode)
         except LookupError as exc:
+            raise error(409, str(exc)) from exc
+        except ValueError as exc:
+            raise error(422, str(exc)) from exc
+
+    @app.post("/api/nodes/restore")
+    async def restore_nodes(request: Request):
+        body = await get_model(request, RestoreBody)
+        try:
+            return await db(
+                store.restore_nodes,
+                workspace=body.workspace,
+                source_id=body.source_id,
+                ids=body.ids,
+                include_quarantined=body.include_quarantined,
+            )
+        except LookupError as exc:
+            raise error(404, str(exc)) from exc
+        except ValueError as exc:
+            raise error(422, str(exc)) from exc
+
+    @app.post("/api/nodes/purge")
+    async def purge_nodes(request: Request):
+        body = await get_model(request, PurgeBody)
+        if not body.confirm:
+            raise error(422, "彻底清除已移出节点需要显式确认（confirm=true）")
+        try:
+            return await db(
+                store.purge_deleted_nodes,
+                workspace=body.workspace,
+                ids=body.ids,
+                clear_eliminated=body.clear_eliminated,
+            )
+        except RuntimeError as exc:
             raise error(409, str(exc)) from exc
         except ValueError as exc:
             raise error(422, str(exc)) from exc
@@ -600,16 +780,12 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
             raise error(404, "计划不存在")
         return {"task_id": await app.state.manager.enqueue(row["kind"], row["options"])}
 
-    @app.post("/api/ip-quality/{address}")
-    async def check_ip_quality(address: str, force: bool = False):
-        return await lookup_quality(address, force=force, manual=True)
-
     async def lookup_quality(address: str, *, force: bool, turn_type: bool = False, manual: bool = False):
         try:
             parsed = ipaddress.ip_address(address)
         except ValueError as exc:
             raise error(422, "IP 地址无效") from exc
-        if not parsed.is_global:
+        if not public_address(address):
             return {"status": "non_public_ip", "calls": 0, "history": []}
         result = await quality(parsed.compressed, force=force, turn_type=turn_type, manual=manual)
         return {**result, "history": await db(store.quality, parsed.compressed)}
@@ -664,9 +840,12 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
     async def offline_geo_update():
         geo_dir = directory / "geo"
         service = getattr(app.state, "quality_service", None)
+        cfg = await async_settings()
         try:
+            await db(store.close_offline_geo)
+            kwargs = {"proxy_url": cfg.quality_proxy_url} if cfg.quality_proxy_url else {}
             result = await asyncio.to_thread(update_databases, geo_dir,
-                database=service.offline_geo if service is not None else None)
+                database=service.offline_geo if service is not None else None, **kwargs)
         except (OSError, ValueError, RuntimeError, httpx.HTTPError) as exc:
             raise error(502, "离线库下载失败，请检查网络或代理设置") from exc
         if not result.get("updated"):
@@ -731,7 +910,7 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
                     max_latency: float | None = Query(default=None, ge=0),
                     min_speed: float | None = Query(default=None, ge=0),
                     per_region_limit: str | None = Query(default=None, max_length=32),
-                    region_latency_limits: str | None = Query(default=None, max_length=1000),
+                    region_latency_limits: str | None = Query(default=None, max_length=2048),
                     relay_mode: Literal["udp", "echo", "stun", "tcp"] | None = None,
                     limit: int | None = Query(default=None, ge=1, le=500),
                     offset: int = Query(default=0, ge=0, le=1_000_000)):
@@ -806,12 +985,15 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
 
     @app.post("/api/exit-ip")
     async def exit_ip(request: Request):
-        length = request.headers.get("content-length", "0")
-        if not length.isdigit() or int(length) > 3072:
+        length = request.headers.get("content-length")
+        if length is not None and (not length.isdigit() or int(length) > 3072):
+            raise error(413, "请求过大")
+        raw = await request.body()
+        if len(raw) > 3072:
             raise error(413, "请求过大")
         try:
-            payload = await request.json()
-        except ValueError as exc:
+            payload = json.loads(raw)
+        except (ValueError, UnicodeError) as exc:
             raise error(422, "请求体格式无效") from exc
         if not isinstance(payload, dict) or payload.keys() - {"kind", "proxy_url", "test_url"}:
             raise error(422, "出口查询参数无效")
@@ -850,19 +1032,6 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
             return {"kind": kind, "ip": ip.compressed, "family": ip.version, "latency_ms": round((monotonic() - start) * 1000, 2)}
         except (ValueError, NodeInputError, httpx.HTTPError, TimeoutError, OSError) as exc:
             raise error(502, "出口查询失败，请检查网络或代理设置") from exc
-
-    @app.get("/api/tasks/{ident}/events")
-    async def task_events(ident: int, after: int = Query(default=0, ge=0), limit: int = Query(default=100, ge=1, le=500)):
-        if not await db(store.task, ident):
-            raise error(404, "任务不存在")
-        def read_events():
-            with store.connect() as connection:
-                rows = connection.execute("SELECT * FROM task_events WHERE task_id=? AND id>? ORDER BY id LIMIT ?",
-                                          (ident, after, limit))
-                return [dict(row) | {"data": json.loads(row["data"])} for row in rows]
-        return {"events": await asyncio.to_thread(read_events)}
-
-
 
     @app.post("/api/export")
     async def export_nodes(request: Request):
@@ -913,8 +1082,8 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
                                  suffix=body.suffix, preferred_endpoint=preferred, addresses_only=body.addresses_only)
         except NodeInputError as exc:
             raise error(422, str(exc)) from exc
-        media = {"json": "application/json", "yaml": "application/yaml", "csv": "text/csv", "txt": "text/plain", "clash": "application/yaml", "template": "text/plain"}[body.format]
-        suffix = {"clash": "yaml", "template": "txt"}.get(body.format, body.format)
+        media = {"json": "application/json", "yaml": "application/yaml", "csv": "text/csv", "txt": "text/plain", "template": "text/plain"}[body.format]
+        suffix = {"template": "txt"}.get(body.format, body.format)
         name = f'nodemaster-{datetime.now(UTC):%Y%m%dT%H%M%SZ}.{suffix}'
         return Response(text, media_type=f"{media}; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
@@ -984,7 +1153,11 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
     @app.patch("/api/sources/{ident}")
     async def update_source(ident: int, request: Request):
         body = await get_model(request, SourceUpdate)
-        if not await db(store.source_update, ident, body.model_dump(exclude_none=True)):
+        try:
+            updated = await db(store.source_update, ident, body.model_dump(exclude_none=True))
+        except ValueError as exc:
+            raise error(422, str(exc)) from exc
+        if not updated:
             raise error(404, "来源不存在")
         return next(row for row in await db(store.list_sources) if row["id"] == ident)
 
@@ -995,13 +1168,23 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
         return {"deleted": True}
 
     @app.post("/api/sources/{ident}/refresh")
-    async def source_refresh(ident: int):
+    async def source_refresh(ident: int, restore_deleted: bool = False):
         item = await db(store.get_source, ident)
         if not item:
             raise error(404, "来源不存在")
         if not item["enabled"]:
             raise error(409, "请先启用此来源")
-        return {"task_id": await app.state.manager.enqueue("refresh", {"source_ids": [ident]})}
+        opts: dict[str, Any] = {"source_ids": [ident]}
+        if restore_deleted:
+            opts["restore_deleted"] = True
+        return {"task_id": await app.state.manager.enqueue("refresh", opts)}
+
+    @app.post("/api/sources/{ident}/reset-eliminated")
+    async def source_reset_eliminated(ident: int):
+        try:
+            return await db(store.reset_source_eliminated, ident)
+        except LookupError as exc:
+            raise error(404, str(exc)) from exc
 
     @app.get("/api/tasks")
     async def list_tasks(summary: bool = False):
@@ -1041,9 +1224,14 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
             raise error(409, "任务不存在或已结束")
         return {"cancelled": True}
 
-    @app.get("/api/history/changes")
-    async def history_changes(days: int = Query(default=7, ge=1, le=365)):
-        return await db(store.changes, days)
+    @app.get("/api/maintenance/status")
+    async def maintenance_status():
+        return await db(store.maintenance_status)
+
+    @app.post("/api/maintenance/cleanup")
+    async def maintenance_cleanup():
+        cfg = await async_settings()
+        return await db(store.clean_history, cfg.quality_retention_days, cfg.history_retention_days, cfg.backup_keep_count)
 
     @app.get("/api/settings")
     async def read_settings():
@@ -1073,6 +1261,7 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
         except ValidationError as exc:
             raise error(422, "检测设置超出有效范围") from exc
         await db(store.set_settings, {"app": value.model_dump()}, secrets)
+        await sync_http_clients(value.quality_proxy_url)
         return await read_settings()
 
 

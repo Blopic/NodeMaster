@@ -6,7 +6,13 @@ from nodemaster.config import Settings
 
 def test_download_and_latency_settings_have_safe_defaults_and_bounds():
     settings = Settings()
-    assert settings.latency_metric == 'tcp'
+    assert settings.latency_metric == 'ttfb'
+    assert settings.cdn_direct_probe is True
+    assert settings.relay_mode == 'tcp'
+    assert settings.relay_tcp_host == '1.1.1.1'
+    assert settings.quality_timeout == 10
+    assert settings.backup_keep_count == 3
+    assert settings.history_retention_days == 30
     assert settings.download_bytes == 262144
     assert settings.download_duration == 2.5
     assert settings.download_concurrency == 3

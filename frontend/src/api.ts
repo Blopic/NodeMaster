@@ -1,7 +1,7 @@
 export type DetectionLevel = 'quick' | 'standard' | 'full'
 export type TaskKind = 'detect' | 'refresh' | 'quality' | 'workflow' | 'watch'
 export type DetectionGroup = 'all' | 'cdn' | 'turn' | 'turn_server' | 'turn_relay'
-export type NodeWorkspace = 'cdn' | 'turn' | 'other' | 'all'
+export type NodeWorkspace = 'cdn' | 'turn' | 'all'
 export type DataFormat = 'auto' | 'txt' | 'csv' | 'json' | 'yaml' | 'cidr'
 export type Filters = Record<string, string | number | boolean | string[]>
 export type RecommendationWeights = Record<'stability' | 'speed' | 'latency' | 'quality', number>
@@ -91,7 +91,7 @@ export interface Source {
   remote: boolean | number
   refreshed: string | null
   status: string | null
-  report: { added?: number; duplicates?: number; missing?: number; truncated?: number; message?: string; reason?: string; http_status?: number; unchanged?: boolean; eliminated?: number } | null
+  report: { added?: number; duplicates?: number; restored?: number; excluded?: number; missing?: number; truncated?: number; message?: string; reason?: string; http_status?: number; unchanged?: boolean; eliminated?: number } | null
   node_count: number
 }
 
@@ -142,6 +142,10 @@ export interface NetworkNode extends Metrics {
   database_location: Location | null
   alternate_location?: Location | null
   ip_type: string
+  lifecycle?: 'active' | 'cooldown' | 'quarantined'
+  fail_streak?: number
+  cooldown_until?: string | null
+  has_auth?: boolean
   relay_mode?: RelayMode | null
   relay_error?: string | null
   relay_capabilities?: Partial<Record<'udp' | 'tcp', RelayCapability>>
@@ -183,10 +187,34 @@ export interface NodeDetail extends NetworkNode {
   quality_history: QualityCheck[]
 }
 
+export interface NetworkStatus {
+  proxy_env: boolean
+  quality_proxy_configured: boolean
+  cdn_direct_probe: boolean
+  latency_metric: 'tcp' | 'ttfb'
+  suspected_tun_count: number
+}
+
+export interface MaintenanceStatus {
+  db_bytes: number
+  backup_count: number
+  backup_bytes: number
+  backup_keep_count: number
+  history_retention_days: number
+  quality_retention_days: number
+  deleted_total?: number
+  deleted_cdn?: number
+  deleted_turn?: number
+  eliminated_count?: number
+  cooldown_count?: number
+  quarantined_count?: number
+}
+
 export interface Summary {
   groups: { protocol: string; status: string | null; count: number; latency: number | null; high_quality: number; tested: string | null }[]
   tasks: { state: string; count: number }[]
   high_ip_quality: number
+  network_status?: NetworkStatus
 }
 
 const states: Record<string, string> = {
@@ -196,7 +224,7 @@ const states: Record<string, string> = {
   non_public_ip: '非公网 IP', not_configured: '未配置',
 }
 
-export const protocols = ['cdn', 'turn', 'turns', 'stun', 'ss', 'vmess', 'vless', 'trojan', 'socks5', 'http', 'https']
+export const protocols = ['cdn', 'turn', 'turns', 'stun']
 export const ipTypes: Record<string, string> = { residential: '家宽', business: '商宽', education: '教育网', hosting: '数据中心 / CDN',
   mobile: '移动网络', isp: '运营商（用途未细分）', government: '政府机构', unknown: '未知' }
 export const ipTypeLabel = (value?: string) => ipTypes[value ?? 'unknown'] ?? ipTypes.unknown
@@ -305,7 +333,8 @@ export function distinctAlternateLocation(primary?: Location | null, alternate?:
   return primary && withoutColo(primary) === withoutColo(alternate) ? null : alternate
 }
 const diagnosticLabels: Record<string, string> = {
-  timeout: '连接或响应超时', dns_failed: '域名解析失败', tls_certificate: '证书校验失败', tls_failed: 'TLS 握手失败',
+  timeout: '连接或响应超时', tcp_timeout: 'TCP 建连超时', tls_timeout: 'TLS 握手超时', http_timeout: 'HTTP 响应超时',
+  dns_failed: '域名解析失败', tls_certificate: '证书校验失败', tls_failed: 'TLS 握手失败',
   timeout_cooldown: '服务连续超时，已暂时冷却',
   authentication: '认证失败', echo_unconfigured: '未配置 UDP 回显端点', echo_family_mismatch: '回显与中继的 IP 版本不同',
   protocol_error: '协议响应无效', network_error: '网络连接失败', http_status: 'HTTP 状态异常',
@@ -338,6 +367,7 @@ const diagnosticLabels: Record<string, string> = {
   tcp_relay_probe_timeout: '等待 TCP 中继目标响应超时',
   tcp_relay_probe_invalid: 'TCP 中继目标未返回有效响应',
   tcp_relay_peer_tls_certificate: 'TCP 中继目标的 TLS 证书校验失败',
+  proxy_error: '代理连接失败或被拒绝',
   proxy_config_invalid: '代理地址配置无效',
   proxy_connect_failed: '无法连接本机代理',
   proxy_connect_rejected: '代理拒绝建立到目标的连接',
@@ -369,6 +399,24 @@ export const errorMessage = (value: unknown) => value instanceof Error ? value.m
 export const dateLabel = (value?: string | null) => value ? new Date(value).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) : '—'
 export const metric = (value?: number | null, unit = '') => value == null ? '—' : String(Number(value.toFixed(1))) + unit
 
+export const formatBytes = (bytes?: number | null) => {
+  if (bytes == null || !Number.isFinite(bytes)) return '—'
+  if (bytes >= 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(2) + ' MB'
+  if (bytes >= 1024) return (bytes / 1024).toFixed(1) + ' KB'
+  return bytes + ' B'
+}
+
+export function networkWarningMessage(status?: NetworkStatus | null): string {
+  if (!status) return ''
+  if (status.suspected_tun_count > 0) {
+    return `检测到 ${status.suspected_tun_count} 个已通过的 CDN 节点疑似经过代理 / TUN 透明接管（本地 TCP 建连 < 3 ms 而 TLS 握手 > 50 ms）：TCP 延迟与 Cloudflare Anycast 实测机房（如全员漂移到代理所在地区）会失真。建议保持 TTFB 延迟口径，并在优选本地直连 CDN IP 时关闭 TUN 或配置 Clash Verge 覆写分流。`
+  }
+  if (status.latency_metric === 'tcp' && status.proxy_env) {
+    return '检测到当前进程存在代理环境变量且延迟口径为 TCP：在本地代理 / TUN 环境下 TCP 建连耗时可能仅反映到代理的回环延迟，建议前往「设置 → 任务与限制」切换为 HTTP 首字节延迟（TTFB）。'
+  }
+  return ''
+}
+
 export function endpoint(host: string, port: number) {
   return (host.includes(':') ? '[' + host + ']' : host) + ':' + port
 }
@@ -381,8 +429,19 @@ export function copyableAddress(node: Pick<NetworkNode, 'host' | 'port' | 'proto
 }
 
 export function sourceFileLinks(content: string) {
-  const lines = content.split(/\r?\n/).map(line => line.trim()).filter(line => line && !line.startsWith('#'))
-  return lines.length > 0 && lines.every(line => /^https\\?:\/\/[^\s]+\.(?:txt|csv|json|ya?ml|conf)(?:\?[^\s#]*)?\\?$/i.test(line))
+  const lines = content
+    .split(/\r?\n/)
+    .map(raw => {
+      const t = raw.trim()
+      return /^<.*>$/.test(t) || /^`.*`$/.test(t) ? t.slice(1, -1).trim() : t
+    })
+    .filter(line => line && !line.startsWith('#'))
+  return lines.length > 0 && lines.every(line =>
+    /^https\\?:\/\/[^\s]+\.(?:txt|csv|json|ya?ml|conf|list|ips|cidr)(?:\?[^\s#]*)?\\?$/i.test(line)
+    || /^https\\?:\/\/(?:raw\.githubusercontent\.com|raw\.github\.com)\/[^/\s]+\/[^/\s]+\/[^\s#]+\\?$/i.test(line)
+    || /^https\\?:\/\/gist\.githubusercontent\.com\/[^/\s]+\/[^/\s]+\/raw(?:\/[^\s#]*)?\\?$/i.test(line)
+    || /^https\\?:\/\/(?:www\.)?github\.com\/[^/\s]+\/[^/\s]+\/(?:blob|raw)\/[^\s#]+\\?$/i.test(line)
+  )
 }
 
 async function response(path: string, options?: RequestInit) {

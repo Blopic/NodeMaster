@@ -97,7 +97,7 @@ class OfflineGeoDatabase:
                 reader.close()
             return True, metadata, None
         except Exception as exc:
-            if reader is not None and not open_reader:
+            if reader is not None and getattr(self, attr, None) is not reader:
                 try:
                     reader.close()
                 except Exception:
@@ -255,7 +255,8 @@ def _download_validated(url: str, target: Path, client: httpx.Client, expected_k
 
 
 def update_databases(directory: str | os.PathLike[str], *, month: str | None = None,
-                     client: httpx.Client | None = None, database: OfflineGeoDatabase | None = None) -> dict[str, Any]:
+                     client: httpx.Client | None = None, database: OfflineGeoDatabase | None = None,
+                     proxy_url: str = "") -> dict[str, Any]:
     """Update DB-IP Lite files while retaining valid prior files on failure."""
     candidates = _month_candidates(month)
     db = database or OfflineGeoDatabase(directory)
@@ -264,7 +265,9 @@ def update_databases(directory: str | os.PathLike[str], *, month: str | None = N
     db.close()
     db.directory.mkdir(parents=True, exist_ok=True)
     own = client is None
-    client = client or httpx.Client(timeout=30, follow_redirects=False, trust_env=True)
+    if own:
+        client = (httpx.Client(timeout=30, follow_redirects=False, trust_env=False, proxy=proxy_url)
+                  if proxy_url else httpx.Client(timeout=30, follow_redirects=False, trust_env=True))
     result: dict[str, Any] = {"updated": {}, "errors": {}}
     try:
         specs = (("country", COUNTRY_FILENAME, COUNTRY_URL, SOURCE_URL),

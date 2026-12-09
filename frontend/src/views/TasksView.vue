@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import ExportDialog from '../components/ExportDialog.vue'
-import { dateLabel, detectionGroups, detectionLevels, diagnosticLabel, endpoint, isActive, locationLabel, metric, protocolLabel,
+import { dateLabel, detectionGroups, detectionLevelLabel, detectionLevels, diagnosticLabel, endpoint, isActive, locationLabel, metric, protocolLabel,
   qualityProviderLabel, request, send, stateLabel, taskKinds, tcpStepLabel,
   type DetectionGroup, type DetectionLevel, type Location, type Task, type TaskEvent, type TaskKind } from '../api'
 
@@ -28,7 +28,15 @@ const visibleResults = computed(() => results.value.slice((resultsPage.value - 1
 const relayPassed = computed(() => detail.value?.state === 'completed' ? detail.value.report?.results?.filter(row =>
   row.level === 'full' && row.status === 'passed' && (row.protocol === 'turn' || row.protocol === 'turns')).length ?? 0 : 0)
 const number = (value: unknown) => typeof value === 'number' ? value : null
-const phase = (row: Record<string, unknown>) => detectionLevels[row.level as DetectionLevel] ?? 'HTTP 测速'
+const phase = (row: Record<string, unknown>) => detectionLevelLabel(typeof row.level === 'string' ? row.level : null, row.relay_mode)
+const warningSummary = computed(() => {
+  const counts = new Map<string, number>()
+  for (const w of detail.value?.report?.quality_summary?.warnings ?? []) {
+    const label = (w.provider ? qualityProviderLabel(w.provider) + ' · ' : '') + diagnosticLabel(w.status)
+    counts.set(label, (counts.get(label) ?? 0) + 1)
+  }
+  return Array.from(counts, ([label, count]) => ({ label, count })).sort((a, b) => b.count - a.count)
+})
 const events: Record<string, string> = { progress: '进度', queued: '进入队列', started: '开始', diagnostic: '检测诊断', failed: '失败',
   cancelled: '已取消', finished: '结束', source_refresh: '来源刷新', quality: 'IP 质量', node_error: '节点错误',
   stage: '进入下一阶段', selection_limit: '已达到本轮处理上限', tcp_target: 'TCP 实际目标',
@@ -121,7 +129,8 @@ async function mutate(work: () => Promise<void>) {
 }
 function start() { return mutate(async () => {
   const kind = form.kind
-  const task = await send<{ task_id: number }>('/api/tasks', { ...form, fast: kind === 'detect' && form.fast })
+  const onlyExpired = kind === 'quality' || kind === 'workflow' ? form.only_expired : true
+  const task = await send<{ task_id: number }>('/api/tasks', { ...form, fast: kind === 'detect' && form.fast, only_expired: onlyExpired })
   if (kind === 'detect' || kind === 'workflow') emit('focusTask', task.task_id)
   else select(task.task_id)
 }) }
@@ -137,6 +146,9 @@ watch(detail, entry => {
     document.getElementById('task-detail')?.scrollIntoView({ block: 'start' })
   }
 }, { flush: 'post' })
+watch(() => form.kind, kind => {
+  if (kind === 'quality' && form.group === 'turn_server') form.group = 'turn'
+})
 onMounted(() => { void poll(); timer = window.setInterval(poll, 1500) })
 onUnmounted(() => window.clearInterval(timer))
 </script>
@@ -151,7 +163,7 @@ onUnmounted(() => window.clearInterval(timer))
       <template v-if="form.kind === 'detect' || form.kind === 'workflow'">
         <label class="field">检测范围<select v-model="form.group"><option v-for="(label, key) in detectionGroups" :key="key" :value="key">{{ label }}</option></select></label>
         <label v-if="form.group === 'all' || form.group === 'turn'" class="field">TURN 检测等级<select v-model="form.level"><option v-for="(label, key) in detectionLevels" :key="key" :value="key">{{ label }}</option></select></label>
-        <label v-if="form.kind === 'detect'" class="field">测速方式<select v-model="form.fast"><option :value="true">快速测速（单次采样）</option><option :value="false">按设置测速</option></select></label>
+        <label v-if="form.kind === 'detect'" class="field">测速方式<select v-model="form.fast"><option :value="true">快速测速（单次采样、不重试、上限 64 KiB，沿用超时设置）</option><option :value="false">按设置测速</option></select></label>
       </template>
       <label v-if="form.kind === 'quality'" class="field">IP 质量查询范围<select v-model="form.group">
         <option value="all">全部工作区</option><option value="cdn">CDN</option><option value="turn">TURN / STUN</option><option value="turn_relay">TURN / TURNS 中继</option>
@@ -166,7 +178,12 @@ onUnmounted(() => window.clearInterval(timer))
     <p>{{ detail.done }} / {{ detail.total }} 项已处理 · {{ detail.succeeded }} 项成功 · {{ detail.failed }} 项失败</p>
     <template v-if="detail.report?.quality_summary">
       <p>IP 质量：共处理 {{ detail.report.quality_summary.processed }} 个地址，成功更新地区 {{ detail.report.quality_summary.updated }} 个，使用本地缓存 {{ detail.report.quality_summary.cached }} 个，发起查询 {{ detail.report.quality_summary.calls }} 次。</p>
-      <ul v-if="detail.report.quality_summary.warnings.length" class="plain-list error-text" role="status"><li v-for="(warning, index) in detail.report.quality_summary.warnings" :key="index">{{ warning.ip ?? warning.host }} · {{ warning.provider ? qualityProviderLabel(warning.provider) + ' · ' : '' }}{{ diagnosticLabel(warning.status) }}</li></ul>
+      <template v-if="detail.report.quality_summary.warnings.length">
+        <p class="error-text" role="status">异常汇总（共 {{ detail.report.quality_summary.warnings.length }} 条）：{{ warningSummary.map(item => item.label + ' × ' + item.count).join('；') }}</p>
+        <details><summary>展开异常明细（最多显示前 50 条）</summary>
+          <ul class="plain-list error-text"><li v-for="(warning, index) in detail.report.quality_summary.warnings.slice(0, 50)" :key="index">{{ warning.ip ?? warning.host }} · {{ warning.provider ? qualityProviderLabel(warning.provider) + ' · ' : '' }}{{ diagnosticLabel(warning.status) }}</li></ul>
+        </details>
+      </template>
     </template>
     <div v-if="relayPassed" class="toolbar">
       <button type="button" class="button" @click="delivery = 'copy'">复制通过的中继</button>

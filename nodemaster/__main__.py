@@ -115,11 +115,24 @@ async def serve(directory: Path, signal: Path) -> None:
             await watcher
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="NodeMaster 本机应用")
-    parser.add_argument("--stop", action="store_true", help="停止同一数据目录中正在运行的实例")
-    args = parser.parse_args()
+def main(argv: list[str] | None = None) -> int:
+    import sys
+    from .cli import CLI_COMMANDS, run_cli
+
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
     load_dotenv(ROOT / ".env", override=False)
+    if raw_argv and (
+        raw_argv[0] in CLI_COMMANDS
+        or raw_argv[0] in {"--base-url", "--http-timeout"}
+        or raw_argv[0].startswith(("--base-url=", "--http-timeout="))
+    ):
+        return run_cli(raw_argv)
+
+    parser = argparse.ArgumentParser(
+        description="NodeMaster 本机应用（无参数启动 Web 服务；支持子命令：status / sources / run / task / recommend / export / import / maintain）"
+    )
+    parser.add_argument("--stop", action="store_true", help="停止同一数据目录中正在运行的实例")
+    args = parser.parse_args(raw_argv)
     directory = (ROOT / os.environ.get("NODEMASTER_DATA_DIR", "runtime")).resolve()
     if args.stop:
         return stop(directory)

@@ -62,7 +62,7 @@ async def test_cdn_uses_candidate_tls_sni_host_and_path(tmp_path):
     assert result["status"] == "passed" and result["success_rate"] == 100
     sample = result["data"]["samples"][0]
     assert sample["tcp_ms"] >= 0 and sample["tls_ms"] >= 0 and sample["ttfb_ms"] >= 0
-    assert sample["latency_ms"] == sample["tcp_ms"]
+    assert sample["latency_ms"] == sample["ttfb_ms"]
     assert sample["download_bytes"] == 8
 
 
@@ -301,7 +301,7 @@ async def test_turn_bind_allocate_full_and_missing_echo():
     transport, fixture = await loop.create_datagram_endpoint(lambda: TurnFixture(peer), local_addr=("127.0.0.1", 0))
     port = transport.get_extra_info("sockname")[1]
     node = parse_one(f"turn://tester:fixture-password@127.0.0.1:{port}")
-    settings = Settings(attempts=1, retries=0, relay_host=peer[0], relay_port=peer[1])
+    settings = Settings(attempts=1, retries=0, relay_mode="echo", relay_host=peer[0], relay_port=peer[1])
     try:
         quick = await detect(node, settings, "quick")
         assert quick["status"] == "passed" and "ALLOCATE" not in fixture.operations
@@ -327,7 +327,7 @@ async def test_turn_silent_peer_returns_echo_timeout_without_transport_retries()
     transport, fixture = await loop.create_datagram_endpoint(lambda: TurnFixture(peer), local_addr=("127.0.0.1", 0))
     try:
         node = parse_one(f"turn://tester:fixture-password@127.0.0.1:{transport.get_extra_info('sockname')[1]}")
-        settings = Settings(attempts=2, retries=1, request_timeout=2, relay_echo_timeout=0.1,
+        settings = Settings(attempts=2, retries=1, request_timeout=2, relay_mode="echo", relay_echo_timeout=0.1,
                             relay_host=peer[0], relay_port=peer[1])
         result = await asyncio.wait_for(detect(node, settings, "full"), 1.8)
         assert (await check_udp_echo(*peer, 0.1))["status"] == "echo_timeout"
@@ -355,7 +355,7 @@ async def test_concurrent_turn_relay_batch_recovers_udp_echo(tmp_path):
             fixtures.append((transport, fixture))
         store = Store(tmp_path)
         store.initialize()
-        settings = Settings(attempts=1, retries=0, turn_concurrency=len(deliveries), relay_echo_timeout=0.6,
+        settings = Settings(attempts=1, retries=0, turn_concurrency=len(deliveries), relay_mode="echo", relay_echo_timeout=0.6,
                             relay_host=peer[0], relay_port=peer[1])
         store.set_settings({"app": settings.model_dump()})
         nodes = [parse_one(f"turn://tester:fixture-password@127.0.0.1:{transport.get_extra_info('sockname')[1]}")

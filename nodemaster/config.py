@@ -1,5 +1,6 @@
 from ipaddress import ip_address
 from typing import Literal
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -48,13 +49,14 @@ class Settings(BaseModel):
     cdn_path: str = Field("/__down?bytes=262144", max_length=1500)
     download_bytes: int = Field(262144, ge=1, le=10_485_760)
     download_duration: float = Field(2.5, ge=0.5, le=15)
-    latency_metric: Literal["tcp", "ttfb"] = "tcp"
+    latency_metric: Literal["tcp", "ttfb"] = "ttfb"
+    cdn_direct_probe: bool = True
     two_stage_speedtest: bool = True
-    relay_mode: Literal["echo", "stun", "tcp"] = "echo"
+    relay_mode: Literal["echo", "stun", "tcp"] = "tcp"
     relay_host: str = ""
     relay_port: int = Field(9000, ge=1, le=65535)
     relay_echo_timeout: float = Field(1.5, ge=0.05, le=15)
-    relay_tcp_host: str = "cp.cloudflare.com"
+    relay_tcp_host: str = "1.1.1.1"
     relay_tcp_port: int = Field(80, ge=1, le=65535)
     relay_tcp_probe: Literal["auto", "http", "tls", "http_ip"] = "auto"
     relay_tcp_path: str = Field("/", max_length=1500)
@@ -66,13 +68,21 @@ class Settings(BaseModel):
     change_ms: float = Field(20, ge=1, le=2000)
     change_score: float = Field(10, ge=1, le=100)
     top_n: int = Field(20, ge=1, le=500)
-    update_policy: Literal["keep", "latest", "successful", "threshold", "top", "mark", "archive_stale"] = "top"
+    update_policy: Literal["keep", "latest", "successful", "threshold", "top", "archive_stale"] = "top"
     min_recommend_score: float = Field(60, ge=0, le=100)
     stale_days: int = Field(30, ge=1, le=3650)
+    fail_cooldown_threshold: int = Field(3, ge=1, le=20)
+    fail_quarantine_threshold: int = Field(6, ge=2, le=50)
+    cooldown_base_hours: float = Field(12, ge=0.5, le=168)
     quality_cache_hours: int = Field(24, ge=1, le=8760)
     location_priority: Literal["edge_first", "database_first"] = "edge_first"
     quality_retention_days: int = Field(90, ge=1, le=3650)
+    quality_timeout: float = Field(10, ge=0.05, le=60)
+    source_timeout: float = Field(15, ge=0.05, le=60)
+    quality_proxy_url: str = Field("", max_length=1024)
     quality_interval_seconds: float = Field(1.5, ge=1, le=60)
+    backup_keep_count: int = Field(3, ge=1, le=50)
+    history_retention_days: int = Field(30, ge=1, le=3650)
     quality_ipapi_enabled: bool = False
     quality_ipwhois_enabled: bool = False
     quality_dbip_enabled: bool = True
@@ -87,6 +97,23 @@ class Settings(BaseModel):
     @classmethod
     def validate_dns_name(cls, value: str) -> str:
         return clean_host(value) if value else value
+
+    @field_validator("quality_proxy_url")
+    @classmethod
+    def validate_quality_proxy(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            return ""
+        part = urlsplit(value)
+        try:
+            port = part.port
+        except ValueError as exc:
+            raise ValueError("代理端口无效") from exc
+        if (part.scheme not in {"http", "https", "socks5", "socks5h"}
+                or not part.hostname or port not in range(1, 65536)
+                or part.path not in {"", "/"} or part.query or part.fragment):
+            raise ValueError("代理地址需为有效的 HTTP、HTTPS 或 SOCKS5 地址（含端口）")
+        return value
 
     @field_validator("cdn_domain")
     @classmethod
@@ -121,4 +148,6 @@ class Settings(BaseModel):
             else:
                 if ip.is_multicast or ip.is_unspecified or ip.is_link_local:
                     raise ValueError("中继验证端点需要可路由的单播地址")
+        if self.fail_quarantine_threshold < self.fail_cooldown_threshold:
+            raise ValueError("软隔离连续失败阈值不能低于冷却阈值")
         return self

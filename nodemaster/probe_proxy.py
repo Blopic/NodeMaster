@@ -49,7 +49,9 @@ def parse_proxy(value: str, schemes: set[str], default_port: int):
         raise ProbeProxyError("proxy_config_invalid") from None
 
 
-async def open_probe_stream(host: str, port: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+async def open_probe_stream(host: str, port: int, *, force_direct: bool = False) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    if force_direct:
+        return await asyncio.open_connection(host, port, happy_eyeballs_delay=0.25)
     proxies = getproxies_environment()
     value = http_proxy(proxies)
     if not value or direct_probe(host, port, proxies):
@@ -173,10 +175,13 @@ class SocksUdpRelay(asyncio.DatagramProtocol):
 
 async def open_udp_probe(
     factory: Callable[[], asyncio.DatagramProtocol], peer: tuple[str, int], family: int = socket.AF_UNSPEC,
+    *, force_direct: bool = False,
 ) -> tuple[asyncio.DatagramTransport, asyncio.DatagramProtocol]:
+    loop = asyncio.get_running_loop()
+    if force_direct:
+        return await loop.create_datagram_endpoint(factory, remote_addr=peer, family=family)
     proxies = getproxies_environment()
     value = proxies.get("nodemaster_udp")
-    loop = asyncio.get_running_loop()
     if direct_probe(*peer, proxies) or (not value and not http_proxy(proxies)):
         return await loop.create_datagram_endpoint(factory, remote_addr=peer, family=family)
     if not value:

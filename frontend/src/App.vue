@@ -19,7 +19,7 @@ const nav = [
   { id: 'settings', label: '设置', icon: Settings, text: '配置检测目标、评分权重、查询服务和代理出口。' },
 ] as const
 type Page = typeof nav[number]['id']
-const nodeHashes: Record<NodeWorkspace, string> = { cdn: '#nodes', turn: '#nodes-turn', other: '#nodes-other', all: '#nodes-all' }
+const nodeHashes: Record<NodeWorkspace, string> = { cdn: '#nodes', turn: '#nodes-turn', all: '#nodes-all' }
 const workspaceFromHash = () => (Object.keys(nodeHashes) as NodeWorkspace[]).find(key => nodeHashes[key] === location.hash)
 const taskFromHash = () => {
   const match = /^#tasks\/([1-9]\d*)$/.exec(location.hash)
@@ -97,11 +97,11 @@ function clearTaskFocus() {
 }
 function openImport(links = false) { importLinks.value = links; showImport.value = true }
 function sourcesImported(id: number) { showImport.value = false; showTask(id) }
-function imported(report: { added: number; duplicates: number; restored: number; truncated?: number; task_id?: number }) {
+function imported(report: { added: number; duplicates: number; restored: number; truncated?: number; task_id?: number; targetWorkspace?: NodeWorkspace }) {
   showImport.value = false
   banner.value = '导入完成：新增 ' + report.added + '，重复 ' + report.duplicates + '，恢复 ' + report.restored +
     (report.truncated ? '。超出上限 ' + report.truncated + ' 条' : '') + '。' + (report.task_id ? ' 已加入检测队列。' : '')
-  selectWorkspace(page.value === 'nodes' ? nodeWorkspace.value : 'cdn')
+  selectWorkspace(report.targetWorkspace ?? (page.value === 'nodes' ? nodeWorkspace.value : 'cdn'))
 }
 async function health() {
   try {

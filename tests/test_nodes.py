@@ -18,12 +18,12 @@ def test_turn_identity_and_ipv6():
     assert parse_one("stun:stun.example.org").port == 3478
 
 
-@pytest.mark.parametrize("fmt", ["txt", "csv", "json", "yaml", "clash"])
+@pytest.mark.parametrize("fmt", ["txt", "csv", "json", "yaml"])
 def test_formats_roundtrip_with_credentials(fmt):
-    node = parse_one({"name": "测试", "type": "ss", "server": "example.org", "port": 443,
-                      "cipher": "aes-256-gcm", "password": "delicate", "udp": True})
+    node = parse_one({"name": "测试", "protocol": "turn", "host": "example.org", "port": 3478,
+                      "transport": "tcp", "username": "alice", "password": "delicate"})
     data = render_export([node], fmt, sensitive=True)
-    parsed, errors = parse_payload(data, "yaml" if fmt == "clash" else fmt, "nodes")
+    parsed, errors = parse_payload(data, fmt, "nodes")
     assert errors == []
     assert len(parsed) == 1
     assert parsed[0].identity() == node.identity()

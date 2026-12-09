@@ -65,7 +65,7 @@ async def test_quality_provider_cools_down_after_three_consecutive_timeouts(tmp_
     store = Store(tmp_path)
     store.initialize()
     store.set_settings({}, {"ipinfo_key": "fixture-key"})
-    settings = Settings(request_timeout=0.05, quality_dbip_enabled=False,
+    settings = Settings(request_timeout=0.05, quality_timeout=0.05, quality_dbip_enabled=False,
                         quality_location_fallback=False, quality_interval_seconds=1)
 
     async def handler(_request):
@@ -157,10 +157,10 @@ def test_retain_nodes_uses_one_snapshot_and_backs_up_before_write_lock(tmp_path,
 
     monkeypatch.setattr(store, "list_nodes", checked_list_nodes)
     monkeypatch.setattr(store, "backup", checked_backup)
-    preview = store.retain_nodes(filters, None)
+    preview = store.retain_nodes(filters, None, mode="delete")
     assert (preview["kept"], preview["removed"]) == (1, 1)
 
-    result = store.retain_nodes(filters, preview["token"])
+    result = store.retain_nodes(filters, preview["token"], mode="delete")
     assert (result["kept"], result["removed"]) == (1, 1)
     assert backup_calls == [True]
     assert len(observed_connections) == 3

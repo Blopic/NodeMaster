@@ -3,9 +3,10 @@ import hashlib
 import ipaddress
 import json
 import socket
+import ssl
 from math import gcd
 from typing import Any
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 import httpx
 
@@ -15,8 +16,13 @@ from .store import Store
 
 CF_LISTS = ("https://www.cloudflare.com/ips-v4", "https://www.cloudflare.com/ips-v6")
 FAKE_IP_RANGE = ipaddress.ip_network("198.18.0.0/15")
-PUBLIC_DNS = httpx.URL("https://cloudflare-dns.com/dns-query")
-MAX_SOURCE_REDIRECTS = 4
+DEFAULT_PUBLIC_DNS = "https://cloudflare-dns.com/dns-query"
+PUBLIC_DNS = httpx.URL(DEFAULT_PUBLIC_DNS)
+FALLBACK_PUBLIC_DNS = (
+    httpx.URL("https://dns.google/resolve"),
+    httpx.URL("https://dns.alidns.com/resolve"),
+)
+MAX_SOURCE_REDIRECTS = 6
 
 
 class FakeIPResolution(NodeInputError):
@@ -84,18 +90,37 @@ def normalize_url(url: str, *, https_only: bool = False) -> str:
             raise ValueError
         if parsed.port == 0:
             raise ValueError
-        if parsed.hostname == "github.com" and parsed.scheme == "https" and not parsed.username and parsed.port is None:
-            parts = parsed.path.strip("/").split("/")
+        if parsed.hostname in {"github.com", "www.github.com"} and parsed.scheme == "https" and not parsed.username and parsed.port is None:
+            parts = [part for part in parsed.path.strip("/").split("/") if part]
+            if len(parts) >= 3 and parts[2] == "tree":
+                raise NodeInputError("这是 GitHub 目录链接，请填写具体文件链接（blob 或 raw）")
+            if len(parts) == 2:
+                raise NodeInputError("这是 GitHub 仓库主页，请填写具体文件链接（blob 或 raw）")
             if len(parts) >= 5 and parts[2] in {"blob", "raw"}:
                 path = "/" + "/".join(parts[:2] + parts[3:])
-                return urlunsplit(("https", "raw.githubusercontent.com", path, parsed.query, ""))
+                pairs = parse_qsl(parsed.query, keep_blank_values=True)
+                filtered = [
+                    (k, v) for k, v in pairs
+                    if not ((k == "raw" and v.lower() in {"1", "true", ""}) or (k == "plain" and v == "1"))
+                ]
+                query = parsed.query if len(filtered) == len(pairs) else urlencode(filtered)
+                return urlunsplit(("https", "raw.githubusercontent.com", path, query, ""))
+        if parsed.hostname == "raw.github.com" and parsed.scheme == "https" and not parsed.username and parsed.port is None:
+            parts = [part for part in parsed.path.strip("/").split("/") if part]
+            if len(parts) >= 4:
+                return urlunsplit(("https", "raw.githubusercontent.com", "/" + "/".join(parts), parsed.query, ""))
         return url
+    except NodeInputError:
+        raise
     except (TypeError, ValueError) as exc:
         raise NodeInputError("请输入有效的 HTTP/HTTPS 直链，地址不能包含片段") from exc
 
 
 def pasted_source_url(line: str) -> str:
-    url = line.strip().removeprefix("\ufeff").strip().removesuffix("\\").rstrip()
+    url = line.strip().removeprefix("\ufeff").strip()
+    if len(url) >= 2 and ((url[0] == "<" and url[-1] == ">") or (url[0] == "`" and url[-1] == "`")):
+        url = url[1:-1].strip()
+    url = url.removesuffix("\\").rstrip()
     if url[:len(r"https\://")].lower() == r"https\://":
         url = "https://" + url[len(r"https\://"):]
     elif url[:8].lower() == "https://":
@@ -197,8 +222,8 @@ async def limited_get(client: httpx.AsyncClient, url: str | httpx.URL, timeout: 
 
 
 async def resolve_over_https(client: httpx.AsyncClient, host: str, timeout: float) -> list[str]:
-    async def lookup(record_type: str, code: int, version: int) -> list[str]:
-        url = PUBLIC_DNS.copy_merge_params({"name": host, "type": record_type})
+    async def lookup(endpoint: httpx.URL, record_type: str, code: int, version: int) -> list[str]:
+        url = endpoint.copy_merge_params({"name": host, "type": record_type})
         body = await limited_get(client, url, timeout, 16_384, accept="application/dns-json")
         try:
             data = json.loads(body)
@@ -228,18 +253,41 @@ async def resolve_over_https(client: httpx.AsyncClient, host: str, timeout: floa
         except (ValueError, TypeError, KeyError, AttributeError) as exc:
             raise NodeInputError("无法读取公网 DNS 响应") from exc
 
-    answers = await asyncio.gather(lookup("A", 1, 4), lookup("AAAA", 28, 6), return_exceptions=True)
-    addresses = list(dict.fromkeys(
-        address for answer in answers if isinstance(answer, list)
-        for address in answer if public_address(address)
-    ))
-    if not addresses:
-        raise NodeInputError("无法获取远程来源的公网地址")
-    return addresses
+    endpoints = (PUBLIC_DNS, *FALLBACK_PUBLIC_DNS) if str(PUBLIC_DNS) == DEFAULT_PUBLIC_DNS else (PUBLIC_DNS,)
+    for endpoint in endpoints:
+        answers = await asyncio.gather(lookup(endpoint, "A", 1, 4), lookup(endpoint, "AAAA", 28, 6), return_exceptions=True)
+        addresses = list(dict.fromkeys(
+            address for answer in answers if isinstance(answer, list)
+            for address in answer if public_address(address)
+        ))
+        if addresses:
+            return addresses
+    raise NodeInputError("无法获取远程来源的公网地址")
+
+
+def _transport_is_proxied(client: httpx.AsyncClient, url: httpx.URL) -> bool:
+    getter = getattr(client, "_transport_for_url", None)
+    if not callable(getter):
+        return False
+    transport = getter(url)
+    if not isinstance(transport, httpx.AsyncHTTPTransport):
+        return False
+    pool = getattr(transport, "_pool", None)
+    return type(pool).__name__ in {"AsyncHTTPProxy", "AsyncSOCKSProxy"}
+
+
+def _is_tls_error(exc: BaseException) -> bool:
+    cur: BaseException | None = exc
+    while cur is not None:
+        if isinstance(cur, ssl.SSLError):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    text = str(exc).lower()
+    return "ssl" in text or "tls" in text
 
 
 async def public_get(client: httpx.AsyncClient, url: str, timeout: float, limit: int = MAX_INPUT,
-                     *, follow_redirects: bool = True) -> str:
+                     *, follow_redirects: bool = True, use_proxy_host: bool = False) -> str:
     loop = asyncio.get_running_loop()
     started = loop.time()
     deadline = started + timeout
@@ -247,6 +295,7 @@ async def public_get(client: httpx.AsyncClient, url: str, timeout: float, limit:
         for redirect_count in range(MAX_SOURCE_REDIRECTS + 1):
             original = httpx.URL(normalize_url(url, https_only=True))
             host = public_host(str(original))
+            proxied = use_proxy_host and _transport_is_proxied(client, original)
             try:
                 addresses = await resolve_public(host)
             except FakeIPResolution:
@@ -255,6 +304,30 @@ async def public_get(client: httpx.AsyncClient, url: str, timeout: float, limit:
                     deadline = started + 2 * timeout
                     budget.reschedule(deadline)
                 addresses = await resolve_over_https(client, host, timeout)
+            except OSError:
+                if not proxied:
+                    raise
+                if follow_redirects:
+                    deadline = started + 2 * timeout
+                    budget.reschedule(deadline)
+                addresses = await resolve_over_https(client, host, timeout)
+            if proxied:
+                # Hostname already passed public_host() + public DNS SSRF validation.
+                # Sending the hostname to the user's proxy lets domain rules match cleanly,
+                # avoids ISP DNS poisoning on raw-IP CONNECT, and reuses TLS keep-alive.
+                try:
+                    remaining = min(timeout, deadline - loop.time())
+                    if remaining <= 0:
+                        raise TimeoutError
+                    return await limited_get(client, original, remaining, limit, allow_redirect=follow_redirects)
+                except SourceRedirect as redirect:
+                    if redirect_count == MAX_SOURCE_REDIRECTS:
+                        raise NodeInputError("远程来源重定向次数过多") from None
+                    location = str(redirect)
+                    if any(ord(char) < 33 for char in location) or "\\" in location:
+                        raise NodeInputError("远程来源重定向地址无效") from None
+                    url = urljoin(str(original), location)
+                    continue
             for index, address in enumerate(addresses):
                 try:
                     # Connect to the checked IP while still verifying the original TLS name.
@@ -277,14 +350,20 @@ async def public_get(client: httpx.AsyncClient, url: str, timeout: float, limit:
     raise NodeInputError("没有可用的远程地址")
 
 
+public_get._supports_proxy_host = True  # type: ignore[attr-defined]
+
+
 async def refresh_source(store: Store, ident: int, settings: Settings, client: httpx.AsyncClient, *,
-                         watch: bool = False) -> dict[str, Any]:
+                         watch: bool = False, use_proxy_host: bool = False,
+                         restore_deleted: bool = False) -> dict[str, Any]:
     source = await store.run_async(store.get_source, ident)
     if source is None or not source["enabled"]:
         return {"status": "skipped", "reason": "source_disabled"}
     if watch and not source["remote"]:
         return {"status": "skipped", "reason": "not_remote_source"}
     cap = min(source["max_candidates"], settings.max_candidates) if source["kind"] in {"cdn", "official"} else source["max_candidates"]
+    fetch_timeout = settings.source_timeout
+    fetch_kwargs = {"use_proxy_host": True} if (use_proxy_host and getattr(public_get, "_supports_proxy_host", False)) else {}
     try:
         content = source["input"].strip()
         fmt = source["format"]
@@ -292,13 +371,13 @@ async def refresh_source(store: Store, ident: int, settings: Settings, client: h
         previous = source["snapshot"]
         if source["kind"] == "official":
             urls = {"both": CF_LISTS, "ipv4": CF_LISTS[:1], "ipv6": CF_LISTS[1:]}[content]
-            bodies = await asyncio.gather(*(public_get(client, url, settings.request_timeout) for url in urls))
+            bodies = await asyncio.gather(*(public_get(client, url, fetch_timeout, **fetch_kwargs) for url in urls))
             content = "\n".join(bodies)
             fmt = "cidr"
         elif source["remote"]:
-            content = await public_get(client, content, settings.request_timeout)
+            content = await public_get(client, content, fetch_timeout, **fetch_kwargs)
             digest = hashlib.sha256(content.encode()).hexdigest()
-            if previous and digest == previous["hash"] and (watch or previous.get("eliminated")):
+            if not restore_deleted and previous and digest == previous["hash"] and (watch or previous.get("eliminated")):
                 current = await store.run_async(store.source_candidates, ident, previous["ids"])
                 report = {"status": "passed", "unchanged": True, "current": len(current)}
                 await store.run_async(store.source_status, ident, "passed", report)
@@ -320,6 +399,7 @@ async def refresh_source(store: Store, ident: int, settings: Settings, client: h
                          [row["id"] for row in (await store.run_async(store.list_nodes, {"source": ident}, -1))["items"]])
         result = await store.run_async(
             store.import_nodes, nodes, ident, replace,
+            restore_deleted=restore_deleted,
             snapshot=digest if not watch and not previous and not errors else None, staged=watch,
         )
         report = {"status": "partial" if errors else "passed", **result, "errors": errors[:10], "truncated": 0}
@@ -331,10 +411,12 @@ async def refresh_source(store: Store, ident: int, settings: Settings, client: h
         report = {"status": "failed", "reason": "invalid_source", "message": message}
     except httpx.HTTPStatusError as exc:
         report = {"status": "failed", "reason": "http_status", "http_status": exc.response.status_code}
+    except httpx.ProxyError:
+        report = {"status": "failed", "reason": "proxy_error"}
     except (TimeoutError, httpx.TimeoutException):
         report = {"status": "failed", "reason": "timeout"}
-    except (OSError, httpx.HTTPError, httpx.InvalidURL):
-        report = {"status": "failed", "reason": "network_error"}
+    except (OSError, httpx.HTTPError, httpx.InvalidURL) as exc:
+        report = {"status": "failed", "reason": "tls_failed" if _is_tls_error(exc) else "network_error"}
     await store.run_async(
         store.source_status, ident, report["status"],
         {k: v for k, v in report.items() if k not in {"ids", "new_ids", "snapshot", "previous_ids"}},

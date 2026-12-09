@@ -23,6 +23,48 @@ from .nodes import Node, canonical_json
 from .offline_geo import OfflineGeoDatabase
 
 QUALITY_IP = "COALESCE(n.quality_address,r.endpoint_ip,n.host)"
+LIFECYCLE_STATES = ("active", "cooldown", "quarantined")
+ENV_FAILURE_ERRORS = frozenset({
+    "udp_proxy_required", "proxy_connect_failed", "proxy_connect_rejected", "proxy_config_invalid",
+    "relay_peer_dns_failed", "echo_unconfigured", "echo_family_mismatch",
+    "relay_peer_unresolved", "relay_peer_non_public", "invalid_config",
+})
+HARD_FAILURE_ERRORS = frozenset({
+    "authentication", "tls_certificate", "tcp_relay_unsupported",
+    "tcp_allocate_rejected", "tcp_permission_rejected", "tcp_connect_rejected",
+    "tcp_bind_rejected", "channel_rejected",
+})
+
+
+def classify_failure_tier(status: str, data: dict[str, Any] | None) -> tuple[str, int]:
+    """Classify a probe result into (tier, fail_streak_weight)."""
+    if status == "passed":
+        return "passed", 0
+    if status not in {"failed", "partial"}:
+        return "other", 0
+    payload = data if isinstance(data, dict) else {}
+    entries = payload.get("samples") or payload.get("trials") or []
+    errors = [
+        str(item.get("error") or item.get("peer_dns_error") or item.get("binding_error") or "").strip()
+        for item in entries if isinstance(item, dict)
+    ]
+    errors = [code for code in errors if code]
+    if errors and all(code in ENV_FAILURE_ERRORS for code in errors):
+        return "env", 0
+    if any(code in HARD_FAILURE_ERRORS for code in errors):
+        return "hard", 2
+    return "transient", 1
+
+
+def _workspace_clause(workspace: str, alias: str = "") -> str:
+    prefix = f"{alias}." if alias else ""
+    if workspace == "all":
+        return "1=1"
+    if workspace == "cdn":
+        return f"{prefix}protocol='cdn'"
+    if workspace == "turn":
+        return f"{prefix}protocol IN ('turn','turns','stun')"
+    raise ValueError("节点分类无效")
 NODE_JOINS = ("FROM nodes n LEFT JOIN results r ON r.id=n.latest_id "
               f"LEFT JOIN ip_quality_scores q ON q.ip={QUALITY_IP} "
               f"LEFT JOIN ip_network_types nt ON nt.ip={QUALITY_IP}")
@@ -124,6 +166,10 @@ def filter_region_rows(rows: list[dict[str, Any]], filters: dict[str, Any]) -> l
                 latency = row.get("latency")
                 if latency is None or latency > global_limit:
                     continue
+        elif global_limit is not None:
+            latency = row.get("latency")
+            if latency is None or latency > global_limit:
+                continue
         selected.append(row)
     if not per_region:
         return selected
@@ -186,43 +232,75 @@ class Store:
             self._write_lock = self._write_locks.setdefault(lock_key, threading.Lock())
         self._offline_geo: OfflineGeoDatabase | None = None
 
+    def close_offline_geo(self) -> None:
+        """Close cached MMDB readers so Windows database replacement is not blocked by mmap locks."""
+        geo = self._offline_geo
+        self._offline_geo = None
+        if geo is not None:
+            geo.close()
+
     async def run_async(self, operation: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         """Run a synchronous Store operation outside the asyncio event loop."""
         return await asyncio.to_thread(operation, *args, **kwargs)
+
+    @staticmethod
+    def _normalize_app_settings(values: Any) -> Any:
+        if isinstance(values, dict) and values.get("update_policy") == "mark":
+            return {**values, "update_policy": "keep"}
+        return values
 
     def _settings(self, connection: sqlite3.Connection | None = None) -> Settings:
         if connection is None:
             values = self.get_setting("app", {})
         else:
             row = connection.execute("SELECT value FROM settings WHERE key='app'").fetchone()
-            values = json.loads(row[0]) if row else {}
+            values = self._normalize_app_settings(json.loads(row[0])) if row else {}
         return Settings.model_validate(values)
 
     def _backfill_offline_locations(self, addresses) -> int:
-        """Persist local MMDB results for IPs seen during import or probing."""
+        """Persist local MMDB results for IPs seen during import or probing in a single write transaction."""
         unique_ips = set()
         for address in addresses:
             try:
-                unique_ips.add(ipaddress.ip_address(address).compressed)
+                ip = ipaddress.ip_address(address)
+                if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+                    ip = ip.ipv4_mapped
+                if ip in ipaddress.ip_network("198.18.0.0/15"):
+                    continue
+                unique_ips.add(ip.compressed)
             except (ValueError, TypeError):
                 continue
         if not unique_ips:
             return 0
         if self._offline_geo is None:
             self._offline_geo = OfflineGeoDatabase(self.directory / "geo")
-        cutoff = datetime.now(UTC) - timedelta(hours=self._settings().quality_cache_hours)
-        written = 0
-        for ip in unique_ips:
+        cutoff = (datetime.now(UTC) - timedelta(hours=self._settings().quality_cache_hours)).isoformat(timespec="milliseconds")
+        with self.connect() as db:
+            fresh = {
+                row[0] for row in db.execute(
+                    """SELECT ip FROM quality_checks
+                       WHERE provider='offline' AND status='passed' AND checked>=?
+                         AND ip IN (SELECT value FROM json_each(?))""",
+                    (cutoff, canonical_json(sorted(unique_ips))),
+                )
+            }
+        to_write: list[tuple[str, dict[str, Any]]] = []
+        for ip in sorted(unique_ips - fresh):
             data = self._offline_geo.lookup(ip)
-            if not data or not any(key in data for key in ("country", "asn")):
-                continue
-            existing = next((row for row in self.quality_profile_rows(ip) if row["provider"] == "offline"), None)
-            if (existing and existing["status"] == "passed"
-                    and datetime.fromisoformat(existing["checked"]) >= cutoff):
-                continue
-            self.save_quality(ip, "offline", "passed", data, {})
-            written += 1
-        return written
+            if data and any(key in data for key in ("country", "asn")):
+                to_write.append((ip, data))
+        if not to_write:
+            return 0
+        stamp = now()
+        with self.connect(write=True) as db:
+            db.executemany(
+                "INSERT INTO quality_checks(ip,provider,checked,status,data,raw) VALUES(?,?,?,?,?,?)",
+                [(ip, "offline", stamp, "passed", canonical_json(data), "{}") for ip, data in to_write],
+            )
+            for ip, _ in to_write:
+                self.update_quality_score(db, ip)
+                self.update_network_type(db, ip)
+        return len(to_write)
 
     def initialize(self) -> None:
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -260,15 +338,24 @@ class Store:
                 if number == 5:
                     for (ip,) in db.execute("SELECT DISTINCT ip FROM quality_checks").fetchall():
                         self.update_network_type(db, ip)
+                if number == 7:
+                    for row in db.execute("SELECT id,secret FROM nodes WHERE protocol IN ('turn','turns')").fetchall():
+                        try:
+                            opts, _ = self.decrypt(row["secret"])
+                        except Exception:
+                            continue
+                        if isinstance(opts, dict) and (opts.get("username") or opts.get("password")):
+                            db.execute("UPDATE nodes SET has_auth=1 WHERE id=?", (row["id"],))
                 db.execute(f"PRAGMA user_version={number}")
             self._backfill_edge_locations(db)
 
     @staticmethod
     def _backfill_edge_locations(db: sqlite3.Connection) -> int:
         """Fill country data for old CDN results that only stored a CF-Ray colo."""
-        rows = db.execute("""SELECT id,data,edge_location FROM results WHERE edge_location IS NULL
+        rows = db.execute("""SELECT id,data,edge_location FROM results
+            WHERE level='http' AND status='passed' AND (edge_location IS NULL
             OR json_type(edge_location,'$.country') IS NOT 'text'
-            OR upper(trim(json_extract(edge_location,'$.country'))) IN ('','UNKNOWN','未知','地区未知')""").fetchall()
+            OR upper(trim(json_extract(edge_location,'$.country'))) IN ('','UNKNOWN','未知','地区未知'))""").fetchall()
         updates = []
         for row in rows:
             try:
@@ -325,7 +412,28 @@ class Store:
     def audit(db: sqlite3.Connection, operation: str, info: dict[str, Any]) -> None:
         db.execute("INSERT INTO audit(time,operation,detail) VALUES(?,?,?)", (now(), operation, canonical_json(info)))
 
-    def backup(self) -> Path:
+    def prune_backups(self, keep: int | None = None) -> tuple[int, int]:
+        dest = self.directory / "backups"
+        if not dest.is_dir():
+            return 0, 0
+        limit = self._settings().backup_keep_count if keep is None else max(1, int(keep))
+        files = sorted(
+            (p for p in dest.glob("*.sqlite3") if p.is_file() and not p.is_symlink()),
+            key=lambda p: p.name,
+            reverse=True,
+        )
+        deleted = freed = 0
+        for stale in files[limit:]:
+            try:
+                size = stale.stat().st_size
+                stale.unlink(missing_ok=True)
+                deleted += 1
+                freed += size
+            except OSError:
+                continue
+        return deleted, freed
+
+    def backup(self, keep: int | None = None) -> Path:
         dest = self.directory / "backups"
         dest.mkdir(exist_ok=True)
         path = dest / (datetime.now(UTC).strftime("%Y%m%dT%H%M%S%f") + ".sqlite3")
@@ -335,7 +443,92 @@ class Store:
                 db.backup(backup)
             finally:
                 backup.close()
+        self.prune_backups(keep)
         return path
+
+    def maintenance_status(self) -> dict[str, Any]:
+        cfg = self._settings()
+        db_bytes = self.path.stat().st_size if self.path.is_file() else 0
+        for suffix in ("-wal", "-shm"):
+            sidecar = self.directory / (self.path.name + suffix)
+            if sidecar.is_file():
+                db_bytes += sidecar.stat().st_size
+        dest = self.directory / "backups"
+        backups = [p for p in dest.glob("*.sqlite3") if p.is_file() and not p.is_symlink()] if dest.is_dir() else []
+        backup_bytes = sum(p.stat().st_size for p in backups)
+        now_iso = now()
+        with self.connect() as db:
+            deleted_cdn = deleted_turn = 0
+            for row in db.execute("SELECT protocol,count(*) cnt FROM nodes WHERE deleted IS NOT NULL GROUP BY protocol"):
+                if row["protocol"] == "cdn":
+                    deleted_cdn += int(row["cnt"])
+                else:
+                    deleted_turn += int(row["cnt"])
+            eliminated_count = int(db.execute("SELECT count(*) FROM node_sources WHERE eliminated=1").fetchone()[0])
+            cooldown_count = int(db.execute(
+                "SELECT count(*) FROM nodes WHERE deleted IS NULL AND enabled=1 AND lifecycle='cooldown' AND cooldown_until IS NOT NULL AND cooldown_until>?",
+                (now_iso,),
+            ).fetchone()[0])
+            quarantined_count = int(db.execute(
+                "SELECT count(*) FROM nodes WHERE deleted IS NULL AND lifecycle='quarantined'"
+            ).fetchone()[0])
+        return {
+            "db_bytes": db_bytes,
+            "backup_count": len(backups),
+            "backup_bytes": backup_bytes,
+            "backup_keep_count": cfg.backup_keep_count,
+            "history_retention_days": cfg.history_retention_days,
+            "quality_retention_days": cfg.quality_retention_days,
+            "deleted_total": deleted_cdn + deleted_turn,
+            "deleted_cdn": deleted_cdn,
+            "deleted_turn": deleted_turn,
+            "eliminated_count": eliminated_count,
+            "cooldown_count": cooldown_count,
+            "quarantined_count": quarantined_count,
+        }
+
+    def clean_history(self, quality_days: int, history_days: int, backup_keep: int) -> dict[str, Any]:
+        quality_deleted = self.clean_quality(quality_days)
+        now_utc = datetime.now(UTC)
+        failed_quality_cutoff = (now_utc - timedelta(days=min(history_days, 7))).isoformat()
+        history_cutoff = (now_utc - timedelta(days=history_days)).isoformat()
+        with self.connect(write=True) as db:
+            extra_q = db.execute(
+                "DELETE FROM quality_checks WHERE status!='passed' AND data='{}' AND raw='{}' AND checked < ?",
+                (failed_quality_cutoff,),
+            ).rowcount
+            quality_deleted += extra_q
+            results_deleted = db.execute(
+                """DELETE FROM results
+                   WHERE tested < ?
+                     AND id NOT IN (SELECT latest_id FROM nodes WHERE latest_id IS NOT NULL)
+                     AND id NOT IN (SELECT result_id FROM recommendations)
+                     AND (
+                         node_id IN (SELECT id FROM nodes WHERE deleted IS NOT NULL)
+                         OR task_id IN (SELECT id FROM tasks WHERE state != 'completed')
+                     )""",
+                (history_cutoff,),
+            ).rowcount
+            events_deleted = db.execute(
+                "DELETE FROM task_events WHERE time < ?",
+                (history_cutoff,),
+            ).rowcount
+            self.audit(db, "clean_history", {
+                "quality_deleted": quality_deleted,
+                "results_deleted": results_deleted,
+                "events_deleted": events_deleted,
+                "history_days": history_days,
+                "backup_keep": backup_keep,
+            })
+        backups_deleted, backups_freed = self.prune_backups(backup_keep)
+        return {
+            "quality_deleted": quality_deleted,
+            "results_deleted": results_deleted,
+            "events_deleted": events_deleted,
+            "backups_deleted": backups_deleted,
+            "backups_freed_bytes": backups_freed,
+            "status": self.maintenance_status(),
+        }
 
     def import_nodes(self, nodes: list[Node], source: int | None = None, replace: bool = False,
                      *, restore_deleted: bool = False, snapshot: str | None = None, staged: bool = False) -> dict[str, Any]:
@@ -359,14 +552,30 @@ class Store:
                         continue
                     report["duplicates"] += 1
                     if found["deleted"] and (source is None or restore_deleted):
-                        db.execute("UPDATE nodes SET deleted=NULL,enabled=1 WHERE id=?", (node_id,))
+                        db.execute(
+                            """UPDATE nodes SET deleted=NULL,enabled=1,fail_streak=0,
+                               last_fail_counted=NULL,cooldown_until=NULL,lifecycle='active' WHERE id=?""",
+                            (node_id,),
+                        )
+                        report["restored"] += 1
+                        report["new_ids"].append(node_id)
+                    elif source is not None and restore_deleted and node_id in excluded:
+                        db.execute(
+                            """UPDATE nodes SET enabled=1,fail_streak=0,
+                               last_fail_counted=NULL,cooldown_until=NULL,lifecycle='active' WHERE id=?""",
+                            (node_id,),
+                        )
                         report["restored"] += 1
                         report["new_ids"].append(node_id)
                 else:
+                    has_auth = int(item.protocol in {"turn", "turns"} and bool(
+                        item.config.get("username") or item.config.get("password")
+                    ))
                     insert = db.execute(
-                        "INSERT INTO nodes(fingerprint,name,protocol,host,port,transport,secret,notes,tags,created) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        """INSERT INTO nodes(fingerprint,name,protocol,host,port,transport,secret,notes,tags,created,has_auth)
+                           VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
                         (finger, item.name, item.protocol, item.host, item.port, item.transport,
-                         self.encrypt([item.config, item.original]), item.notes, canonical_json(item.tags), checked),
+                         self.encrypt([item.config, item.original]), item.notes, canonical_json(item.tags), checked, has_auth),
                     )
                     node_id = insert.lastrowid
                     report["added"] += 1
@@ -374,6 +583,10 @@ class Store:
                 if source is not None:
                     if staged:
                         db.execute("INSERT OR IGNORE INTO node_sources(node_id,source_id,seen,present) VALUES(?,?,?,0)",
+                                   (node_id, source, checked))
+                    elif restore_deleted:
+                        db.execute("""INSERT INTO node_sources(node_id,source_id,seen,present,eliminated) VALUES(?,?,?,1,0)
+                                      ON CONFLICT(node_id,source_id) DO UPDATE SET seen=excluded.seen,present=1,eliminated=0""",
                                    (node_id, source, checked))
                     else:
                         db.execute("""INSERT INTO node_sources(node_id,source_id,seen,present) VALUES(?,?,?,1)
@@ -404,7 +617,8 @@ class Store:
                 where.append(f"{column}=?")
                 params.append(filters[key])
         for key, column in (("protocol", "n.protocol"), ("status", NODE_STATUS),
-                            ("country", f"COALESCE({node_country},'unknown') COLLATE NOCASE"), ("ip_type", NODE_IP_TYPE)):
+                            ("country", f"COALESCE({node_country},'unknown') COLLATE NOCASE"),
+                            ("ip_type", NODE_IP_TYPE), ("lifecycle", "n.lifecycle")):
             if key == "status" and filters.get("relay_mode"):
                 continue
             if values := filters.get(key):
@@ -415,8 +629,6 @@ class Store:
             where.append("n.protocol='cdn'")
         if workspace == "turn" or filters.get("group") == "turn":
             where.append("n.protocol IN ('turn','turns','stun')")
-        if workspace == "other":
-            where.append("n.protocol NOT IN ('cdn','turn','turns','stun')")
         if family := filters.get("family"):
             where.append("n.protocol='cdn'")
             address = "COALESCE(r.endpoint_ip,n.host)"
@@ -444,7 +656,9 @@ class Store:
             ("min_success", "r.success_rate", ">="), ("max_jitter", "r.jitter", "<="), ("scope", "r.scope", "="),
             ("min_quality_score", "q.score", ">="),
         ):
-            if key == "max_latency" and filters.get("region_latency_limits"):
+            if key == "max_latency" and filters.get(key) is not None and parse_region_latency_limits(filters.get("region_latency_limits")):
+                where.append("(n.protocol='cdn' OR r.latency<=?)")
+                params.append(filters[key])
                 continue
             if filters.get(key) is not None:
                 where.append(f"{column}{operator}?")
@@ -457,7 +671,7 @@ class Store:
             return {}
         sql = """SELECT r.id,r.node_id,r.level,r.status,r.data,r.tested
                  FROM results r JOIN tasks t ON t.id=r.task_id
-                 WHERE t.state='completed' AND r.node_id IN (SELECT value FROM json_each(?))
+                 WHERE t.state='completed' AND r.level='full' AND r.node_id IN (SELECT value FROM json_each(?))
                  ORDER BY r.id DESC"""
         values = (canonical_json(node_ids),)
         if connection is None:
@@ -481,7 +695,11 @@ class Store:
             samples = data.get("samples") or []
             error = next((sample.get("error") or sample.get("binding_error") for sample in samples
                           if sample.get("error") or sample.get("binding_error")), None)
-            capabilities[key] = {"status": row["status"], "mode": mode, "error": error, "tested": row["tested"]}
+            auth = next((sample.get("auth") for sample in samples if sample.get("auth")), None)
+            cap_entry: dict[str, Any] = {"status": row["status"], "mode": mode, "error": error, "tested": row["tested"]}
+            if auth is not None:
+                cap_entry["auth"] = auth
+            capabilities[key] = cap_entry
         return result
 
     def list_nodes(self, filters: dict[str, Any], limit: int = 50, offset: int = 0, *,
@@ -516,6 +734,7 @@ class Store:
             query_limit, query_offset = (-1, 0) if post_filter else (limit, offset)
             count = db.execute("SELECT count(*) " + base, params).fetchone()[0]
             rows = db.execute(f"""SELECT n.id,n.name,n.protocol,n.host,n.port,n.transport,n.notes,n.tags,n.created,n.enabled,
+                      n.fail_streak,n.cooldown_until,n.lifecycle,n.has_auth,
                       {NODE_STATUS} AS status,
                       r.level,r.scope,r.score,r.latency,r.speed,r.success_rate,r.jitter,r.tested,q.score AS quality_score,
                       json_extract(r.data,'$.target.relay_mode') AS relay_mode,
@@ -533,8 +752,10 @@ class Store:
                     {base} ORDER BY {order} LIMIT ? OFFSET ?""", (*params, query_limit, query_offset))
             items = [unpack(row, "tags", "source_names", "location", "database_location",
                              "alternate_location") for row in rows]
-            capabilities = self.relay_capabilities([row["id"] for row in items], connection=db)
+            turn_ids = [row["id"] for row in items if row["protocol"] in {"turn", "turns"}]
+            capabilities = self.relay_capabilities(turn_ids, connection=db) if turn_ids else {}
         for item in items:
+            item["has_auth"] = bool(item.get("has_auth"))
             item["relay_capabilities"] = capabilities.get(item["id"], {})
             if not item.get("relay_mode") and item["relay_capabilities"]:
                 latest = next(iter(item["relay_capabilities"].values()))
@@ -588,12 +809,13 @@ class Store:
                                ORDER BY country IS NULL, country COLLATE NOCASE""", params)
             return [dict(row) for row in rows]
 
-    def node_addresses(self, filters: dict[str, Any]) -> list[dict[str, Any]]:
-        return [{key: row[key] for key in ("host", "port", "protocol", "transport")}
-                for row in self.list_nodes(filters, -1)["items"]]
-
-    def retain_nodes(self, filters: dict[str, Any], token: str | None) -> dict[str, Any]:
-        scope, scope_params = self.filters({"workspace": filters.get("workspace")})
+    def retain_nodes(self, filters: dict[str, Any], token: str | None, *, mode: str = "disable") -> dict[str, Any]:
+        if mode not in {"disable", "delete"}:
+            raise ValueError("不支持的保留覆盖模式")
+        scope_filters: dict[str, Any] = {"workspace": filters.get("workspace")}
+        if mode == "disable":
+            scope_filters["enabled"] = 1
+        scope, scope_params = self.filters(scope_filters)
 
         def snapshot(db: sqlite3.Connection) -> dict[str, Any]:
             kept = [row["id"] for row in self.list_nodes(filters, -1, connection=db)["items"]]
@@ -601,12 +823,13 @@ class Store:
                 f"SELECT n.id FROM nodes n WHERE {scope} ORDER BY n.id", scope_params)]
             keep_set = set(kept)
             removed = [node_id for node_id in active if node_id not in keep_set]
-            current = hmac.digest(self.mac, canonical_json([kept, removed]).encode(), "sha256").hex()
+            current = hmac.digest(self.mac, canonical_json([mode, kept, removed]).encode(), "sha256").hex()
             return {"kept": kept, "removed_ids": removed, "token": current}
 
         def report(snapshot_result: dict[str, Any]) -> dict[str, Any]:
             return {"kept": len(snapshot_result["kept"]),
-                    "removed": len(snapshot_result["removed_ids"]), "token": snapshot_result["token"]}
+                    "removed": len(snapshot_result["removed_ids"]),
+                    "mode": mode, "token": snapshot_result["token"]}
 
         if token is None:
             with self.connect() as db:
@@ -632,10 +855,154 @@ class Store:
             if current["removed_ids"]:
                 ids = canonical_json(current["removed_ids"])
                 selector = "IN (SELECT value FROM json_each(?))"
-                db.execute(f"UPDATE nodes SET deleted=?,enabled=0 WHERE id {selector}", (now(), ids))
-                db.execute(f"UPDATE node_sources SET present=0 WHERE node_id {selector}", (ids,))
-                self.audit(db, "retain_nodes", {"kept": len(current["kept"]), "removed": len(current["removed_ids"])})
+                if mode == "disable":
+                    db.execute(f"UPDATE nodes SET enabled=0 WHERE id {selector}", (ids,))
+                else:
+                    db.execute(f"UPDATE nodes SET deleted=?,enabled=0 WHERE id {selector}", (now(), ids))
+                    db.execute(f"UPDATE node_sources SET present=0 WHERE node_id {selector}", (ids,))
+                self.audit(db, "retain_nodes", {"mode": mode, "kept": len(current["kept"]), "removed": len(current["removed_ids"])})
             return report(current)
+
+    def restore_nodes(self, *, workspace: str = "all", source_id: int | None = None,
+                      ids: list[int] | None = None, include_quarantined: bool = False) -> dict[str, Any]:
+        ws_clause = _workspace_clause(workspace, "n")
+        clauses = [ws_clause]
+        params: list[Any] = []
+        if source_id is not None:
+            clauses.append("EXISTS(SELECT 1 FROM node_sources ns WHERE ns.node_id=n.id AND ns.source_id=?)")
+            params.append(source_id)
+        if ids is not None:
+            if not ids:
+                return {"restored": 0, "reactivated": 0, "eliminated_cleared": 0, "status": self.maintenance_status()}
+            clauses.append("n.id IN (SELECT value FROM json_each(?))")
+            params.append(canonical_json(ids))
+        where_base = " AND ".join(clauses)
+        with self.connect(write=True) as db:
+            if source_id is not None and not db.execute("SELECT 1 FROM sources WHERE id=?", (source_id,)).fetchone():
+                raise LookupError("来源不存在")
+            del_ids = [r[0] for r in db.execute(f"SELECT n.id FROM nodes n WHERE n.deleted IS NOT NULL AND {where_base}", params)]
+            restored = 0
+            if del_ids:
+                del_json = canonical_json(del_ids)
+                restored = db.execute(
+                    """UPDATE nodes SET deleted=NULL,enabled=1,fail_streak=0,
+                       last_fail_counted=NULL,cooldown_until=NULL,lifecycle='active'
+                       WHERE id IN (SELECT value FROM json_each(?))""",
+                    (del_json,),
+                ).rowcount
+            reactivated = 0
+            if include_quarantined:
+                reactivated = db.execute(
+                    f"""UPDATE nodes SET enabled=1,fail_streak=0,
+                        last_fail_counted=NULL,cooldown_until=NULL,lifecycle='active'
+                        WHERE id IN (
+                            SELECT n.id FROM nodes n
+                            WHERE n.deleted IS NULL AND n.lifecycle IN ('cooldown','quarantined') AND {where_base}
+                        )""",
+                    params,
+                ).rowcount
+            elim_clauses = ["eliminated=1", f"node_id IN (SELECT n.id FROM nodes n WHERE {ws_clause})"]
+            elim_params: list[Any] = []
+            if source_id is not None:
+                elim_clauses.append("source_id=?")
+                elim_params.append(source_id)
+            if ids is not None:
+                elim_clauses.append("node_id IN (SELECT value FROM json_each(?))")
+                elim_params.append(canonical_json(ids))
+            eliminated_cleared = db.execute(
+                f"UPDATE node_sources SET eliminated=0 WHERE {' AND '.join(elim_clauses)}",
+                elim_params,
+            ).rowcount
+            if restored or eliminated_cleared:
+                if source_id is not None:
+                    db.execute("UPDATE sources SET snapshot=NULL WHERE id=?", (source_id,))
+                else:
+                    db.execute("UPDATE sources SET snapshot=NULL WHERE snapshot IS NOT NULL")
+            self.audit(db, "restore_nodes", {
+                "workspace": workspace, "source_id": source_id,
+                "include_quarantined": include_quarantined,
+                "restored": restored, "reactivated": reactivated, "eliminated_cleared": eliminated_cleared,
+            })
+        return {
+            "restored": restored,
+            "reactivated": reactivated,
+            "eliminated_cleared": eliminated_cleared,
+            "status": self.maintenance_status(),
+        }
+
+    def purge_deleted_nodes(self, *, workspace: str = "all", ids: list[int] | None = None,
+                            clear_eliminated: bool = False) -> dict[str, Any]:
+        """Physically remove soft-deleted nodes in strict FK order after creating a safety backup."""
+        ws_clause = _workspace_clause(workspace)
+        clauses = ["deleted IS NOT NULL", ws_clause]
+        params: list[Any] = []
+        elim_clauses = ["eliminated=1", f"node_id IN (SELECT id FROM nodes WHERE {ws_clause})"]
+        elim_params: list[Any] = []
+        if ids is not None:
+            if not ids:
+                return {"purged": 0, "recommendations_deleted": 0, "sources_unlinked": 0,
+                        "results_deleted": 0, "eliminated_cleared": 0, "status": self.maintenance_status()}
+            ids_filter = canonical_json(ids)
+            clauses.append("id IN (SELECT value FROM json_each(?))")
+            params.append(ids_filter)
+            elim_clauses.append("node_id IN (SELECT value FROM json_each(?))")
+            elim_params.append(ids_filter)
+        where_sql = " AND ".join(clauses)
+        elim_where = " AND ".join(elim_clauses)
+        with self.connect() as db:
+            if db.execute("SELECT 1 FROM tasks WHERE state IN ('queued','running') LIMIT 1").fetchone():
+                raise RuntimeError("存在正在排队或运行的任务，请等待任务完成后再彻底清除已移出节点")
+            has_targets = bool(db.execute(f"SELECT 1 FROM nodes WHERE {where_sql} LIMIT 1", params).fetchone())
+            has_elim = clear_eliminated and bool(db.execute(
+                f"SELECT 1 FROM node_sources WHERE {elim_where} LIMIT 1", elim_params
+            ).fetchone())
+        if not has_targets and not has_elim:
+            return {"purged": 0, "recommendations_deleted": 0, "sources_unlinked": 0,
+                    "results_deleted": 0, "eliminated_cleared": 0, "status": self.maintenance_status()}
+        self.backup()
+        with self.connect(write=True) as db:
+            if db.execute("SELECT 1 FROM tasks WHERE state IN ('queued','running') LIMIT 1").fetchone():
+                raise RuntimeError("存在正在排队或运行的任务，请等待任务完成后再彻底清除已移出节点")
+            target_ids = [r[0] for r in db.execute(f"SELECT id FROM nodes WHERE {where_sql}", params)]
+            rec_del = ns_del = res_del = purged = 0
+            if target_ids:
+                ids_json = canonical_json(target_ids)
+                sel = "IN (SELECT value FROM json_each(?))"
+                # Strict FK order matching db.py: recommendations -> node_sources -> results -> nodes
+                rec_del = db.execute(
+                    f"DELETE FROM recommendations WHERE node_id {sel} OR result_id IN (SELECT id FROM results WHERE node_id {sel})",
+                    (ids_json, ids_json),
+                ).rowcount
+                ns_del = db.execute(f"DELETE FROM node_sources WHERE node_id {sel}", (ids_json,)).rowcount
+                db.execute(f"UPDATE nodes SET latest_id=NULL WHERE id {sel}", (ids_json,))
+                res_del = db.execute(f"DELETE FROM results WHERE node_id {sel}", (ids_json,)).rowcount
+                purged = db.execute(f"DELETE FROM nodes WHERE id {sel}", (ids_json,)).rowcount
+            elim_del = 0
+            if clear_eliminated:
+                elim_del = db.execute(f"UPDATE node_sources SET eliminated=0 WHERE {elim_where}", elim_params).rowcount
+            if purged or elim_del:
+                db.execute("UPDATE sources SET snapshot=NULL WHERE snapshot IS NOT NULL")
+            self.audit(db, "purge_deleted", {
+                "workspace": workspace, "purged": purged, "recommendations_deleted": rec_del,
+                "sources_unlinked": ns_del, "results_deleted": res_del, "eliminated_cleared": elim_del,
+            })
+        return {
+            "purged": purged,
+            "recommendations_deleted": rec_del,
+            "sources_unlinked": ns_del,
+            "results_deleted": res_del,
+            "eliminated_cleared": elim_del,
+            "status": self.maintenance_status(),
+        }
+
+    def reset_source_eliminated(self, source_id: int) -> dict[str, Any]:
+        with self.connect(write=True) as db:
+            if not db.execute("SELECT 1 FROM sources WHERE id=?", (source_id,)).fetchone():
+                raise LookupError("来源不存在")
+            cleared = db.execute("UPDATE node_sources SET eliminated=0 WHERE source_id=? AND eliminated=1", (source_id,)).rowcount
+            db.execute("UPDATE sources SET snapshot=NULL WHERE id=?", (source_id,))
+            self.audit(db, "reset_source_eliminated", {"source_id": source_id, "eliminated_cleared": cleared})
+        return {"source_id": source_id, "eliminated_cleared": cleared}
 
     def get_node(self, node_id: int, include_deleted: bool = False) -> Node | None:
         with self.connect() as db:
@@ -665,10 +1032,26 @@ class Store:
         with self.connect(write=True) as db:
             if action == "delete":
                 count = db.execute(f"UPDATE nodes SET deleted=?,enabled=0 WHERE {selector}", (now(), selected)).rowcount
-            elif action in {"enable", "disable"}:
-                count = db.execute(f"UPDATE nodes SET enabled=? WHERE {selector}", (action == "enable", selected)).rowcount
+                db.execute("UPDATE node_sources SET present=0 WHERE node_id IN (SELECT value FROM json_each(?))", (selected,))
+            elif action == "enable":
+                count = db.execute(
+                    f"""UPDATE nodes SET enabled=1,fail_streak=0,last_fail_counted=NULL,
+                        cooldown_until=NULL,lifecycle='active' WHERE {selector}""",
+                    (selected,),
+                ).rowcount
+            elif action == "disable":
+                count = db.execute(f"UPDATE nodes SET enabled=0 WHERE {selector}", (selected,)).rowcount
             elif action == "metadata":
-                count = db.execute(f"UPDATE nodes SET tags=?,notes=COALESCE(?,notes) WHERE {selector}", (canonical_json(tags), notes, selected)).rowcount
+                rows = db.execute(f"SELECT id,tags FROM nodes WHERE {selector}", (selected,)).fetchall()
+                cleaned_new = [str(t).strip()[:60] for t in tags if str(t).strip()]
+                for row in rows:
+                    existing = list(dict.fromkeys(json.loads(row["tags"]) if row["tags"] else []))
+                    seen = set(existing)
+                    added = [tag for tag in dict.fromkeys(cleaned_new) if tag not in seen]
+                    merged = sorted([*existing, *added[:max(0, 30 - len(existing))]])
+                    db.execute("UPDATE nodes SET tags=?,notes=COALESCE(?,notes) WHERE id=?",
+                               (canonical_json(merged), notes, row["id"]))
+                count = len(rows)
             else:
                 raise ValueError("不支持此节点操作")
             self.audit(db, action, {"changed": count, "ids": ids})
@@ -758,7 +1141,8 @@ class Store:
             row = db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
         if not row:
             return default
-        return self.decrypt(row[0]) if secret else json.loads(row[0])
+        value = self.decrypt(row[0]) if secret else json.loads(row[0])
+        return self._normalize_app_settings(value) if key == "app" and not secret else value
 
     def set_settings(self, values: dict[str, Any], secrets: dict[str, str] | None = None) -> None:
         rows = [(key, canonical_json(value)) for key, value in values.items()]
@@ -828,9 +1212,19 @@ class Store:
             prepared.append((node_id, task_id, result, endpoint_ip, edge_location))
             if endpoint_ip:
                 endpoint_ips.add(endpoint_ip)
-        identifiers = []
+        identifiers: list[int | None] = []
         with self.connect(write=True) as db:
+            batch_node_ids = sorted({entry[0] for entry in prepared})
+            existing_nodes = {
+                r[0] for r in db.execute(
+                    "SELECT id FROM nodes WHERE id IN (SELECT value FROM json_each(?))",
+                    (canonical_json(batch_node_ids),),
+                )
+            } if batch_node_ids else set()
             for node_id, task_id, result, endpoint_ip, edge_location in prepared:
+                if node_id not in existing_nodes:
+                    identifiers.append(None)
+                    continue
                 row = db.execute("""INSERT INTO results(node_id,task_id,scope,level,status,latency,speed,success_rate,jitter,score,data,tested,endpoint_ip,edge_location)
                                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                                  (node_id, task_id, *(result.get(f) for f in fields), canonical_json(result["data"]), now(), endpoint_ip, edge_location))
@@ -863,26 +1257,121 @@ class Store:
             return []
         cutoff = (datetime.now(UTC) - timedelta(days=days)).isoformat(timespec="milliseconds")
         with self.connect() as db:
-            return [row[0] for row in db.execute("""SELECT DISTINCT r.node_id
+            rows = db.execute("""SELECT DISTINCT r.node_id, r.data
                 FROM results r JOIN tasks t ON t.id=r.task_id
                 WHERE r.node_id IN (SELECT value FROM json_each(?)) AND r.scope=?
                     AND r.status='failed' AND t.state='completed' AND r.tested<=?
                     AND NOT EXISTS (SELECT 1 FROM results newer JOIN tasks tn ON tn.id=newer.task_id
                         WHERE newer.node_id=r.node_id AND newer.scope=r.scope AND newer.id>r.id
                               AND newer.status!='failed' AND tn.state='completed')
-                ORDER BY r.node_id""", (canonical_json(failures), scope, cutoff))]
+                ORDER BY r.node_id""", (canonical_json(failures), scope, cutoff)).fetchall()
+        eligible: list[int] = []
+        seen: set[int] = set()
+        for row in rows:
+            nid = row["node_id"]
+            if nid in seen:
+                continue
+            try:
+                data = json.loads(row["data"]) if row["data"] else {}
+            except (TypeError, json.JSONDecodeError):
+                data = {}
+            tier, _ = classify_failure_tier("failed", data)
+            if tier != "env":
+                seen.add(nid)
+                eligible.append(nid)
+        return eligible
 
-    def finish_task(self, ident: int, state: str, report: dict[str, Any], updates: list[dict[str, Any]] | None = None) -> None:
+    def finish_task(self, ident: int, state: str, report: dict[str, Any],
+                    updates: list[dict[str, Any]] | None = None, *,
+                    progress: dict[str, int] | None = None) -> None:
         with self.connect(write=True) as db:
-            db.execute("UPDATE tasks SET state=?,finished=?,report=? WHERE id=?", (state, now(), canonical_json(report), ident))
+            if progress is not None:
+                db.execute(
+                    "UPDATE tasks SET state=?,finished=?,report=?,total=?,done=?,succeeded=?,failed=? WHERE id=?",
+                    (state, now(), canonical_json(report),
+                     int(progress.get("total", 0)), int(progress.get("done", 0)),
+                     int(progress.get("succeeded", 0)), int(progress.get("failed", 0)), ident),
+                )
+            else:
+                db.execute("UPDATE tasks SET state=?,finished=?,report=? WHERE id=?", (state, now(), canonical_json(report), ident))
             scopes = report.get("recommendation_scopes", [])
             self.audit(db, "task_finish", {"id": ident, "state": state, "comparison_groups": len(report.get("comparison", [])),
                                           "updated_recommendation_scopes": scopes})
             if state != "completed":
                 return
             db.execute("""UPDATE nodes SET latest_id=(SELECT r.id FROM results r WHERE r.task_id=? AND r.node_id=nodes.id),
-                          quality_address=COALESCE((SELECT r.endpoint_ip FROM results r WHERE r.task_id=? AND r.node_id=nodes.id),quality_address)
+                          quality_address=COALESCE((
+                              SELECT CASE
+                                  WHEN r.endpoint_ip LIKE '198.18.%' OR r.endpoint_ip LIKE '198.19.%' THEN NULL
+                                  ELSE r.endpoint_ip
+                              END
+                              FROM results r WHERE r.task_id=? AND r.node_id=nodes.id
+                          ),quality_address)
                           WHERE id IN (SELECT node_id FROM results WHERE task_id=?)""", (ident, ident, ident))
+            # Scheme A lifecycle update: 3-tier error weights + 1h dedup + exponential cooldown + soft quarantine
+            cfg = self._settings(db)
+            finished_dt = datetime.now(UTC)
+            finished_iso = finished_dt.isoformat(timespec="milliseconds")
+            lifecycle_rows = db.execute(
+                """SELECT r.node_id, r.status, r.data, n.fail_streak, n.last_fail_counted, n.lifecycle, n.enabled
+                   FROM results r JOIN nodes n ON n.id=r.node_id
+                   WHERE r.task_id=? AND n.deleted IS NULL""",
+                (ident,),
+            ).fetchall()
+            quarantined_ids: list[int] = []
+            for row in lifecycle_rows:
+                status = row["status"]
+                if status == "passed":
+                    new_enabled = 1 if row["lifecycle"] in {"cooldown", "quarantined"} else row["enabled"]
+                    db.execute(
+                        """UPDATE nodes SET fail_streak=0,last_fail_counted=NULL,
+                           cooldown_until=NULL,lifecycle='active',enabled=? WHERE id=?""",
+                        (new_enabled, row["node_id"]),
+                    )
+                    continue
+                try:
+                    rdata = json.loads(row["data"]) if row["data"] else {}
+                except (TypeError, json.JSONDecodeError):
+                    rdata = {}
+                _, weight = classify_failure_tier(status, rdata)
+                if weight <= 0:
+                    continue
+                prev_ts = row["last_fail_counted"]
+                if prev_ts:
+                    try:
+                        prev_dt = datetime.fromisoformat(prev_ts)
+                        if prev_dt.tzinfo is None:
+                            prev_dt = prev_dt.replace(tzinfo=UTC)
+                        if timedelta(0) <= (finished_dt - prev_dt) < timedelta(hours=1):
+                            continue
+                    except (ValueError, TypeError):
+                        pass
+                new_streak = int(row["fail_streak"] or 0) + weight
+                if new_streak >= cfg.fail_quarantine_threshold or row["lifecycle"] == "quarantined":
+                    db.execute(
+                        """UPDATE nodes SET fail_streak=?,last_fail_counted=?,
+                           cooldown_until=NULL,lifecycle='quarantined',enabled=0 WHERE id=?""",
+                        (new_streak, finished_iso, row["node_id"]),
+                    )
+                    if row["lifecycle"] != "quarantined":
+                        quarantined_ids.append(row["node_id"])
+                elif new_streak >= cfg.fail_cooldown_threshold:
+                    step = new_streak - cfg.fail_cooldown_threshold
+                    mult = (1, 2, 6)[min(step, 2)]
+                    cd_until = (finished_dt + timedelta(hours=cfg.cooldown_base_hours * mult)).isoformat(timespec="milliseconds")
+                    db.execute(
+                        """UPDATE nodes SET fail_streak=?,last_fail_counted=?,
+                           cooldown_until=?,lifecycle='cooldown' WHERE id=?""",
+                        (new_streak, finished_iso, cd_until, row["node_id"]),
+                    )
+                else:
+                    db.execute(
+                        """UPDATE nodes SET fail_streak=?,last_fail_counted=?,
+                           cooldown_until=NULL,lifecycle='active' WHERE id=?""",
+                        (new_streak, finished_iso, row["node_id"]),
+                    )
+            if quarantined_ids:
+                self.audit(db, "auto_quarantine", {"task": ident, "ids": quarantined_ids})
             for update in updates or ():
                 source = update["source"]
                 db.execute("""UPDATE node_sources SET eliminated=1
@@ -904,9 +1393,15 @@ class Store:
                 db.execute("DELETE FROM recommendations WHERE scope=?", (scope,))
             if recommendation:
                 for item in recommendation:
-                    db.execute("""INSERT INTO recommendations(scope,node_id,result_id,ranking) VALUES(?,?,?,?)
+                    if item.get("result_id") is None:
+                        continue
+                    db.execute("""INSERT INTO recommendations(scope,node_id,result_id,ranking)
+                                  SELECT ?,?,?,?
+                                  WHERE EXISTS(SELECT 1 FROM nodes WHERE id=?)
+                                    AND EXISTS(SELECT 1 FROM results WHERE id=?)
                                   ON CONFLICT(scope,node_id) DO UPDATE SET result_id=excluded.result_id,ranking=excluded.ranking""",
-                               (item["scope"], item["node_id"], item["result_id"], item["rank"]))
+                               (item["scope"], item["node_id"], item["result_id"], item["rank"],
+                                item["node_id"], item["result_id"]))
 
     def summary(self) -> dict[str, Any]:
         with self.connect() as db:
@@ -918,7 +1413,29 @@ class Store:
             high_ip_quality = db.execute(f"""SELECT count(*) FROM nodes n LEFT JOIN results r ON r.id=n.latest_id
                 JOIN ip_quality_scores q ON q.ip={QUALITY_IP}
                 WHERE n.deleted IS NULL AND n.enabled=1 AND q.score>=80""").fetchone()[0]
-        return {"groups": [dict(row) for row in rows], "tasks": tasks, "high_ip_quality": high_ip_quality}
+            suspected_tun = db.execute("""SELECT count(*) FROM nodes n JOIN results r ON r.id=n.latest_id
+                WHERE n.deleted IS NULL AND n.protocol='cdn' AND r.status='passed'
+                  AND EXISTS (
+                      SELECT 1 FROM json_each(r.data, '$.samples') s
+                      WHERE json_extract(s.value, '$.success') = 1
+                        AND (
+                            json_extract(s.value, '$.proxy_suspected') = 1
+                            OR (json_extract(s.value, '$.tcp_ms') < 3.0 AND json_extract(s.value, '$.tls_ms') > 50.0)
+                        )
+                  )""").fetchone()[0]
+            cfg = self._settings(db)
+        return {
+            "groups": [dict(row) for row in rows],
+            "tasks": tasks,
+            "high_ip_quality": high_ip_quality,
+            "network_status": {
+                "proxy_env": False,
+                "quality_proxy_configured": bool(cfg.quality_proxy_url),
+                "cdn_direct_probe": cfg.cdn_direct_probe,
+                "latency_metric": cfg.latency_metric,
+                "suspected_tun_count": suspected_tun,
+            },
+        }
 
     def quality(self, ip: str, limit: int = 30) -> list[dict[str, Any]]:
         with self.connect() as db:
@@ -977,18 +1494,6 @@ class Store:
     def schedules(self) -> list[dict[str, Any]]:
         with self.connect() as db:
             return [unpack(row, "options") for row in db.execute("SELECT * FROM schedules ORDER BY id")]
-
-    def changes(self, days: int = 7) -> dict[str, Any]:
-        cutoff = (datetime.now(UTC) - timedelta(days=days)).isoformat()
-        with self.connect() as db:
-            rows = db.execute("""SELECT r.*,n.name,n.host FROM results r JOIN tasks t ON t.id=r.task_id
-                                  JOIN nodes n ON n.id=r.node_id WHERE r.tested>=? AND t.state='completed'
-                                  ORDER BY r.task_id,r.scope,r.node_id""", (cutoff,)).fetchall()
-        grouped: dict[tuple[int, str], list[sqlite3.Row]] = {}
-        for row in rows:
-            grouped.setdefault((row["task_id"], row["scope"]), []).append(row)
-        return {"groups": [{"task": key[0], "scope": key[1], "results": [unpack(row, "data") for row in values]}
-                           for key, values in grouped.items()]}
 
     def save_schedule(self, data: dict[str, Any], ident: int | None = None) -> int | None:
         values = (data["name"], data["kind"], data["minutes"], data.get("cron"), data["enabled"], canonical_json(data["options"]))

@@ -113,8 +113,6 @@ def test_cdn_region_latency_applies_before_rank_pagination_and_delivery(tmp_path
         assert first["total"] == second["total"] == 3
         assert first["regions"] == [{"country": "AU", "count": 1}, {"country": "HK", "count": 1}, {"country": "US", "count": 1}]
         assert [row["host"] for row in first["items"] + second["items"]] == ["1.0.0.1", "1.0.0.8", "1.0.0.6"]
-        assert {row["host"] for row in client.post("/api/nodes/addresses", json={"filters": filters}).json()} == {
-            "1.0.0.1", "1.0.0.6", "1.0.0.8"}
         export = client.post("/api/export", json={"format": "txt", "addresses_only": True,
             "filters": filters}).raise_for_status()
         assert export.text.splitlines() == ["1.0.0.1:443", "1.0.0.8:443", "1.0.0.6:443"]
@@ -185,7 +183,7 @@ async def test_udp_echo_timeout_diagnoses_tcp_listener_on_same_port():
         transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(
             asyncio.DatagramProtocol, local_addr=("127.0.0.1", port))
         try:
-            result = await check_relay_target(Settings(relay_host="127.0.0.1", relay_port=port, relay_echo_timeout=0.1))
+            result = await check_relay_target(Settings(relay_mode="echo", relay_host="127.0.0.1", relay_port=port, relay_echo_timeout=0.1))
             assert result == {"status": "echo_timeout", "tcp_reachable": True}
         finally:
             transport.close()

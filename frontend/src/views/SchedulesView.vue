@@ -82,7 +82,7 @@ onMounted(() => run(async () => {
         </fieldset>
         <label class="field">每个来源淘汰数<input v-model.number="options.eliminate" type="number" required min="0" step="1" /><small class="muted">按失败、部分通过、低分的顺序淘汰。该来源今后会跳过已淘汰节点。0 表示本轮保留全部候选。</small></label>
       </template>
-      <label v-if="includesQuality" class="check"><input v-model="options.only_expired" type="checkbox" /> 仅查询过期或缺少的 IP 质量结果</label>
+      <label v-if="includesQuality" class="check span-2"><input v-model="options.only_expired" type="checkbox" /> 仅查询过期或缺少的 IP 质量结果<small v-if="!options.only_expired" class="warning">（取消勾选将每次强刷全部 IP，易耗尽 API 配额并触发超时冷却）</small></label>
       <div class="toolbar"><button class="button primary" :disabled="busy || !form.name.trim()">保存计划</button><button v-if="editing" type="button" class="button" @click="reset">取消编辑</button></div>
     </form>
     <div v-if="plans.length" class="table-wrap"><table class="data-table">

@@ -1,5 +1,8 @@
 import asyncio
 import ipaddress
+import ssl
+from collections.abc import Callable
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from math import isfinite
 from time import monotonic
@@ -125,17 +128,28 @@ def quality_profile(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 class QualityService:
-    def __init__(self, store: Store, settings: Settings, client: httpx.AsyncClient):
+    def __init__(self, store: Store, settings: Settings, client: httpx.AsyncClient, *,
+                 client_provider: Callable[[], Any] | None = None):
         self.store, self.settings, self.client = store, settings, client
+        self._client_provider = client_provider
         sources = (*PROVIDERS, *PUBLIC_PROVIDERS, "ipquery")
         self.next_request = {p: 0.0 for p in sources}
         self.cooldown = {p: 0.0 for p in sources}
         self.cooldown_status = {p: "rate_limited" for p in sources}
         self.consecutive_timeouts = {p: 0 for p in sources}
         self.rate_locks = {p: asyncio.Lock() for p in sources}
+        self.provider_semaphores = {p: asyncio.Semaphore(2) for p in sources}
         self.inflight: dict[tuple[str, str], asyncio.Task[tuple[str, int]]] = {}
         self.keys = {p: store.get_setting(p + "_key", "", secret=True) for p in KEY_PROVIDERS}
         self.offline_geo = OfflineGeoDatabase(store.directory / "geo")
+
+    @asynccontextmanager
+    async def _use_client(self):
+        if self._client_provider is None:
+            yield self.client
+            return
+        async with self._client_provider() as client:
+            yield client
 
     async def check(self, ip: str, *, force: bool = False, turn_type: bool = False,
                     manual: bool = False, cdn_type: bool = False) -> dict[str, Any]:
@@ -212,8 +226,12 @@ class QualityService:
             calls += count
             if count:
                 rows = await self.store.run_async(self.store.quality_profile_rows, ip)
-        succeeded = sum(state in {"passed", "cached"} for state in states.values())
-        status = "passed" if succeeded == len(states) else "partial" if succeeded else "failed"
+        online_states = {name: state for name, state in states.items() if name != "offline"}
+        if online_states:
+            succeeded = sum(state in {"passed", "cached"} for state in online_states.values())
+            status = "passed" if succeeded == len(online_states) else "partial" if succeeded else "failed"
+        else:
+            status = "passed" if offline_cached else "failed"
         current = {}
         for row in rows:
             current.setdefault(row["provider"], row)
@@ -235,7 +253,7 @@ class QualityService:
             self.next_request[name] = monotonic() + settings.quality_interval_seconds
         try:
             spec = {}
-            method = self.client.get
+            use_post = False
             if name == "ipinfo":
                 url = f"https://ipinfo.io/{ip}/json"
                 spec = {"headers": {"Authorization": "Bearer " + key}}
@@ -246,7 +264,7 @@ class QualityService:
                 url = "https://api.ipapi.is/"
                 spec = {"params": {"q": ip}}
                 if key:
-                    method = self.client.post
+                    use_post = True
                     spec = {"json": {"q": ip, "key": key}}
             elif name == "dbip":
                 url = f"https://api.db-ip.com/v2/free/{ip}"
@@ -254,11 +272,18 @@ class QualityService:
                 url = f"https://api.ipquery.io/{ip}"
             else:
                 url = f"https://ipwho.is/{ip}"
-            async with asyncio.timeout(settings.request_timeout):
-                response = await method(url, **spec, follow_redirects=False,
-                                        timeout=httpx.Timeout(settings.request_timeout))
+            timeout_sec = settings.quality_timeout
+            async with self.provider_semaphores[name]:
+                if self.cooldown[name] > monotonic():
+                    return self.cooldown_status[name], 0
+                async with self._use_client() as client:
+                    method = client.post if use_post else client.get
+                    async with asyncio.timeout(timeout_sec):
+                        response = await method(url, **spec, follow_redirects=False,
+                                                timeout=httpx.Timeout(timeout_sec))
             if response.status_code == 429:
                 delay = response.headers.get("Retry-After", "")[:9]
+                self.consecutive_timeouts[name] = 0
                 self.cooldown[name] = monotonic() + max(60, int(delay) if delay.isascii() and delay.isdigit() else 60)
                 self.cooldown_status[name] = "rate_limited"
                 status = "rate_limited"
@@ -269,6 +294,7 @@ class QualityService:
                     raise ValueError
                 if name == "dbip" and candidate.get("errorCode") == "OVER_QUERY_LIMIT":
                     raw = {"errorCode": "OVER_QUERY_LIMIT", "error": "maximum number of queries per day exceeded"}
+                    self.consecutive_timeouts[name] = 0
                     self.cooldown[name] = monotonic() + 3600
                     self.cooldown_status[name] = "rate_limited"
                     status = "rate_limited"
@@ -283,16 +309,30 @@ class QualityService:
                 self.cooldown[name] = 0.0
                 self.cooldown_status[name] = "rate_limited"
         except httpx.HTTPStatusError as exc:
+            self.consecutive_timeouts[name] = 0
             status = "provider_auth" if exc.response.status_code in {401, 403} else "http_error"
         except (TimeoutError, httpx.TimeoutException):
             status = "timeout"
             self.consecutive_timeouts[name] += 1
             if self.consecutive_timeouts[name] >= 3:
+                self.consecutive_timeouts[name] = 0
                 self.cooldown[name] = monotonic() + 45
                 self.cooldown_status[name] = "timeout_cooldown"
         except httpx.HTTPError as exc:
-            status = "tls_failed" if "ssl" in str(exc).lower() or "tls" in str(exc).lower() else "network_error"
+            self.consecutive_timeouts[name] = 0
+            is_tls = False
+            cur: BaseException | None = exc
+            while cur is not None:
+                if isinstance(cur, ssl.SSLError):
+                    is_tls = True
+                    break
+                cur = cur.__cause__ or cur.__context__
+            if not is_tls:
+                msg = str(exc).lower()
+                is_tls = "ssl" in msg or "tls" in msg
+            status = "tls_failed" if is_tls else "network_error"
         except (ValueError, TypeError, OverflowError):
+            self.consecutive_timeouts[name] = 0
             status = "invalid_data"
             data = {}
         await self.store.run_async(self.store.save_quality, ip, name, status, data, raw)

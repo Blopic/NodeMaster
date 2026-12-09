@@ -10,9 +10,10 @@ import struct
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from functools import lru_cache
-from time import perf_counter
+from time import monotonic, perf_counter
 from typing import Any
 from urllib.request import getproxies_environment
+from weakref import WeakKeyDictionary
 
 import h11
 import httpx
@@ -32,6 +33,33 @@ STUN_HEADER = struct.Struct("!HHI12s")
 STUN_ATTRIBUTE = struct.Struct("!HH")
 TLS_PORTS = {443, 2053, 2083, 2087, 2096, 8443}
 IP_RESPONSE_LIMIT = 4096
+MAX_STUN_FRAME_SIZE = 65535
+MAX_UNMATCHED_STUN_FRAMES = 32
+TCP_TARGET_CACHE_TTL = 120.0
+
+_DOH_CACHE: dict[tuple[str, int, str], tuple[float, Any, list[str]]] = {}
+_DOH_INFLIGHT: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[tuple[str, int, str, int], asyncio.Task[list[str]]]] = WeakKeyDictionary()
+
+
+def clear_tcp_target_cache() -> None:
+    _DOH_CACHE.clear()
+    _DOH_INFLIGHT.clear()
+
+
+def _classify_doh_error(exc: BaseException) -> str:
+    if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+        return "timeout"
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"http_{exc.response.status_code}"
+    cur: BaseException | None = exc
+    while cur is not None:
+        if isinstance(cur, ssl.SSLError):
+            return "tls_failed"
+        cur = cur.__cause__ or cur.__context__
+    text = str(exc).lower()
+    if "ssl" in text or "tls" in text:
+        return "tls_failed"
+    return "network_error"
 
 OpenConnection = Callable[[], Awaitable[tuple[asyncio.StreamReader, asyncio.StreamWriter]]]
 
@@ -47,7 +75,8 @@ class TurnTcpRejected(Exception):
         super().__init__(code)
 
 
-async def resolve_tcp_target(host: str, port: int, timeout: float, row: dict[str, Any]) -> list[str]:
+async def resolve_tcp_target(host: str, port: int, timeout: float, row: dict[str, Any], *,
+                             proxy_url: str = "") -> list[str]:
     """Only public addresses may be encoded into a remote TURN XOR-PEER-ADDRESS."""
     row["stage"] = "tcp_peer_dns"
     try:
@@ -71,18 +100,50 @@ async def resolve_tcp_target(host: str, port: int, timeout: float, row: dict[str
         row["peer_local_addresses"] = local
         if local and not all(map(public_address, local)):
             row["peer_dns_warning"] = "non_public_dns_answer"
-        if local and all(map(public_address, local)) and not http_proxy(getproxies_environment()):
+        if local and all(map(public_address, local)) and not proxy_url and not http_proxy(getproxies_environment()):
             addresses = local
             row["peer_dns_source"] = "system"
         else:
             row["peer_dns_source"] = "doh"
-            try:
-                async with asyncio.timeout(timeout):
-                    async with httpx.AsyncClient(trust_env=True, follow_redirects=False) as client:
-                        addresses = await resolve_over_https(client, host, timeout)
-            except (OSError, TimeoutError, ValueError, httpx.HTTPError):
-                row["peer_dns_error"] = "relay_peer_dns_failed"
-                raise ValueError("Public DNS could not resolve the TCP relay target") from None
+            resolver = resolve_over_https
+            cache_key = (host.lower().rstrip("."), port, proxy_url)
+            cached = _DOH_CACHE.get(cache_key)
+            now_mono = monotonic()
+            if cached is not None and cached[0] > now_mono and cached[1] is resolver:
+                addresses = list(cached[2])
+            else:
+                from .sources import DEFAULT_PUBLIC_DNS, FALLBACK_PUBLIC_DNS, PUBLIC_DNS
+                endpoint_count = (1 + len(FALLBACK_PUBLIC_DNS)) if str(PUBLIC_DNS) == DEFAULT_PUBLIC_DNS else 1
+                doh_timeout = max(min(timeout, 4.0), 2.5) if timeout >= 1.0 else max(timeout / endpoint_count, 0.05)
+                outer_timeout = (doh_timeout * endpoint_count + 0.25) if timeout >= 1.0 else (max(timeout, doh_timeout * endpoint_count) + 0.1)
+                loop = asyncio.get_running_loop()
+                loop_inflight = _DOH_INFLIGHT.setdefault(loop, {})
+                flight_key = (*cache_key, id(resolver))
+
+                async def _do_doh() -> list[str]:
+                    client_kwargs: dict[str, Any] = {"follow_redirects": False}
+                    if proxy_url:
+                        client_kwargs.update(trust_env=False, proxy=proxy_url)
+                    else:
+                        client_kwargs["trust_env"] = True
+                    async with asyncio.timeout(outer_timeout):
+                        async with httpx.AsyncClient(**client_kwargs) as client:
+                            resolved = await resolver(client, host, doh_timeout)
+                    _DOH_CACHE[cache_key] = (monotonic() + TCP_TARGET_CACHE_TTL, resolver, list(resolved))
+                    return resolved
+
+                task = loop_inflight.get(flight_key)
+                if task is None or task.done():
+                    task = asyncio.create_task(_do_doh())
+                    loop_inflight[flight_key] = task
+                    task.add_done_callback(lambda done, m=loop_inflight, k=flight_key, t=task:
+                                           m.pop(k, None) if m.get(k) is t else None)
+                try:
+                    addresses = list(await asyncio.shield(task))
+                except (OSError, TimeoutError, ValueError, httpx.HTTPError) as exc:
+                    row["peer_dns_error"] = "relay_peer_dns_failed"
+                    row["peer_dns_detail"] = _classify_doh_error(exc)
+                    raise ValueError("Public DNS could not resolve the TCP relay target") from None
     # TCP Allocate defaults to IPv4. Prefer A answers; do not randomly mix address families.
     ipv4 = [address for address in addresses if ipaddress.ip_address(address).version == 4]
     addresses = ipv4 or addresses
@@ -144,14 +205,18 @@ def parse_attributes(wire: bytes, transaction_id: bytes, key: bytes | None) -> t
 async def read_response(reader: asyncio.StreamReader, method: int, transaction_id: bytes, key: bytes | None
                         ) -> tuple[bool, dict[str, Any]]:
     try:
+        skipped = 0
         while True:
             header = await reader.readexactly(STUN_HEADER.size)
             message_type, size, cookie, identity = STUN_HEADER.unpack(header)
-            if message_type & 0xC000 or size % 4 or cookie != stun.COOKIE:
+            if message_type & 0xC000 or size % 4 or size > MAX_STUN_FRAME_SIZE or cookie != stun.COOKIE:
                 raise TurnTcpProtocolError("Invalid TURN header")
             wire = header + await reader.readexactly(size)
             if identity == transaction_id:
                 break
+            skipped += 1
+            if skipped > MAX_UNMATCHED_STUN_FRAMES:
+                raise TurnTcpProtocolError("Too many unmatched TURN frames")
         message_class = message_type & 0x0110
         if message_type & 0x3EEF != method or message_class not in {stun.Class.RESPONSE, stun.Class.ERROR}:
             raise TurnTcpProtocolError("Unexpected TURN response")

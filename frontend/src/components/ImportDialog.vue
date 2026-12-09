@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, reactive, ref } from 'vue'
 import Modal from './Modal.vue'
-import { errorMessage, protocols, protocolLabel, send, sourceFileLinks, type SourceBatchReport } from '../api'
+import { errorMessage, protocols, protocolLabel, send, sourceFileLinks, type NodeWorkspace, type SourceBatchReport } from '../api'
 
-type ImportReport = { added: number; duplicates: number; restored: number; truncated?: number; task_id?: number; errors?: { row: number; message: string }[] }
+type ImportReport = { added: number; duplicates: number; restored: number; truncated?: number; task_id?: number; errors?: { row: number; message: string }[]; targetWorkspace?: NodeWorkspace }
 const emit = defineEmits<{ close: []; imported: [report: ImportReport]; task: [id: number] }>()
 const props = defineProps<{ linksFirst?: boolean }>()
 const mode = ref<'batch' | 'single' | 'links'>(props.linksFirst ? 'links' : 'batch')
@@ -15,11 +15,11 @@ const report = ref<ImportReport>()
 const linksReport = ref<SourceBatchReport>()
 const links = reactive({ urls: '', kind: 'cdn', format: 'auto', name: '' })
 const pastedLinks = computed(() => sourceFileLinks(batch.content))
-const authenticated = computed(() => ['turn', 'turns', 'socks5', 'http', 'https'].includes(single.protocol))
+const authenticated = computed(() => ['turn', 'turns'].includes(single.protocol))
 const turn = computed(() => ['turn', 'turns', 'stun'].includes(single.protocol))
 function changeProtocol() {
   single.transport = ''
-  single.port = ({ turn: 3478, turns: 5349, stun: 3478, socks5: 1080, http: 8080 } as Record<string, number>)[single.protocol] ?? 443
+  single.port = ({ turn: 3478, turns: 5349, stun: 3478 } as Record<string, number>)[single.protocol] ?? 443
 }
 async function readFile(event: Event) {
   const file = (event.target as HTMLInputElement).files?.[0]
@@ -48,7 +48,9 @@ async function submit() {
       if (result.task_id && !result.errors.length && !result.duplicates) emit('task', result.task_id)
       else linksReport.value = result
     } else if (mode.value === 'batch') {
-      const result = await send<ImportReport>('/api/import', { ...batch, kind: batch.format === 'cidr' ? 'cdn' : batch.kind, name: batch.name.trim() || null })
+      const kind = batch.format === 'cidr' ? 'cdn' : batch.kind
+      const result = await send<ImportReport>('/api/import', { ...batch, kind, name: batch.name.trim() || null })
+      result.targetWorkspace = kind === 'cdn' ? 'cdn' : 'turn'
       if (result.errors?.length) report.value = result
       else emit('imported', result)
     } else {
@@ -56,8 +58,10 @@ async function submit() {
       const config: Record<string, string> = {}
       if (authenticated.value && username) config.username = username
       if (authenticated.value && password) config.password = password
-      emit('imported', await send<ImportReport>('/api/nodes', { name, protocol, host: host.trim(), port, transport: transport || null,
-        config, notes, tags: tags.split(/[,，]/).map(tag => tag.trim()).filter(Boolean) }))
+      const res = await send<ImportReport>('/api/nodes', { name, protocol, host: host.trim(), port, transport: transport || null,
+        config, notes, tags: tags.split(/[,，]/).map(tag => tag.trim()).filter(Boolean) })
+      res.targetWorkspace = protocol === 'cdn' ? 'cdn' : 'turn'
+      emit('imported', res)
     }
   } catch (e) { error.value = errorMessage(e) }
   finally { busy.value = false }
@@ -93,7 +97,7 @@ function chooseMode(value: typeof mode.value) {
       <template v-if="mode === 'links'">
         <div class="form-grid">
           <label class="field">来源类型<select v-model="links.kind" @change="links.format = 'auto'"><option value="cdn">优选 IP 来源</option><option value="nodes">节点与订阅</option></select></label>
-          <label class="field">文件格式<select v-model="links.format"><option value="auto">自动识别</option><option value="txt">TXT</option><option value="csv">CSV</option><option value="json">JSON</option><option value="yaml">YAML / Clash</option><option v-if="links.kind === 'cdn'" value="cidr">CIDR</option></select></label>
+          <label class="field">文件格式<select v-model="links.format"><option value="auto">自动识别</option><option value="txt">TXT</option><option value="csv">CSV</option><option value="json">JSON</option><option value="yaml">YAML</option><option v-if="links.kind === 'cdn'" value="cidr">CIDR</option></select></label>
         </div>
         <label class="field">来源名称前缀（可选）<input v-model="links.name" maxlength="80" /></label>
         <label class="field">选择直链列表文件<input type="file" accept=".txt,text/plain" @change="readFile" /></label>
@@ -101,8 +105,8 @@ function chooseMode(value: typeof mode.value) {
       </template>
       <template v-else-if="mode === 'batch'">
         <div class="form-grid">
-          <label class="field">数据类型<select v-model="batch.kind" @change="batch.format = 'auto'"><option value="nodes">代理与 TURN / STUN</option><option value="cdn">CDN 候选 IP 或域名</option></select></label>
-          <label class="field">导入格式<select v-model="batch.format"><option value="auto">自动识别</option><option value="txt">TXT / URI</option><option value="csv">CSV</option><option value="json">JSON</option><option value="yaml">YAML / Clash</option><option v-if="batch.kind === 'cdn'" value="cidr">CIDR</option></select></label>
+          <label class="field">数据类型<select v-model="batch.kind" @change="batch.format = 'auto'"><option value="nodes">TURN / STUN 节点</option><option value="cdn">CDN 候选 IP 或域名</option></select></label>
+          <label class="field">导入格式<select v-model="batch.format"><option value="auto">自动识别</option><option value="txt">TXT / URI</option><option value="csv">CSV</option><option value="json">JSON</option><option value="yaml">YAML</option><option v-if="batch.kind === 'cdn'" value="cidr">CIDR</option></select></label>
           <label class="field">为本次导入命名（可选）<input v-model="batch.name" maxlength="100" placeholder="例如：自用节点" /></label>
         </div>
         <label class="field">选择文本文件<input type="file" accept=".txt,.csv,.json,.yaml,.yml,.conf,text/plain" @change="readFile" /></label>

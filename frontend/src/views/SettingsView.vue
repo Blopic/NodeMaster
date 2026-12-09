@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { Save, Shield, Route } from 'lucide-vue-next'
-import { dateLabel, diagnosticLabel, errorMessage, metric, recommendationLabels, relayModes, request, send, type RecommendationWeights, type RelayMode } from '../api'
+import { dateLabel, diagnosticLabel, errorMessage, formatBytes, metric, recommendationLabels, relayModes, request, send, type MaintenanceStatus, type RecommendationWeights, type RelayMode } from '../api'
 
 type Section = 'cdn' | 'execution' | 'ranking' | 'quality'
 type Numeric = { key: string; label: string; min: number; max: number; step?: number }
@@ -20,6 +20,11 @@ const execution: Numeric[] = [
   { key: 'download_duration', label: '单次下载时限（秒）', min: 0.5, max: 15, step: 0.1 },
   { key: 'turn_concurrency', label: 'TURN 并发', min: 1, max: 20 },
   { key: 'max_candidates', label: 'CIDR 网段抽样数', min: 1, max: 256 },
+  { key: 'backup_keep_count', label: '自动保留备份份数', min: 1, max: 50 },
+  { key: 'history_retention_days', label: '历史事件与已删结果保留（天）', min: 1, max: 3650 },
+  { key: 'fail_cooldown_threshold', label: '冷却连续失败阈值（硬错计2）', min: 1, max: 20 },
+  { key: 'fail_quarantine_threshold', label: '软隔离连续失败阈值', min: 2, max: 50 },
+  { key: 'cooldown_base_hours', label: '首次冷却时长（小时，1x/2x/6x）', min: 0.5, max: 168, step: 0.5 },
 ]
 const ranking: Numeric[] = [
   { key: 'latency_target', label: '评分延迟基准（ms）', min: 1, max: 5000, step: 0.1 },
@@ -30,6 +35,8 @@ const ranking: Numeric[] = [
   { key: 'top_n', label: '推荐列表 Top N', min: 1, max: 500 },
 ]
 const qualityOptions: Numeric[] = [
+  { key: 'quality_timeout', label: '质量查询超时（秒）', min: 1, max: 60, step: 0.5 },
+  { key: 'source_timeout', label: '订阅/来源下载超时（秒）', min: 1, max: 60, step: 0.5 },
   { key: 'quality_cache_hours', label: '缓存有效期（小时）', min: 1, max: 8760 },
   { key: 'quality_retention_days', label: '查询记录保留（天）', min: 1, max: 3650 },
   { key: 'quality_interval_seconds', label: '同一服务查询间隔（秒）', min: 1, max: 60, step: 0.1 },
@@ -45,6 +52,12 @@ type Settings = Record<string, string | number | boolean> & {
   latency_metric: 'tcp' | 'ttfb'
   location_priority: 'edge_first' | 'database_first'
   two_stage_speedtest: boolean
+  cdn_direct_probe: boolean
+  quality_proxy_url: string
+  quality_timeout: number
+  source_timeout: number
+  backup_keep_count: number
+  history_retention_days: number
   weights: Record<keyof typeof weights, number>
   recommendation_weights: RecommendationWeights
   relay_mode: RelayMode
@@ -76,12 +89,16 @@ const directExit = ref<ExitResult>()
 const proxyExit = ref<ExitResult>()
 const providers = { ipinfo: 'IPinfo', abuseipdb: 'AbuseIPDB', ipapi: 'ipapi.is（可选）' }
 const speedPresets = [
-  { name: '极速初筛', values: { attempts: 1, retries: 0, latency_metric: 'tcp', download_bytes: 262144, download_duration: 1, cdn_concurrency: 30, download_concurrency: 2, two_stage_speedtest: true } },
-  { name: '常规平衡', values: { attempts: 2, retries: 1, latency_metric: 'tcp', download_bytes: 1048576, download_duration: 2.5, cdn_concurrency: 10, download_concurrency: 3, two_stage_speedtest: true } },
+  { name: '极速初筛', values: { attempts: 1, retries: 0, latency_metric: 'ttfb', download_bytes: 262144, download_duration: 1, cdn_concurrency: 20, download_concurrency: 2, two_stage_speedtest: true } },
+  { name: '常规平衡', values: { attempts: 2, retries: 1, latency_metric: 'ttfb', download_bytes: 1048576, download_duration: 2.5, cdn_concurrency: 10, download_concurrency: 3, two_stage_speedtest: true } },
   { name: '精准测速', values: { attempts: 3, retries: 1, latency_metric: 'ttfb', download_bytes: 5242880, download_duration: 8, cdn_concurrency: 8, download_concurrency: 2, two_stage_speedtest: true } },
 ] as const
 const offlineGeo = ref<OfflineGeoStatus>()
 const offlineGeoBusy = ref(false)
+const maintenance = ref<MaintenanceStatus>()
+const cleanupBusy = ref(false)
+const nodeMaintScope = ref<'all' | 'cdn' | 'turn'>('turn')
+const includeQuarantined = ref(false)
 const targetBusy = ref(false)
 const targetMessage = ref('')
 const savedTarget = ref('')
@@ -143,7 +160,46 @@ async function load() {
     receive(await request<SettingsResponse>('/api/settings'))
     usage.value = (await request<{ records: typeof usage.value }>('/api/ip-quality/usage')).records
     offlineGeo.value = await request<OfflineGeoStatus>('/api/quality/offline-geo').catch(() => undefined)
+    maintenance.value = await request<MaintenanceStatus>('/api/maintenance/status').catch(() => undefined)
   } catch (e) { error.value = errorMessage(e) }
+}
+async function runCleanup() {
+  if (cleanupBusy.value) return
+  cleanupBusy.value = true; error.value = ''; notice.value = ''
+  try {
+    const res = await send<{ quality_deleted: number; results_deleted: number; events_deleted: number; backups_deleted: number; backups_freed_bytes: number; status: MaintenanceStatus }>('/api/maintenance/cleanup')
+    maintenance.value = res.status
+    notice.value = `清理完成：质量记录 ${res.quality_deleted} 条、历史结果 ${res.results_deleted} 条、任务事件 ${res.events_deleted} 条、旧备份 ${res.backups_deleted} 份（释放 ${formatBytes(res.backups_freed_bytes)}）。说明：此操作仅清理超期历史，不会删除已移出节点。`
+  } catch (e) { error.value = errorMessage(e) }
+  finally { cleanupBusy.value = false }
+}
+async function restoreDeletedNodes() {
+  if (cleanupBusy.value) return
+  const label = { all: '全部', cdn: 'CDN', turn: 'TURN / STUN' }[nodeMaintScope.value]
+  if (!window.confirm(`恢复「${label}」分类下所有已移出（软删除）节点并清除来源淘汰标记${includeQuarantined.value ? '（同时复活冷却/软隔离节点）' : ''}？`)) return
+  cleanupBusy.value = true; error.value = ''; notice.value = ''
+  try {
+    const res = await send<{ restored: number; reactivated: number; eliminated_cleared: number; status: MaintenanceStatus }>('/api/nodes/restore', {
+      workspace: nodeMaintScope.value, include_quarantined: includeQuarantined.value,
+    })
+    maintenance.value = res.status
+    notice.value = `恢复完成：已移出节点恢复 ${res.restored} 条，冷却/软隔离复活 ${res.reactivated} 条，清除淘汰标记 ${res.eliminated_cleared} 条。`
+  } catch (e) { error.value = errorMessage(e) }
+  finally { cleanupBusy.value = false }
+}
+async function purgeDeletedNodes() {
+  if (cleanupBusy.value) return
+  const label = { all: '全部', cdn: 'CDN', turn: 'TURN / STUN' }[nodeMaintScope.value]
+  if (!window.confirm(`彻底物理清除「${label}」分类下所有已移出（软删除）节点及其历史测速记录，并重置对应淘汰标记？清除前会自动备份数据库，此操作不可撤销。`)) return
+  cleanupBusy.value = true; error.value = ''; notice.value = ''
+  try {
+    const res = await send<{ purged: number; results_deleted: number; sources_unlinked: number; eliminated_cleared: number; status: MaintenanceStatus }>('/api/nodes/purge', {
+      workspace: nodeMaintScope.value, clear_eliminated: true, confirm: true,
+    })
+    maintenance.value = res.status
+    notice.value = `物理清除完成（已先自动备份）：删除节点 ${res.purged} 条、关联历史 ${res.results_deleted} 条、来源关联 ${res.sources_unlinked} 条，清除淘汰标记 ${res.eliminated_cleared} 条。现在可重新刷新订阅导入。`
+  } catch (e) { error.value = errorMessage(e) }
+  finally { cleanupBusy.value = false }
 }
 async function updateOfflineGeo() {
   if (offlineGeoBusy.value) return
@@ -266,8 +322,8 @@ onMounted(load)
           </div>
           <div class="toolbar">
             <template v-if="settings.relay_mode === 'tcp'">
+              <button type="button" class="button" :disabled="targetBusy || busy" @click="useTcpTarget('1.1.1.1')">使用公网 IP 1.1.1.1:80（推荐，免 DNS）</button>
               <button type="button" class="button" :disabled="targetBusy || busy" @click="useTcpTarget('cp.cloudflare.com')">使用 cp.cloudflare.com:80</button>
-              <button type="button" class="button" :disabled="targetBusy || busy" @click="useTcpTarget('1.1.1.1')">使用公网 IP 1.1.1.1:80（无需 DNS）</button>
             </template>
             <button v-else type="button" class="button" :disabled="targetBusy || busy" @click="useStunTarget">使用 Cloudflare STUN</button>
             <button type="button" class="button" :disabled="targetBusy || busy || !canCheckTarget" @click="checkTarget">{{ targetBusy ? '正在验证…' : '从本机验证目标' }}</button>
@@ -279,10 +335,25 @@ onMounted(load)
       <template v-else-if="tab === 'execution'">
         <div class="settings-block"><h3>测速调度与地区口径</h3><div class="form-grid">
           <label class="field">地区归类优先级<select v-model="settings.location_priority"><option value="edge_first">实测机房优先</option><option value="database_first">IP 归属库优先</option></select></label>
-          <label class="field">延迟口径<select v-model="settings.latency_metric"><option value="tcp">TCP 连接延迟</option><option value="ttfb">HTTP 首字节延迟（TTFB）</option></select></label>
+          <label class="field">延迟口径<select v-model="settings.latency_metric"><option value="ttfb">HTTP 首字节延迟（TTFB，推荐）</option><option value="tcp">TCP 连接延迟（代理/TUN 下会失真）</option></select></label>
+          <label class="check span-2"><input v-model="settings.cdn_direct_probe" type="checkbox" /> 节点测速（CDN / TURN / STUN）强制直连（忽略本机 HTTP/HTTPS 代理环境变量；系统级 TUN 仍需关闭或分流）</label>
           <label class="check span-2"><input v-model="settings.two_stage_speedtest" type="checkbox" /> 批量 CDN 测速采用两阶段流程（高并发初筛，通过后低并发下载）</label>
         </div><p class="muted">两阶段流程将下载并发与连通初筛分开，减少并发下载抢占带宽。单节点测速仍直接执行完整测速。</p></div>
         <div class="settings-block"><h3>任务与限制</h3><div class="form-grid"><label v-for="field in execution" :key="field.key" class="field">{{ field.label }}<input v-model.number="settings[field.key]" type="number" :min="field.min" :max="field.max" :step="field.step ?? 1" required /></label></div></div>
+        <div v-if="maintenance" class="offline-geo-status" role="status">
+          <div>
+            <strong>本地数据与备份维护</strong>
+            <p class="muted">数据库：{{ formatBytes(maintenance.db_bytes) }} · 备份：{{ maintenance.backup_count }} 份（{{ formatBytes(maintenance.backup_bytes) }}）· 自动保留最近 {{ settings.backup_keep_count }} 份备份及 {{ settings.history_retention_days }} 天历史。</p>
+            <p class="muted">已移出（软删除）：{{ maintenance.deleted_total ?? 0 }} 条（CDN {{ maintenance.deleted_cdn ?? 0 }} / TURN {{ maintenance.deleted_turn ?? 0 }}）· 来源淘汰标记：{{ maintenance.eliminated_count ?? 0 }} · 冷却中：{{ maintenance.cooldown_count ?? 0 }} · 已软隔离：{{ maintenance.quarantined_count ?? 0 }}</p>
+            <div class="toolbar">
+              <label class="field">操作范围<select v-model="nodeMaintScope"><option value="turn">仅 TURN / STUN</option><option value="cdn">仅 CDN</option><option value="all">全部节点</option></select></label>
+              <label class="check"><input v-model="includeQuarantined" type="checkbox" /> 恢复时一并复活冷却/软隔离节点</label>
+              <button type="button" class="button" :disabled="cleanupBusy || busy" @click="restoreDeletedNodes">恢复已移出节点</button>
+              <button type="button" class="button danger" :disabled="cleanupBusy || busy" @click="purgeDeletedNodes">彻底清除已移出</button>
+            </div>
+          </div>
+          <button type="button" class="button" :disabled="cleanupBusy || busy" @click="runCleanup">{{ cleanupBusy ? '清理中…' : '立即清理旧数据' }}</button>
+        </div>
         <p class="muted">查询和导入节点时不会测速。可在节点管理中给单个节点测速，或批量测速。</p>
       </template>
       <template v-else-if="tab === 'ranking'">
@@ -301,7 +372,8 @@ onMounted(load)
       <template v-else>
         <div class="settings-block"><h3><Shield :size="17" aria-hidden="true" /> 查询服务</h3><p class="muted">公网 IP 会发送给已启用的查询服务。已保存的密钥不会回显。</p>
           <div class="offline-geo-status" role="status"><div><strong>离线 IP 地区与 ASN 库</strong><p class="muted">国家库：{{ geoAvailable('country') ? '可用' : '未安装' }} · ASN 库：{{ geoAvailable('asn') ? '可用' : '未安装' }}<span v-if="geoUpdated('country')"> · 国家库更新于 {{ dateLabel(geoUpdated('country')!) }}</span><span v-if="geoUpdated('asn')"> · ASN 库更新于 {{ dateLabel(geoUpdated('asn')!) }}</span></p><p v-if="offlineGeo?.message" class="muted">{{ offlineGeo.message }}</p><p v-if="offlineGeo?.source_label === 'DB-IP Lite MMDB'" class="muted">数据来源：DB-IP Lite，{{ offlineGeo.license || 'CC BY 4.0' }}。<a :href="offlineGeo.source?.country || 'https://db-ip.com'" target="_blank" rel="noreferrer">IP Geolocation by DB-IP</a><span v-if="offlineGeo.license_url"> · <a :href="offlineGeo.license_url" target="_blank" rel="noreferrer">许可条款</a></span> · 地区信息仅供参考。</p></div><button type="button" class="button" :disabled="offlineGeoBusy" @click="updateOfflineGeo">{{ offlineGeoBusy ? '更新中…' : offlineGeo?.available ? '检查更新' : '下载离线库' }}</button></div>
-          <p class="muted">CDN 地区筛选优先使用实测边缘机房；没有实测边缘时才回退到 IP 归属地。</p>
+          <p class="muted">{{ settings.location_priority === 'database_first' ? '当前为「IP 归属库优先」：优先显示离线/在线 IP 数据库地区，实测边缘机房作为辅助来源（可在「任务与限制」切换）。' : '当前为「实测机房优先」：CDN 地区筛选优先使用实测边缘机房，没有实测边缘时回退到 IP 归属地（可在「任务与限制」切换）。' }}</p>
+          <div class="form-grid"><label class="field span-2">质量查询 / 订阅刷新 / DoH 专用代理（可选，双通道）<input v-model.trim="settings.quality_proxy_url" type="text" maxlength="1024" spellcheck="false" autocomplete="off" placeholder="留空则沿用环境变量/系统代理，例如 http://127.0.0.1:7897" /><small class="muted">仅作用于 IP 质量查询、远程订阅刷新、DoH 与离线库更新，不影响已开启“强制直连”的 CDN 测速。</small></label></div>
           <label class="check"><input v-model="settings.quality_cdn_third_party_enabled" type="checkbox" /> CDN 优选节点测速时查询第三方 IP 质量</label>
           <p class="muted">关闭后，CDN 测速通过响应头和基础地区数据识别边缘位置。可在节点详情手动查询 IP 质量。</p>
           <div class="toolbar">
@@ -319,7 +391,7 @@ onMounted(load)
           <details v-if="usage.length"><summary>本月服务查询记录</summary><ul><li v-for="row in usage" :key="row.provider + row.status">{{ row.provider }} · {{ row.status }} · {{ row.count }}</li></ul></details>
         </div>
         <div class="settings-block"><h3><Route :size="17" aria-hidden="true" /> 出口 IP 查询</h3><p class="muted">直连出口和经本地代理的出口独立查询。代理地址仅用于本次查询。</p>
-          <div class="form-grid"><label class="field">IP 查询 HTTPS 地址<input v-model="settings.exit_url" type="url" maxlength="1500" required /></label><label class="field">本地代理地址<input v-model="proxy" type="password" autocomplete="off" placeholder="http://127.0.0.1:7890" /></label></div>
+          <div class="form-grid"><label class="field">IP 查询 HTTPS 地址<input v-model="settings.exit_url" type="url" maxlength="1500" required /></label><label class="field">本地代理地址（仅本次查询）<input v-model="proxy" type="text" spellcheck="false" autocomplete="off" placeholder="http://127.0.0.1:7897" /></label></div>
           <div class="toolbar"><button type="button" class="button" :disabled="exitBusy" @click="checkExit('direct')">查询直连出口</button><button type="button" class="button" :disabled="exitBusy || !proxy.trim()" @click="checkExit('proxy')">查询代理出口</button></div>
           <p v-if="exitError" class="error-text" role="alert">{{ exitError }}</p>
           <dl v-if="directExit || proxyExit" class="details-grid" aria-live="polite">

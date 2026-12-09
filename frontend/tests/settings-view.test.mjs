@@ -21,3 +21,11 @@ test('advanced CDN values are collapsible and unsaved changes are visible', () =
   assert.match(source, /<details[\s\S]*TLS SNI/)
   assert.match(source, /有未保存更改/)
 })
+
+test('settings expose dual-channel proxy, quality timeout, maintenance cleanup, and ttfb presets', () => {
+  for (const key of ['cdn_direct_probe', 'quality_proxy_url', 'quality_timeout', 'backup_keep_count', 'history_retention_days', '/api/maintenance/cleanup']) {
+    assert.ok(source.includes(key), 'missing ' + key)
+  }
+  assert.doesNotMatch(source, /latency_metric: 'tcp',/)
+  assert.doesNotMatch(source, /本地代理地址[\s\S]{0,80}type="password"/)
+})

@@ -2,8 +2,8 @@
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import Modal from './Modal.vue'
 import RelayCapabilities from './RelayCapabilities.vue'
-import { dateLabel, detectionLevelLabel, detectionLevels, diagnosticLabel, endpoint, errorMessage, ipTypeLabel, locationLabel, metric, protocolLabel, qualityProviderLabel, relayStatusLabel, request, send, stateLabel, tcpStepLabel,
-  type DetectionLevel, type NodeDetail, type QualityCheck, type QualityProfile } from '../api'
+import { dateLabel, detectionLevelLabel, diagnosticLabel, endpoint, errorMessage, ipTypeLabel, locationLabel, metric, protocolLabel, qualityProviderLabel, request, send, stateLabel, tcpStepLabel,
+  type NodeDetail, type QualityCheck, type QualityProfile } from '../api'
 
 const props = defineProps<{ id: number }>()
 const emit = defineEmits<{ close: []; qualityChecked: [] }>()
@@ -21,7 +21,8 @@ const activeScope = ref('')
 const config = ref<{ config: unknown; original: unknown }>()
 const labels: Record<string, string> = {
   peer_local_addresses: '本地 DNS 结果', relay_peer_addresses: '公网目标地址', peer_dns_source: '目标解析方式',
-  peer_dns_warning: 'DNS 诊断', turn_reason: 'TURN 错误原因', protocol_detail: '协议错误详情',
+  peer_dns_warning: 'DNS 诊断', peer_dns_detail: 'DoH 失败明细', proxy_suspected: '疑似经过代理/TUN',
+  turn_reason: 'TURN 错误原因', protocol_detail: '协议错误详情',
   tcp_allocate_ok: 'TCP Allocate', permission_ok: 'CreatePermission', tcp_connect_ok: 'Connect',
   connection_bind_ok: 'ConnectionBind', tls_server_hello: '收到 TLS ServerHello',
   endpoint_reachable: '端点可达', protocol_response: '协议响应', binding_ok: 'STUN Binding',
@@ -43,7 +44,16 @@ const reasons: Record<string, string> = { timeout: '超时', dns_failed: '域名
   verified: '已验证', required: '需要凭据', rejected: '凭据被拒绝', not_required: '未要求凭据' }
 const valueLabel = (value: unknown) => typeof value === 'boolean' ? (value ? '是' : '否') :
   typeof value === 'string' ? (reasons[value] ?? diagnosticLabel(value)) : Array.isArray(value) ? value.join(' · ') : value == null ? '—' : String(value)
-const levelLabel = (level: string | null) => level ? detectionLevels[level as DetectionLevel] ?? 'HTTP 测速' : '—'
+const edgeLocation = computed(() => {
+  if (node.value?.location?.colo) return node.value.location
+  if (node.value?.alternate_location?.colo) return node.value.alternate_location
+  return null
+})
+const dbLocation = computed(() => {
+  if (node.value?.quality?.location) return node.value.quality.location
+  if (node.value?.location && node.value.location.provider !== 'cloudflare') return node.value.location
+  return node.value?.database_location ?? (node.value?.alternate_location?.provider !== 'cloudflare' ? node.value?.alternate_location : null) ?? null
+})
 const scopes = computed(() => [...new Set(history.value.flatMap(item => item.scope === null ? [] : [item.scope]))])
 const sameScope = computed(() => history.value.filter(item => item.scope === activeScope.value))
 const result = computed(() => sameScope.value.find(item => item.id === selectedResult.value) ?? sameScope.value[0])
@@ -61,7 +71,11 @@ async function load(filter = false) {
   error.value = ''
   const params = new URLSearchParams()
   if (filter && range.start) params.set('start', new Date(range.start + 'T00:00:00+08:00').toISOString().replace('Z', '+00:00'))
-  if (filter && range.end) params.set('end', new Date(range.end + 'T23:59:59.999+08:00').toISOString().replace('Z', '+00:00'))
+  if (filter && range.end) {
+    const nextDay = new Date(range.end + 'T00:00:00+08:00')
+    nextDay.setUTCDate(nextDay.getUTCDate() + 1)
+    params.set('end', nextDay.toISOString().replace('Z', '+00:00'))
+  }
   try {
     node.value = await request<NodeDetail>('/api/nodes/' + props.id + '?' + params)
     history.value = node.value.history
@@ -99,7 +113,7 @@ onMounted(() => void load())
     <p v-if="error" class="error-text" role="alert">{{ error }}</p>
     <p v-if="loading" class="empty-state" role="status">正在读取节点详情…</p>
     <div v-if="node" class="stack detail-stack">
-      <div class="toolbar"><span class="state-chip" :data-state="node.status">{{ relayStatusLabel(node.status, node.relay_error) }}</span><span>{{ protocolLabel(node.protocol) }} / {{ node.transport.toUpperCase() }}</span><code>{{ endpoint(node.host, node.port) }}</code><RelayCapabilities v-if="node.protocol === 'turn' || node.protocol === 'turns'" :capabilities="node.relay_capabilities" /></div>
+      <div class="toolbar"><span class="state-chip" :data-state="node.status">{{ stateLabel(node.status) }}</span><span>{{ protocolLabel(node.protocol) }} / {{ node.transport.toUpperCase() }}</span><code>{{ endpoint(node.host, node.port) }}</code><RelayCapabilities v-if="node.protocol === 'turn' || node.protocol === 'turns'" :capabilities="node.relay_capabilities" /></div>
       <div class="segmented" aria-label="详情类别">
         <button type="button" :aria-pressed="tab === 'result'" @click="tab = 'result'">检测结果</button>
         <button type="button" :aria-pressed="tab === 'history'" @click="tab = 'history'">历史</button>
@@ -115,7 +129,7 @@ onMounted(() => void load())
             <div><dt>成功率</dt><dd>{{ metric(latest.success_rate, '%') }}</dd></div>
             <div><dt>评分</dt><dd>{{ metric(latest.score) }}</dd></div>
             <template v-if="latestSample">
-              <div v-for="key in ['http_status', 'cdn_colo', 'allocate_ok', 'relay_ok', 'relay_exit_ip', 'relay_exit_matches_entry', 'resolved_ip', 'relay_peer', 'peer_local_addresses', 'peer_dns_source', 'peer_dns_warning', 'turn_error', 'turn_reason', 'error', 'binding_error']" v-show="latestSample[key] != null" :key="key"><dt>{{ labels[key] }}</dt><dd>{{ valueLabel(latestSample[key]) }}</dd></div>
+              <div v-for="key in ['http_status', 'cdn_colo', 'tcp_ms', 'tls_ms', 'ttfb_ms', 'proxy_suspected', 'allocate_ok', 'relay_ok', 'relay_exit_ip', 'relay_exit_matches_entry', 'resolved_ip', 'relay_peer', 'peer_local_addresses', 'peer_dns_source', 'peer_dns_warning', 'peer_dns_detail', 'turn_error', 'turn_reason', 'error', 'binding_error']" v-show="latestSample[key] != null" :key="key"><dt>{{ labels[key] }}</dt><dd>{{ valueLabel(latestSample[key]) }}</dd></div>
             </template>
           </dl>
           <ol v-if="Array.isArray(latestSample?.tcp_steps)" class="plain-list"><li v-for="(step, index) in latestSample.tcp_steps" :key="index">{{ tcpStepLabel(step) }}</li></ol>
@@ -134,13 +148,13 @@ onMounted(() => void load())
           <label class="field">结束日期<input v-model="range.end" type="date" :min="range.start || undefined" /></label>
           <button class="button">查询</button>
         </form>
-        <label v-if="scopes.length > 1" class="field scope-field">检测条件<select v-model="activeScope"><option v-for="(scope, index) in scopes" :key="scope" :value="scope">条件 {{ index + 1 }} · {{ levelLabel(history.find(row => row.scope === scope)?.level ?? null) }}</option></select></label>
+        <label v-if="scopes.length > 1" class="field scope-field">检测条件<select v-model="activeScope"><option v-for="(scope, index) in scopes" :key="scope" :value="scope">条件 {{ index + 1 }} · {{ detectionLevelLabel(history.find(row => row.scope === scope)?.level ?? null, history.find(row => row.scope === scope)?.data.target?.relay_mode) }}</option></select></label>
         <div v-if="chart.points.length" class="chart"><span class="muted">{{ metric(chart.max, ' ms') }}</span>
           <svg viewBox="0 0 600 110" role="img" aria-label="同条件下历史延迟折线图"><path d="M16 98H584 M16 58H584 M16 18H584" class="chart-grid"/><polyline :points="chart.line" class="chart-line"/><circle v-for="point in chart.points" :key="point.id" :cx="point.x" :cy="point.y" r="3.5" class="chart-point" /></svg>
         </div>
         <div v-if="sameScope.length" class="table-wrap"><table class="data-table"><thead><tr><th>检测时间</th><th>等级</th><th>状态</th><th>延迟</th><th>成功率</th><th>评分</th></tr></thead>
           <tbody><tr v-for="item in sameScope" :key="item.id"><td><button class="text-button" type="button" @click="selectedResult = item.id">{{ dateLabel(item.tested) }}</button></td>
-            <td>{{ levelLabel(item.level) }}</td><td>{{ stateLabel(item.status) }}<small v-if="item.task_state !== 'completed'" class="muted block">任务{{ stateLabel(item.task_state) }} · 仅供查看</small></td><td>{{ metric(item.latency, ' ms') }}</td><td>{{ metric(item.success_rate, '%') }}</td><td>{{ metric(item.score) }}</td></tr></tbody></table></div>
+            <td>{{ detectionLevelLabel(item.level, item.data.target?.relay_mode) }}</td><td>{{ stateLabel(item.status) }}<small v-if="item.task_state !== 'completed'" class="muted block">任务{{ stateLabel(item.task_state) }} · 仅供查看</small></td><td>{{ metric(item.latency, ' ms') }}</td><td>{{ metric(item.success_rate, '%') }}</td><td>{{ metric(item.score) }}</td></tr></tbody></table></div>
         <p v-else class="empty-state">所选日期没有检测记录。</p>
         <details v-if="result"><summary>分阶段结果 · {{ dateLabel(result.tested) }}</summary>
           <p class="muted">平均延迟 {{ metric(result.data.average_ms as number | null, ' ms') }} · 波动 {{ metric(result.jitter, ' ms') }} · 超时 {{ result.data.timeouts ?? 0 }} 次</p>
@@ -152,11 +166,11 @@ onMounted(() => void load())
       </section>
 
       <section v-else class="detail-section">
-        <header class="panel-heading"><div><h3>IP 质量</h3><p class="muted">{{ node.quality_ip ? '节点端点 IP：' + node.quality_ip : '查询时解析域名' }}</p></div><label class="check"><input v-model="forceQuality" type="checkbox" /> 强制刷新缓存</label><button type="button" class="button" :disabled="busy" @click="refreshQuality">{{ busy ? '查询中…' : '查询 IP 质量' }}</button></header>
+        <header class="panel-heading"><div><h3>IP 质量</h3><p class="muted">{{ node.quality_ip ? '节点端点 IP：' + node.quality_ip : '查询时解析域名' }}</p></div><div class="toolbar"><label class="check"><input v-model="forceQuality" type="checkbox" /> 强制刷新缓存</label><button type="button" class="button" :disabled="busy" @click="refreshQuality">{{ busy ? '查询中…' : '查询 IP 质量' }}</button></div></header>
         <p class="muted">查询仅发送端点的公网 IP。数据源的判断可能不同。</p><p v-if="info" role="status">{{ info }}</p>
         <dl class="details-grid">
-          <div v-if="node.location?.colo"><dt>实测 CDN 边缘</dt><dd>{{ locationLabel(node.location) }}</dd></div>
-          <div><dt>IP 数据库地区</dt><dd>{{ locationLabel(node.quality?.location ?? node.database_location) }}<small v-if="node.quality?.location" class="muted block">{{ qualityProviderLabel(node.quality.location.provider) }}</small><a v-if="(node.quality?.location ?? node.database_location)?.provider === 'dbip'" class="muted block" href="https://db-ip.com" target="_blank" rel="noreferrer">IP Geolocation by DB-IP</a></dd></div>
+          <div v-if="edgeLocation"><dt>实测 CDN 边缘</dt><dd>{{ locationLabel(edgeLocation) }}</dd></div>
+          <div><dt>IP 数据库地区</dt><dd>{{ locationLabel(dbLocation) }}<small v-if="dbLocation?.provider" class="muted block">{{ qualityProviderLabel(dbLocation.provider) }}</small><a v-if="dbLocation?.provider === 'dbip'" class="muted block" href="https://db-ip.com" target="_blank" rel="noreferrer">IP Geolocation by DB-IP</a></dd></div>
           <div><dt>IP 类型</dt><dd>{{ ipTypeLabel(node.ip_type) }}</dd></div>
           <div><dt>ASN</dt><dd>{{ node.quality?.asn ?? '—' }}</dd></div><div><dt>风险参考评分</dt><dd>{{ node.quality?.score == null ? '数据不足' : metric(node.quality.score) }}</dd></div>
         </dl>

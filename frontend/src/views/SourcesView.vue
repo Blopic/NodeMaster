@@ -46,11 +46,29 @@ function toggle(row: Source) { return action(async () => {
 function remove(row: Source) { if (window.confirm('删除此来源及其关联？已导入的节点和历史检测结果会保留。')) return action(async () => {
   await request('/api/sources/' + row.id, { method: 'DELETE' }); await load()
 }) }
-function refresh(row?: Source) { return action(async () => {
-  const result = row ? await send<{ task_id: number }>('/api/sources/' + row.id + '/refresh')
-    : await send<{ task_id: number }>('/api/tasks', { kind: 'refresh' })
-  emit('task', result.task_id)
-}) }
+function refresh(row?: Source, restoreDeleted = false) {
+  if (restoreDeleted && !window.confirm(row
+    ? `重新导入「${row.name}」并恢复其中曾移出/淘汰的节点？`
+    : '刷新全部启用来源，并重新激活其中曾移出/淘汰的节点？')) return
+  return action(async () => {
+    const result = row
+      ? await send<{ task_id: number }>('/api/sources/' + row.id + '/refresh' + (restoreDeleted ? '?restore_deleted=true' : ''))
+      : await send<{ task_id: number }>('/api/tasks', { kind: 'refresh', ...(restoreDeleted ? { restore_deleted: true } : {}) })
+    emit('task', result.task_id)
+  })
+}
+function sourceReportHint(row: Source) {
+  const rep = row.report
+  if (!rep) return ''
+  if (rep.message || rep.reason) return rep.message || diagnosticLabel(rep.reason ?? '')
+  const parts: string[] = []
+  if (typeof rep.added === 'number' && rep.added > 0) parts.push(`新增 ${rep.added}`)
+  if (typeof rep.restored === 'number' && rep.restored > 0) parts.push(`恢复 ${rep.restored}`)
+  if (typeof rep.excluded === 'number' && rep.excluded > 0) parts.push(`跳过已移出/淘汰 ${rep.excluded}`)
+  if (typeof rep.eliminated === 'number' && rep.eliminated > 0) parts.push(`淘汰 ${rep.eliminated}`)
+  if (rep.unchanged) parts.push('内容未变化')
+  return parts.join(' · ')
+}
 onMounted(() => action(load))
 </script>
 
@@ -60,6 +78,7 @@ onMounted(() => action(load))
       <button class="button primary" type="button" @click="showForm = !showForm">{{ showForm ? '关闭表单' : '添加来源' }}</button>
       <button class="button" type="button" @click="emit('batch')">批量导入直链</button>
       <button class="button" type="button" :disabled="busy || !rows.some(row => row.enabled)" @click="refresh()">刷新启用来源</button>
+      <button class="button quiet" type="button" :disabled="busy || !rows.some(row => row.enabled)" @click="refresh(undefined, true)">重导启用来源（含已移出）</button>
     </div>
     <p v-if="error" role="alert">{{ error }}</p>
     <form v-if="showForm" class="form-grid" @submit.prevent="add">
@@ -72,7 +91,7 @@ onMounted(() => action(load))
       </select></label>
       <label v-else class="field">文件格式<select v-model="form.format">
         <option value="auto">自动识别</option><option value="txt">TXT</option><option value="csv">CSV</option>
-        <option value="json">JSON</option><option value="yaml">YAML / Clash</option><option v-if="form.kind === 'cdn'" value="cidr">本地 CIDR</option>
+        <option value="json">JSON</option><option value="yaml">YAML</option><option v-if="form.kind === 'cdn'" value="cidr">本地 CIDR</option>
       </select></label>
       <label v-if="form.kind !== 'official'" class="field">{{ contentLabel }}<textarea v-model="form.content" required rows="4" maxlength="2048" spellcheck="false" autocomplete="off" /></label>
       <div class="toolbar"><button class="button primary" :disabled="busy || !form.name.trim()">保存并读取节点</button></div>
@@ -82,9 +101,10 @@ onMounted(() => action(load))
       <tbody><tr v-for="row in rows" :key="row.id">
         <td><strong>{{ row.name }}</strong><br/><small class="muted">{{ row.enabled ? '已启用' : '已暂停' }}</small></td>
         <td>{{ sourceKinds[row.kind] ?? row.kind }}<small v-if="row.remote" class="muted block">HTTPS 直链</small></td><td>{{ row.node_count }}</td>
-        <td>{{ stateLabel(row.status) }}<small v-if="row.report?.message || row.report?.reason" class="muted block">{{ row.report.message || diagnosticLabel(row.report.reason ?? '') }}</small></td><td>{{ dateLabel(row.refreshed) }}</td>
+        <td>{{ stateLabel(row.status) }}<small v-if="sourceReportHint(row)" class="muted block">{{ sourceReportHint(row) }}</small></td><td>{{ dateLabel(row.refreshed) }}</td>
         <td><div class="toolbar">
           <button class="button quiet" :disabled="busy || !row.enabled" @click="refresh(row)">刷新</button>
+          <button v-if="row.remote" class="button quiet" :disabled="busy || !row.enabled" title="重新激活该来源中曾移出或淘汰的节点" @click="refresh(row, true)">含已移出重导</button>
           <button class="button quiet" :disabled="busy" @click="toggle(row)">{{ row.enabled ? '暂停' : '启用' }}</button>
           <button class="button danger" :disabled="busy" @click="remove(row)">删除</button>
         </div></td>

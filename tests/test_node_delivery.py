@@ -207,7 +207,6 @@ def test_regions_filter_addresses_and_txt_export(tmp_path):
         assert client.get('/api/nodes?country=US').json()['total'] == 1
         assert client.get('/api/nodes?country=unknown').json()['items'][0]['host'] == '192.0.2.1'
         selection = {'filters': {'country': 'US'}}
-        assert client.post('/api/nodes/addresses', json=selection).raise_for_status().json() == [{'host': '8.8.8.8', 'port': 443, 'protocol': 'cdn', 'transport': 'tcp'}]
         assert client.post('/api/export', json=selection | {'format': 'txt'}).raise_for_status().text == '8.8.8.8:443\n'
 
 
@@ -242,7 +241,6 @@ def test_multiselect_is_shared_by_list_preset_and_batch_operations(tmp_path):
         payload = {'filters': filters}
         client.put('/api/nodes/filter-preset?workspace=cdn', json=payload).raise_for_status()
         assert client.get('/api/nodes/filter-preset?workspace=cdn').json() == payload
-        assert {row['host'] for row in client.post('/api/nodes/addresses', json=payload).raise_for_status().json()} == expected
         assert set(client.post('/api/export', json=payload | {'format': 'txt'}).raise_for_status().text.splitlines()) == {ip + ':443' for ip in expected}
         filters['workspace'] = 'cdn'
         preview = client.post('/api/nodes/retain', json=payload).raise_for_status().json()
@@ -459,13 +457,13 @@ def test_advanced_filters_persist_and_cover_only_the_current_preview(tmp_path):
     app = create_app(tmp_path)
     with TestClient(app) as client:
         assert client.get('/api/nodes/filter-preset').raise_for_status().json() == {'filters': filters}
-        payload = {'filters': filters}
+        payload = {'filters': filters, 'mode': 'delete'}
         preview = client.post('/api/nodes/retain', json=payload).raise_for_status().json()
         assert (preview['kept'], preview['removed']) == (1, 1)
         client.post('/api/import', json={'kind': 'cdn', 'content': '192.0.2.3'}).raise_for_status()
         assert client.post('/api/nodes/retain', json=payload | {'token': preview['token']}).status_code == 409
         assert client.get('/api/nodes').json()['total'] == 3
-        no_match = {'filters': {'max_latency': 1}}
+        no_match = {'filters': {'max_latency': 1}, 'mode': 'delete'}
         empty = client.post('/api/nodes/retain', json=no_match).raise_for_status().json()
         assert client.post('/api/nodes/retain', json=no_match | {'token': empty['token']}).status_code == 422
         preview = client.post('/api/nodes/retain', json=payload).raise_for_status().json()
@@ -494,7 +492,7 @@ def test_filtered_and_scheduled_removals_survive_file_changes(tmp_path, monkeypa
         assert wait_for_task(client, batch['task_id'])['succeeded'] == 1
         detect = client.post('/api/tasks', json={'kind': 'detect'}).raise_for_status().json()
         wait_for_task(client, detect['task_id'])
-        payload = {'filters': {'max_latency': 300}}
+        payload = {'filters': {'max_latency': 300}, 'mode': 'delete'}
         preview = client.post('/api/nodes/retain', json=payload).raise_for_status().json()
         assert client.post('/api/nodes/retain', json=payload | {'token': preview['token']}).raise_for_status().json()['removed'] == 1
 
