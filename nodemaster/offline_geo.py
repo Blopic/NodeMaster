@@ -6,10 +6,12 @@ import ipaddress
 import os
 import re
 import tempfile
+import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from weakref import WeakSet
 
 import httpx
 
@@ -22,6 +24,42 @@ ASN_SOURCE_URL = "https://db-ip.com/db/download/ip-to-asn-lite"
 LICENSE_URL = "https://db-ip.com/db/download/ip-to-country-lite#terms"
 MAX_COMPRESSED_BYTES = 20 * 1024 * 1024
 MAX_DATABASE_BYTES = 100 * 1024 * 1024
+
+_DIR_STATE_GUARD = threading.Lock()
+_DIR_LOCKS: dict[str, threading.RLock] = {}
+_DIR_INSTANCES: dict[str, WeakSet[OfflineGeoDatabase]] = {}
+
+
+def _dir_key(directory: Path) -> str:
+    return os.path.normcase(str(directory.resolve()))
+
+
+def _dir_lock(directory: Path) -> threading.RLock:
+    key = _dir_key(directory)
+    with _DIR_STATE_GUARD:
+        lock = _DIR_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _DIR_LOCKS[key] = lock
+        return lock
+
+
+def _register_instance(directory: Path, instance: OfflineGeoDatabase) -> None:
+    key = _dir_key(directory)
+    with _DIR_STATE_GUARD:
+        bucket = _DIR_INSTANCES.get(key)
+        if bucket is None:
+            bucket = WeakSet()
+            _DIR_INSTANCES[key] = bucket
+        bucket.add(instance)
+
+
+def _close_directory_instances(directory: Path) -> None:
+    key = _dir_key(directory)
+    with _DIR_STATE_GUARD:
+        instances = list(_DIR_INSTANCES.get(key, ()))
+    for inst in instances:
+        inst.close()
 
 
 def _country(value: Any) -> str | None:
@@ -73,45 +111,49 @@ class OfflineGeoDatabase:
         self.asn_path = self.directory / ASN_FILENAME
         self._country_reader = None
         self._asn_reader = None
+        self._lock = _dir_lock(self.directory)
+        _register_instance(self.directory, self)
 
     def _inspect(self, kind: str, *, open_reader: bool = False):
-        path = self.country_path if kind == "country" else self.asn_path
-        if not path.is_file():
-            return False, {}, "缺少离线库文件"
-        module = _module()
-        if module is None:
-            return False, {}, "未安装 maxminddb"
-        attr = "_" + kind + "_reader"
-        reader = getattr(self, attr) if open_reader else None
-        try:
-            if reader is None:
-                reader = module.open_database(str(path))
-            metadata = _metadata(reader)
-            db_type = str(metadata.get("database_type") or "")
-            expected = "asn" if kind == "asn" else "country"
-            if expected not in db_type.casefold():
-                raise ValueError("MMDB 类型与目标库不匹配")
-            if open_reader:
-                setattr(self, attr, reader)
-            else:
-                reader.close()
-            return True, metadata, None
-        except Exception as exc:
-            if reader is not None and getattr(self, attr, None) is not reader:
-                try:
+        with self._lock:
+            path = self.country_path if kind == "country" else self.asn_path
+            if not path.is_file():
+                return False, {}, "缺少离线库文件"
+            module = _module()
+            if module is None:
+                return False, {}, "未安装 maxminddb"
+            attr = "_" + kind + "_reader"
+            reader = getattr(self, attr) if open_reader else None
+            try:
+                if reader is None:
+                    reader = module.open_database(str(path))
+                metadata = _metadata(reader)
+                db_type = str(metadata.get("database_type") or "")
+                expected = "asn" if kind == "asn" else "country"
+                if expected not in db_type.casefold():
+                    raise ValueError("MMDB 类型与目标库不匹配")
+                if open_reader:
+                    setattr(self, attr, reader)
+                else:
                     reader.close()
-                except Exception:
-                    pass
-            return False, {}, str(exc)
+                return True, metadata, None
+            except Exception as exc:
+                if reader is not None and getattr(self, attr, None) is not reader:
+                    try:
+                        reader.close()
+                    except Exception:
+                        pass
+                return False, {}, str(exc)
 
     @property
     def status(self) -> OfflineGeoStatus:
-        country, country_meta, country_error = self._inspect("country")
-        asn, asn_meta, asn_error = self._inspect("asn")
-        errors = {k: v for k, v in (("country", country_error), ("asn", asn_error)) if v}
-        return OfflineGeoStatus(country, asn, str(self.country_path) if country else None,
-                                str(self.asn_path) if asn else None,
-                                country_meta or None, asn_meta or None, errors or None)
+        with self._lock:
+            country, country_meta, country_error = self._inspect("country")
+            asn, asn_meta, asn_error = self._inspect("asn")
+            errors = {k: v for k, v in (("country", country_error), ("asn", asn_error)) if v}
+            return OfflineGeoStatus(country, asn, str(self.country_path) if country else None,
+                                    str(self.asn_path) if asn else None,
+                                    country_meta or None, asn_meta or None, errors or None)
 
     def _reader(self, kind: str):
         attr = "_" + kind + "_reader"
@@ -127,53 +169,59 @@ class OfflineGeoDatabase:
         except ValueError:
             return None
         result: dict[str, Any] = {"ip": ip}
-        reader = self._reader("country")
-        if reader is not None:
-            try:
-                raw = reader.get(ip) or {}
-            except Exception:
-                raw = {}
-            if isinstance(raw, dict):
-                country = raw.get("country") if isinstance(raw.get("country"), dict) else raw
-                if isinstance(country, dict):
-                    code = _country(country.get("iso_code") or country.get("country_code"))
-                    if code:
-                        result["country"] = code
-                subdivisions = raw.get("subdivisions")
-                if isinstance(subdivisions, list) and subdivisions and isinstance(subdivisions[0], dict):
-                    names = subdivisions[0].get("names")
-                    if isinstance(names, dict) and names.get("en"):
-                        result["region"] = names["en"]
-                city = raw.get("city")
-                if isinstance(city, dict):
-                    names = city.get("names")
-                    if isinstance(names, dict) and names.get("en"):
-                        result["city"] = names["en"]
-        reader = self._reader("asn")
-        if reader is not None:
-            try:
-                raw = reader.get(ip) or {}
-            except Exception:
-                raw = {}
-            if isinstance(raw, dict):
-                number = raw.get("autonomous_system_number") or raw.get("asn")
-                if isinstance(number, int) or (isinstance(number, str) and number.isdigit()):
-                    result["asn"] = "AS" + str(number)
-                name = raw.get("autonomous_system_organization") or raw.get("organization")
-                if isinstance(name, str) and name.strip():
-                    result["isp"] = name.strip()
+        with self._lock:
+            reader = self._reader("country")
+            if reader is not None:
+                try:
+                    raw = reader.get(ip) or {}
+                except Exception:
+                    raw = {}
+                if isinstance(raw, dict):
+                    country = raw.get("country") if isinstance(raw.get("country"), dict) else raw
+                    if isinstance(country, dict):
+                        code = _country(country.get("iso_code") or country.get("country_code"))
+                        if code:
+                            result["country"] = code
+                    subdivisions = raw.get("subdivisions")
+                    if isinstance(subdivisions, list) and subdivisions and isinstance(subdivisions[0], dict):
+                        names = subdivisions[0].get("names")
+                        if isinstance(names, dict) and names.get("en"):
+                            result["region"] = names["en"]
+                    city = raw.get("city")
+                    if isinstance(city, dict):
+                        names = city.get("names")
+                        if isinstance(names, dict) and names.get("en"):
+                            result["city"] = names["en"]
+            reader = self._reader("asn")
+            if reader is not None:
+                try:
+                    raw = reader.get(ip) or {}
+                except Exception:
+                    raw = {}
+                if isinstance(raw, dict):
+                    number = raw.get("autonomous_system_number") or raw.get("asn")
+                    if isinstance(number, int) or (isinstance(number, str) and number.isdigit()):
+                        result["asn"] = "AS" + str(number)
+                    name = raw.get("autonomous_system_organization") or raw.get("organization")
+                    if isinstance(name, str) and name.strip():
+                        result["isp"] = name.strip()
         return result if len(result) > 1 else None
 
     def close(self) -> None:
-        for attr in ("_country_reader", "_asn_reader"):
-            reader = getattr(self, attr)
-            if reader is not None:
-                reader.close()
-            setattr(self, attr, None)
+        with self._lock:
+            for attr in ("_country_reader", "_asn_reader"):
+                reader = getattr(self, attr)
+                if reader is not None:
+                    try:
+                        reader.close()
+                    except Exception:
+                        pass
+                setattr(self, attr, None)
 
     def reload(self) -> OfflineGeoStatus:
-        self.close()
-        return self.status
+        with self._lock:
+            self.close()
+            return self.status
 
 
 def database_status(directory: str | os.PathLike[str]) -> dict[str, Any]:
@@ -208,6 +256,7 @@ def _download_validated(url: str, target: Path, client: httpx.Client, expected_k
     compressed_tmp: Path | None = None
     database_tmp: Path | None = None
     target.parent.mkdir(parents=True, exist_ok=True)
+    lock = _dir_lock(target.parent)
     try:
         with tempfile.NamedTemporaryFile(dir=target.parent, prefix=target.name + ".download.", delete=False) as packed:
             compressed_tmp = Path(packed.name)
@@ -244,8 +293,13 @@ def _download_validated(url: str, target: Path, client: httpx.Client, expected_k
             reader.get("1.1.1.1")
         finally:
             reader.close()
-        database_tmp.replace(target)
-        database_tmp = None
+
+        # Hold directory lock only for the brief close -> atomic replace critical section so
+        # concurrent lookups/status checks cannot re-mmap the old file on Windows.
+        with lock:
+            _close_directory_instances(target.parent)
+            database_tmp.replace(target)
+            database_tmp = None
         return metadata
     finally:
         if compressed_tmp is not None:
@@ -262,7 +316,6 @@ def update_databases(directory: str | os.PathLike[str], *, month: str | None = N
     db = database or OfflineGeoDatabase(directory)
     if db.directory.resolve() != Path(directory).resolve():
         raise ValueError("离线库目录与数据库实例不匹配")
-    db.close()
     db.directory.mkdir(parents=True, exist_ok=True)
     own = client is None
     if own:
@@ -281,17 +334,15 @@ def update_databases(directory: str | os.PathLike[str], *, month: str | None = N
                     result["updated"][kind] = {"month": candidate, "metadata": metadata,
                         "source": source_url, "license": "CC BY 4.0; attribute DB-IP (https://db-ip.com)",
                         "license_url": LICENSE_URL, "updated": datetime.now(UTC).isoformat()}
+                    result["errors"].pop(kind, None)
                     break
                 except Exception as exc:
                     result["errors"][kind] = str(exc)
-        db.reload()
         result["status"] = database_status(db.directory)
         return result
     finally:
         if own:
             client.close()
-        if db._country_reader is None and db._asn_reader is None:
-            db.reload()
 
 
 def download_mmdb(url: str, destination: str | os.PathLike[str], *, client: httpx.Client | None = None) -> Path:

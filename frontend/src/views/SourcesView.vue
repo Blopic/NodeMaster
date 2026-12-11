@@ -93,23 +93,56 @@ onMounted(() => action(load))
         <option value="auto">自动识别</option><option value="txt">TXT</option><option value="csv">CSV</option>
         <option value="json">JSON</option><option value="yaml">YAML</option><option v-if="form.kind === 'cdn'" value="cidr">本地 CIDR</option>
       </select></label>
-      <label v-if="form.kind !== 'official'" class="field">{{ contentLabel }}<textarea v-model="form.content" required rows="4" maxlength="2048" spellcheck="false" autocomplete="off" /></label>
-      <div class="toolbar"><button class="button primary" :disabled="busy || !form.name.trim()">保存并读取节点</button></div>
+      <label v-if="form.kind !== 'official'" class="field span-2">{{ contentLabel }}<textarea v-model="form.content" required rows="4" maxlength="2048" spellcheck="false" autocomplete="off" /></label>
+      <div class="toolbar span-2"><button class="button primary" :disabled="busy || !form.name.trim()">保存并读取节点</button></div>
     </form>
-    <div v-if="rows.length" class="table-wrap"><table class="data-table">
-      <thead><tr><th>来源</th><th>类型</th><th>节点数</th><th>刷新结果</th><th>最近刷新</th><th>操作</th></tr></thead>
-      <tbody><tr v-for="row in rows" :key="row.id">
-        <td><strong>{{ row.name }}</strong><br/><small class="muted">{{ row.enabled ? '已启用' : '已暂停' }}</small></td>
-        <td>{{ sourceKinds[row.kind] ?? row.kind }}<small v-if="row.remote" class="muted block">HTTPS 直链</small></td><td>{{ row.node_count }}</td>
-        <td>{{ stateLabel(row.status) }}<small v-if="sourceReportHint(row)" class="muted block">{{ sourceReportHint(row) }}</small></td><td>{{ dateLabel(row.refreshed) }}</td>
-        <td><div class="toolbar">
-          <button class="button quiet" :disabled="busy || !row.enabled" @click="refresh(row)">刷新</button>
-          <button v-if="row.remote" class="button quiet" :disabled="busy || !row.enabled" title="重新激活该来源中曾移出或淘汰的节点" @click="refresh(row, true)">含已移出重导</button>
-          <button class="button quiet" :disabled="busy" @click="toggle(row)">{{ row.enabled ? '暂停' : '启用' }}</button>
-          <button class="button danger" :disabled="busy" @click="remove(row)">删除</button>
-        </div></td>
-      </tr></tbody>
-    </table></div>
+
+    <template v-if="rows.length">
+      <div class="table-wrap desktop-only">
+        <table class="data-table">
+          <thead><tr><th>来源</th><th>类型</th><th>节点数</th><th>刷新结果</th><th>最近刷新</th><th>操作</th></tr></thead>
+          <tbody>
+            <tr v-for="row in rows" :key="row.id">
+              <td><strong>{{ row.name }}</strong><br/><small class="muted">{{ row.enabled ? '已启用' : '已暂停' }}</small></td>
+              <td>{{ sourceKinds[row.kind] ?? row.kind }}<small v-if="row.remote" class="muted block">HTTPS 直链</small></td>
+              <td>{{ row.node_count }}</td>
+              <td>{{ stateLabel(row.status) }}<small v-if="sourceReportHint(row)" class="muted block">{{ sourceReportHint(row) }}</small></td>
+              <td>{{ dateLabel(row.refreshed) }}</td>
+              <td>
+                <div class="toolbar">
+                  <button class="button quiet" :disabled="busy || !row.enabled" @click="refresh(row)">刷新</button>
+                  <button v-if="row.remote" class="button quiet" :disabled="busy || !row.enabled" title="重新激活该来源中曾移出或淘汰的节点" @click="refresh(row, true)">含已移出重导</button>
+                  <button class="button quiet" :disabled="busy" @click="toggle(row)">{{ row.enabled ? '暂停' : '启用' }}</button>
+                  <button class="button danger" :disabled="busy" @click="remove(row)">删除</button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="mobile-card-list mobile-only">
+        <article v-for="row in rows" :key="row.id" class="mobile-card">
+          <div class="mobile-card-head">
+            <span class="mobile-card-title">{{ row.name }}</span>
+            <span class="state-chip" :data-state="row.enabled ? row.status : 'untested'">{{ row.enabled ? stateLabel(row.status) : '已暂停' }}</span>
+          </div>
+          <div class="mobile-card-meta">
+            <span>{{ sourceKinds[row.kind] ?? row.kind }}</span>
+            <span v-if="row.remote">HTTPS 直链</span>
+            <span class="metric-pill">{{ row.node_count }} 节点</span>
+            <span>刷新：{{ dateLabel(row.refreshed) }}</span>
+          </div>
+          <p v-if="sourceReportHint(row)" class="muted">{{ sourceReportHint(row) }}</p>
+          <div class="mobile-card-actions">
+            <button type="button" class="button" :disabled="busy || !row.enabled" @click="refresh(row)">刷新</button>
+            <button v-if="row.remote" type="button" class="button quiet" :disabled="busy || !row.enabled" title="重新激活该来源中曾移出或淘汰的节点" @click="refresh(row, true)">含已移出重导</button>
+            <button type="button" class="button quiet" :disabled="busy" @click="toggle(row)">{{ row.enabled ? '暂停' : '启用' }}</button>
+            <button type="button" class="button danger" :disabled="busy" @click="remove(row)">删除</button>
+          </div>
+        </article>
+      </div>
+    </template>
     <p v-else-if="!busy" class="empty-state">暂无来源。可添加 Cloudflare 官方网段，或导入自己维护的节点列表。</p>
   </section>
 </template>

@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import json
 import os
 import re
 import secrets
@@ -84,6 +85,15 @@ def stop(directory: Path) -> int:
     return 0
 
 
+def _write_runtime(directory: Path, port: int, url: str) -> Path:
+    runtime_path = directory / ".runtime.json"
+    tmp_path = directory / ".runtime.json.tmp"
+    payload = json.dumps({"port": port, "url": url, "pid": os.getpid()}, ensure_ascii=False)
+    tmp_path.write_text(payload, encoding="utf-8")
+    tmp_path.replace(runtime_path)
+    return runtime_path
+
+
 async def serve(directory: Path, signal: Path) -> None:
     from .api import create_app
 
@@ -92,6 +102,7 @@ async def serve(directory: Path, signal: Path) -> None:
     server = uvicorn.Server(uvicorn.Config(create_app(directory), host=HOST, port=port,
                                           proxy_headers=False, access_log=False))
     url = f"http://{HOST}:{port}"
+    runtime_path = _write_runtime(directory, port, url)
     print(f"NodeMaster 本机地址: {url}\n本地数据目录: {directory}", flush=True)
 
     async def watch() -> None:
@@ -113,6 +124,7 @@ async def serve(directory: Path, signal: Path) -> None:
         watcher.cancel()
         with suppress(asyncio.CancelledError):
             await watcher
+        runtime_path.unlink(missing_ok=True)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -129,7 +141,14 @@ def main(argv: list[str] | None = None) -> int:
         return run_cli(raw_argv)
 
     parser = argparse.ArgumentParser(
-        description="NodeMaster 本机应用（无参数启动 Web 服务；支持子命令：status / sources / run / task / recommend / export / import / maintain）"
+        prog="python -m nodemaster",
+        description="NodeMaster 本机应用（无参数启动 Web 服务；支持 CLI 子命令与本地实例管理）",
+        epilog=(
+            "CLI 子命令：status / sources / run / task / recommend / export / import / maintain\n"
+            "全局 CLI 选项：--base-url URL（默认自动发现活跃实例端口），--http-timeout SEC（默认 60）\n"
+            "查看子命令详情：python -m nodemaster <子命令> --help"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--stop", action="store_true", help="停止同一数据目录中正在运行的实例")
     args = parser.parse_args(raw_argv)

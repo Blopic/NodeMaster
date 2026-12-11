@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="nm_ground">#F4F5F9</color>
+    <color name="nm_surface">#FFFFFF</color>
+    <color name="nm_ink">#1C2033</color>
+    <color name="nm_muted">#5F677D</color>
+    <color name="nm_accent">#4F3FB0</color>
+    <color name="nm_accent_deep">#40318F</color>
+    <color name="nm_vpn_bg">#FFF6E5</color>
+    <color name="nm_vpn_fg">#805112</color>
+</resources>

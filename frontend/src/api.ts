@@ -490,7 +490,27 @@ export function fetchExport(body: unknown) {
   return response('/api/export', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
 }
 
+interface AndroidBridge {
+  copyText?: (text: string) => void
+  saveTextFile?: (filename: string, content: string, mimeType: string) => void
+  exportAppLog?: () => void
+}
+
+function getAndroidBridge(): AndroidBridge | undefined {
+  if (typeof window === 'undefined') return undefined
+  return (window as Window & { AndroidBridge?: AndroidBridge }).AndroidBridge
+}
+
 export async function copyText(text: string) {
+  const bridge = getAndroidBridge()
+  if (bridge?.copyText) {
+    try {
+      bridge.copyText(text)
+      return
+    } catch {
+      throw new Error('无法写入系统剪贴板，请重试。')
+    }
+  }
   try {
     await navigator.clipboard.writeText(text)
   } catch {
@@ -499,10 +519,26 @@ export async function copyText(text: string) {
 }
 
 export async function downloadExport(result: Response) {
+  const filename = /filename="([^"]+)"/.exec(result.headers.get('Content-Disposition') ?? '')?.[1] ?? 'nodemaster.txt'
+  const mimeType = (result.headers.get('Content-Type') ?? 'text/plain').split(';', 1)[0].trim() || 'text/plain'
+  const bridge = getAndroidBridge()
+  if (bridge?.saveTextFile) {
+    bridge.saveTextFile(filename, await result.text(), mimeType)
+    return
+  }
   const url = URL.createObjectURL(await result.blob())
   const link = document.createElement('a')
   link.href = url
-  link.download = /filename="([^"]+)"/.exec(result.headers.get('Content-Disposition') ?? '')?.[1] ?? 'nodemaster.txt'
+  link.download = filename
   link.click()
   window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+export async function exportAppLogs() {
+  const bridge = getAndroidBridge()
+  if (bridge?.exportAppLog) {
+    bridge.exportAppLog()
+    return
+  }
+  await downloadExport(await response('/api/maintenance/logs?download=true'))
 }

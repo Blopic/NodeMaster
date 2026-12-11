@@ -389,10 +389,10 @@ def node_address(node: Node, sensitive: bool = False) -> str:
     return f"{node.protocol}://{credentials}{address}{query}"
 
 
-def annotation_values(node: Node, row: dict[str, Any], index: int) -> dict[str, Any]:
+def annotation_values(node: Node, row: dict[str, Any], index: int, *, sensitive: bool = False) -> dict[str, Any]:
     location = row.get("location") or {}
     ip_type = row.get("ip_type") or "unknown"
-    return {**node.public_fields(), "ip": node.host, "address": node_address(node), "index": index,
+    return {**node.public_fields(), "ip": node.host, "address": node_address(node, sensitive), "index": index,
             "country": location.get("country"), "region": location.get("region"), "city": location.get("city"),
             "location": " ".join(dict.fromkeys(location[key] for key in ("country", "region", "city") if location.get(key))),
             "ip_type": ip_type, "ip_type_label": IP_TYPE_LABELS.get(ip_type, ip_type),
@@ -447,7 +447,7 @@ def render_export(nodes: list[Node], fmt: str, sensitive: bool = False, template
     for index, (node, record) in enumerate(zip(nodes, records), 1):
         label = ""
         if fmt == "template" or suffix:
-            values = annotation_values(node, (metadata or {}).get(node.id, {}), index)
+            values = annotation_values(node, (metadata or {}).get(node.id, {}), index, sensitive=sensitive and fmt == "template")
             if fmt == "template":
                 values.update(config=canonical_json(node.config) if sensitive else "",
                               uri=node.original if sensitive and isinstance(node.original, str) else "")

@@ -29,6 +29,8 @@ const relayPassed = computed(() => detail.value?.state === 'completed' ? detail.
   row.level === 'full' && row.status === 'passed' && (row.protocol === 'turn' || row.protocol === 'turns')).length ?? 0 : 0)
 const number = (value: unknown) => typeof value === 'number' ? value : null
 const phase = (row: Record<string, unknown>) => detectionLevelLabel(typeof row.level === 'string' ? row.level : null, row.relay_mode)
+const resultKey = (row: Record<string, unknown>) => `${String(row.node_id ?? '')}:${String(row.protocol ?? '')}:${String(row.level ?? '')}:${String(row.relay_mode ?? '')}`
+const detailItemKey = (item: Record<string, unknown>, index: number) => item.source ? `s-${String(item.source)}` : `h-${String(item.ip ?? item.host ?? index)}`
 const warningSummary = computed(() => {
   const counts = new Map<string, number>()
   for (const w of detail.value?.report?.quality_summary?.warnings ?? []) {
@@ -158,7 +160,7 @@ onUnmounted(() => window.clearInterval(timer))
     <h2>新建任务</h2>
     <p class="muted">检测范围限于已启用的节点及来源。TURN 完整检测覆盖 UDP 回显、STUN 与 TCP 中继（RFC 6062）。</p>
     <p v-if="error" role="alert">{{ error }}</p>
-    <form class="toolbar" @submit.prevent="start">
+    <form class="toolbar task-create-form" @submit.prevent="start">
       <label class="field">任务类型<select v-model="form.kind"><option v-for="kind in taskTypes" :key="kind" :value="kind">{{ kinds[kind] }}</option></select></label>
       <template v-if="form.kind === 'detect' || form.kind === 'workflow'">
         <label class="field">检测范围<select v-model="form.group"><option v-for="(label, key) in detectionGroups" :key="key" :value="key">{{ label }}</option></select></label>
@@ -173,18 +175,26 @@ onUnmounted(() => window.clearInterval(timer))
       <button class="button primary" :disabled="busy">加入队列</button>
     </form>
   </section>
-  <section v-if="detail" id="task-detail" class="panel">
-    <div class="toolbar"><h2>任务 #{{ detail.id }} · {{ stateLabel(detail.state) }}</h2><button class="button quiet" @click="closeDetail">关闭详情</button></div>
-    <p>{{ detail.done }} / {{ detail.total }} 项已处理 · {{ detail.succeeded }} 项成功 · {{ detail.failed }} 项失败</p>
+
+  <section v-if="detail" id="task-detail" class="panel stack">
+    <div class="panel-heading">
+      <div>
+        <h2>任务 #{{ detail.id }} · {{ stateLabel(detail.state) }}</h2>
+        <p class="muted tabular">{{ detail.done }} / {{ detail.total }} 项已处理 · {{ detail.succeeded }} 项成功 · {{ detail.failed }} 项失败</p>
+      </div>
+      <button class="button quiet compact-btn" @click="closeDetail">关闭详情</button>
+    </div>
+
     <template v-if="detail.report?.quality_summary">
-      <p>IP 质量：共处理 {{ detail.report.quality_summary.processed }} 个地址，成功更新地区 {{ detail.report.quality_summary.updated }} 个，使用本地缓存 {{ detail.report.quality_summary.cached }} 个，发起查询 {{ detail.report.quality_summary.calls }} 次。</p>
+      <p class="tabular">IP 质量：共处理 {{ detail.report.quality_summary.processed }} 个地址，成功更新地区 {{ detail.report.quality_summary.updated }} 个，使用本地缓存 {{ detail.report.quality_summary.cached }} 个，发起查询 {{ detail.report.quality_summary.calls }} 次。</p>
       <template v-if="detail.report.quality_summary.warnings.length">
         <p class="error-text" role="status">异常汇总（共 {{ detail.report.quality_summary.warnings.length }} 条）：{{ warningSummary.map(item => item.label + ' × ' + item.count).join('；') }}</p>
         <details><summary>展开异常明细（最多显示前 50 条）</summary>
-          <ul class="plain-list error-text"><li v-for="(warning, index) in detail.report.quality_summary.warnings.slice(0, 50)" :key="index">{{ warning.ip ?? warning.host }} · {{ warning.provider ? qualityProviderLabel(warning.provider) + ' · ' : '' }}{{ diagnosticLabel(warning.status) }}</li></ul>
+          <ul class="plain-list error-text"><li v-for="(warning, index) in detail.report.quality_summary.warnings.slice(0, 50)" :key="`${warning.ip ?? warning.host ?? index}-${warning.provider ?? ''}`">{{ warning.ip ?? warning.host }} · {{ warning.provider ? qualityProviderLabel(warning.provider) + ' · ' : '' }}{{ diagnosticLabel(warning.status) }}</li></ul>
         </details>
       </template>
     </template>
+
     <div v-if="relayPassed" class="toolbar">
       <button type="button" class="button" @click="delivery = 'copy'">复制通过的中继</button>
       <button type="button" class="button" @click="delivery = 'download'">导出通过的中继</button>
@@ -195,29 +205,81 @@ onUnmounted(() => window.clearInterval(timer))
     <p v-if="detail.report?.message || detail.report?.reason" role="status">{{ detail.report.message || diagnosticLabel(detail.report.reason ?? '') }}</p>
     <p v-if="detail.report?.auto_disabled?.length" class="muted">已自动停用 {{ detail.report.auto_disabled.length }} 个长期失败的 CDN 节点。可在节点管理中重新启用。</p>
     <p v-if="detail.kind === 'workflow' && isActive(detail)" class="muted">进入下一阶段时会补充待处理数量。</p>
+
     <div v-if="detail.report?.results?.length">
-      <div class="toolbar"><h3>逐节点检测结果</h3><label class="check"><input v-model="onlyProblems" type="checkbox" @change="resultsPage = 1" /> 只看未通过</label></div>
-      <div v-if="visibleResults.length" class="table-wrap"><table class="data-table">
-        <thead><tr><th>节点 / 地址</th><th>测试项目</th><th>结果</th><th>延迟</th><th>下载速度</th><th>评分</th></tr></thead>
-        <tbody><tr v-for="row in visibleResults" :key="String(row.node_id)">
-          <td>{{ row.node_name }}<small class="mono muted block">{{ typeof row.port === 'number' ? endpoint(String(row.host), row.port) : row.host }}</small></td>
-          <td>{{ protocolLabel(String(row.protocol)) }} · {{ phase(row) }}</td>
-          <td><span class="state-chip" :data-state="row.status">{{ stateLabel(String(row.status)) }}</span><small v-if="row.http_status" class="muted block">HTTP {{ row.http_status }}</small><small v-if="row.failure" class="muted block">{{ diagnosticLabel(String(row.failure)) }}</small></td>
-          <td>{{ metric(number(row.latency), ' ms') }}</td><td>{{ metric(number(row.speed), ' Mbps') }}</td><td>{{ metric(number(row.score)) }}</td>
-        </tr></tbody>
-      </table></div>
+      <div class="panel-heading">
+        <h3>逐节点检测结果</h3>
+        <label class="check"><input v-model="onlyProblems" type="checkbox" @change="resultsPage = 1" /> 只看未通过</label>
+      </div>
+      <template v-if="visibleResults.length">
+        <div class="table-wrap desktop-only">
+          <table class="data-table">
+            <thead><tr><th>节点 / 地址</th><th>测试项目</th><th>结果</th><th>延迟</th><th>下载速度</th><th>评分</th></tr></thead>
+            <tbody>
+              <tr v-for="row in visibleResults" :key="resultKey(row)">
+                <td>{{ row.node_name }}<small class="mono muted block">{{ typeof row.port === 'number' ? endpoint(String(row.host), row.port) : row.host }}</small></td>
+                <td>{{ protocolLabel(String(row.protocol)) }} · {{ phase(row) }}</td>
+                <td><span class="state-chip" :data-state="row.status">{{ stateLabel(String(row.status)) }}</span><small v-if="row.http_status" class="muted block">HTTP {{ row.http_status }}</small><small v-if="row.failure" class="muted block">{{ diagnosticLabel(String(row.failure)) }}</small></td>
+                <td>{{ metric(number(row.latency), ' ms') }}</td><td>{{ metric(number(row.speed), ' Mbps') }}</td><td>{{ metric(number(row.score)) }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="mobile-card-list mobile-only">
+          <article v-for="row in visibleResults" :key="resultKey(row)" class="mobile-card">
+            <div class="mobile-card-head">
+              <span class="mobile-card-title">{{ row.node_name }}</span>
+              <span class="state-chip" :data-state="row.status">{{ stateLabel(String(row.status)) }}</span>
+            </div>
+            <div class="mobile-card-host">{{ typeof row.port === 'number' ? endpoint(String(row.host), row.port) : row.host }}</div>
+            <div class="mobile-card-meta">
+              <span>{{ protocolLabel(String(row.protocol)) }} · {{ phase(row) }}</span>
+              <span class="metric-pill">{{ metric(number(row.latency), ' ms') }}</span>
+              <span v-if="number(row.speed) != null" class="metric-pill">{{ metric(number(row.speed), ' Mbps') }}</span>
+              <span v-if="number(row.score) != null">评分 {{ metric(number(row.score)) }}</span>
+              <span v-if="row.http_status">HTTP {{ row.http_status }}</span>
+            </div>
+            <p v-if="row.failure" class="error-text">{{ diagnosticLabel(String(row.failure)) }}</p>
+          </article>
+        </div>
+      </template>
       <p v-else class="muted">本次检测的节点均已通过。</p>
-      <div v-if="pages > 1" class="table-footer"><span>第 {{ resultsPage }} / {{ pages }} 页 · {{ results.length }} 个节点</span>
+      <div v-if="pages > 1" class="table-footer">
+        <span>第 {{ resultsPage }} / {{ pages }} 页 · {{ results.length }} 个节点</span>
         <div class="toolbar"><button class="button" :disabled="resultsPage === 1" @click="resultsPage--">上一页</button><button class="button" :disabled="resultsPage >= pages" @click="resultsPage++">下一页</button></div>
       </div>
     </div>
-    <div v-if="detail.report?.comparison?.length" class="table-wrap">
-      <table class="data-table"><caption>同条件历史对比</caption>
-        <thead><tr><th>检测条件</th><th>新增</th><th>仍可用</th><th>改善</th><th>下降</th><th>失效</th><th>未入本轮</th></tr></thead>
-        <tbody><tr v-for="group in detail.report.comparison" :key="group.scope"><td :title="group.scope">{{ comparisonLabel(group.scope) }}</td><td>{{ group.new }}</td><td>{{ group.stable }}</td>
-          <td>{{ group.improved }}</td><td>{{ group.worse }}</td><td>{{ group.lost }}</td><td>{{ group.disappeared }}</td></tr></tbody>
-      </table>
+
+    <div v-if="detail.report?.comparison?.length">
+      <div class="table-wrap desktop-only">
+        <table class="data-table">
+          <caption>同条件历史对比</caption>
+          <thead><tr><th>检测条件</th><th>新增</th><th>仍可用</th><th>改善</th><th>下降</th><th>失效</th><th>未入本轮</th></tr></thead>
+          <tbody>
+            <tr v-for="group in detail.report.comparison" :key="group.scope">
+              <td :title="group.scope">{{ comparisonLabel(group.scope) }}</td>
+              <td>{{ group.new }}</td><td>{{ group.stable }}</td><td>{{ group.improved }}</td><td>{{ group.worse }}</td><td>{{ group.lost }}</td><td>{{ group.disappeared }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="mobile-card-list mobile-only">
+        <h3>同条件历史对比</h3>
+        <article v-for="group in detail.report.comparison" :key="group.scope" class="mobile-card">
+          <div class="mobile-card-title">{{ comparisonLabel(group.scope) }}</div>
+          <div class="mini-metrics-grid">
+            <div><small class="muted">新增</small><strong>{{ group.new }}</strong></div>
+            <div><small class="muted">仍可用</small><strong>{{ group.stable }}</strong></div>
+            <div><small class="muted">改善</small><strong>{{ group.improved }}</strong></div>
+            <div><small class="muted">下降</small><strong>{{ group.worse }}</strong></div>
+            <div><small class="muted">失效</small><strong>{{ group.lost }}</strong></div>
+            <div><small class="muted">未入本轮</small><strong>{{ group.disappeared }}</strong></div>
+          </div>
+        </article>
+      </div>
     </div>
+
     <template v-for="group in detail.report?.comparison" :key="group.scope">
       <p v-if="group.recommendations_kept" class="muted">{{ comparisonLabel(group.scope) }} 本轮没有通过的结果。已保留上次推荐记录。</p>
       <details v-else-if="group.rank_changes?.length">
@@ -225,37 +287,97 @@ onUnmounted(() => window.clearInterval(timer))
         <ul><li v-for="item in group.rank_changes" :key="item.node_id">{{ item.name || ('节点 #' + item.node_id) }}：{{ item.previous_rank ?? '未入榜' }} → {{ item.rank ?? '未入榜' }}</li></ul>
       </details>
     </template>
-    <div v-if="detail.report?.details?.length" class="table-wrap"><table class="data-table"><caption>来源刷新与 IP 质量</caption>
-      <thead><tr><th>对象</th><th>结果</th><th>说明</th></tr></thead>
-      <tbody><tr v-for="(item, index) in detail.report.details" :key="index">
-        <td>{{ item.source ? (item.source_name ?? '来源 #' + item.source) : item.ip ?? item.host }}<small v-if="item.location" class="muted block">{{ locationLabel(item.location as Location) }}{{ item.asn ? ' · ' + item.asn : '' }}</small></td><td>{{ diagnosticLabel(value(item, 'status')) }}</td>
-        <td>{{ reportSummary(item) }}
-          <ul v-if="item.providers && typeof item.providers === 'object'" class="plain-list">
+
+    <div v-if="detail.report?.details?.length">
+      <div class="table-wrap desktop-only">
+        <table class="data-table">
+          <caption>来源刷新与 IP 质量</caption>
+          <thead><tr><th>对象</th><th>结果</th><th>说明</th></tr></thead>
+          <tbody>
+            <tr v-for="(item, index) in detail.report.details" :key="detailItemKey(item, index)">
+              <td>{{ item.source ? (item.source_name ?? '来源 #' + item.source) : item.ip ?? item.host }}<small v-if="item.location" class="muted block">{{ locationLabel(item.location as Location) }}{{ item.asn ? ' · ' + item.asn : '' }}</small></td>
+              <td>{{ diagnosticLabel(value(item, 'status')) }}</td>
+              <td>{{ reportSummary(item) }}
+                <ul v-if="item.providers && typeof item.providers === 'object'" class="plain-list">
+                  <li v-for="(status, provider) in item.providers" :key="provider">{{ qualityProviderLabel(String(provider)) }} · {{ diagnosticLabel(String(status)) }}</li>
+                </ul>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="mobile-card-list mobile-only">
+        <h3>来源刷新与 IP 质量</h3>
+        <article v-for="(item, index) in detail.report.details" :key="detailItemKey(item, index)" class="mobile-card">
+          <div class="mobile-card-head">
+            <span class="mobile-card-title">{{ item.source ? (item.source_name ?? '来源 #' + item.source) : item.ip ?? item.host }}</span>
+            <span class="state-chip">{{ diagnosticLabel(value(item, 'status')) }}</span>
+          </div>
+          <div v-if="item.location" class="mobile-card-meta">
+            <span>{{ locationLabel(item.location as Location) }}{{ item.asn ? ' · ' + item.asn : '' }}</span>
+          </div>
+          <p class="muted">{{ reportSummary(item) }}</p>
+          <ul v-if="item.providers && typeof item.providers === 'object'" class="plain-list mobile-card-meta">
             <li v-for="(status, provider) in item.providers" :key="provider">{{ qualityProviderLabel(String(provider)) }} · {{ diagnosticLabel(String(status)) }}</li>
           </ul>
-        </td>
-      </tr></tbody>
-    </table></div>
-    <details v-if="detail.events?.length"><summary>最近事件（{{ detail.events.length }}）</summary>
-      <ol><li v-for="event in detail.events" :key="event.id">
-        <strong>{{ events[event.event] ?? event.event }}</strong> · <time>{{ dateLabel(event.time) }}</time>
-        <span v-if="eventSummary(event)"> · {{ eventSummary(event) }}</span>
-      </li></ol>
+        </article>
+      </div>
+    </div>
+
+    <details v-if="detail.events?.length">
+      <summary>最近事件（{{ detail.events.length }}）</summary>
+      <ol>
+        <li v-for="event in detail.events" :key="event.id">
+          <strong>{{ events[event.event] ?? event.event }}</strong> · <time>{{ dateLabel(event.time) }}</time>
+          <span v-if="eventSummary(event)"> · {{ eventSummary(event) }}</span>
+        </li>
+      </ol>
     </details>
   </section>
+
   <section class="panel">
     <h2>任务记录</h2>
-    <div v-if="tasks.length" class="table-wrap"><table class="data-table">
-      <thead><tr><th>任务</th><th>状态</th><th>进度</th><th>成功 / 失败</th><th>创建时间</th><th>操作</th></tr></thead>
-      <tbody><tr v-for="task in tasks" :key="task.id">
-        <td>#{{ task.id }} · {{ kinds[task.kind] ?? task.kind }}</td>
-        <td><span class="state-chip" :data-state="task.state">{{ stateLabel(task.state) }}</span></td>
-        <td><progress v-if="task.total" :value="task.done" :max="task.total" :aria-label="'任务 ' + task.id + ' 进度'" /> {{ task.done }} / {{ task.total || '—' }}</td>
-        <td>{{ task.succeeded }} / {{ task.failed }}</td><td>{{ dateLabel(task.created) }}</td>
-        <td><div class="toolbar"><button class="button quiet" @click="openHistory(task.id)">详情</button>
-          <button v-if="isActive(task)" class="button danger" :disabled="busy" @click="cancel(task.id)">停止</button></div></td>
-      </tr></tbody>
-    </table></div>
+    <template v-if="tasks.length">
+      <div class="table-wrap desktop-only">
+        <table class="data-table">
+          <thead><tr><th>任务</th><th>状态</th><th>进度</th><th>成功 / 失败</th><th>创建时间</th><th>操作</th></tr></thead>
+          <tbody>
+            <tr v-for="task in tasks" :key="task.id">
+              <td>#{{ task.id }} · {{ kinds[task.kind] ?? task.kind }}</td>
+              <td><span class="state-chip" :data-state="task.state">{{ stateLabel(task.state) }}</span></td>
+              <td><progress v-if="task.total" :value="task.done" :max="task.total" :aria-label="'任务 ' + task.id + ' 进度'" /> {{ task.done }} / {{ task.total || '—' }}</td>
+              <td>{{ task.succeeded }} / {{ task.failed }}</td>
+              <td>{{ dateLabel(task.created) }}</td>
+              <td>
+                <div class="toolbar">
+                  <button class="button quiet" @click="openHistory(task.id)">详情</button>
+                  <button v-if="isActive(task)" class="button danger" :disabled="busy" @click="cancel(task.id)">停止</button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="mobile-card-list mobile-only">
+        <article v-for="task in tasks" :key="task.id" class="mobile-card clickable" @click="openHistory(task.id)">
+          <div class="mobile-card-head">
+            <span class="mobile-card-title">#{{ task.id }} · {{ kinds[task.kind] ?? task.kind }}</span>
+            <span class="state-chip" :data-state="task.state">{{ stateLabel(task.state) }}</span>
+          </div>
+          <div class="mobile-card-meta">
+            <progress v-if="task.total" :value="task.done" :max="task.total" :aria-label="'任务 ' + task.id + ' 进度'" />
+            <span>{{ task.done }} / {{ task.total || '—' }}</span>
+            <span>成功 {{ task.succeeded }} / 失败 {{ task.failed }}</span>
+            <span>{{ dateLabel(task.created) }}</span>
+          </div>
+          <div class="mobile-card-actions">
+            <button type="button" class="button quiet" @click.stop="openHistory(task.id)">查看详情</button>
+            <button v-if="isActive(task)" type="button" class="button danger" :disabled="busy" @click.stop="cancel(task.id)">停止</button>
+          </div>
+        </article>
+      </div>
+    </template>
     <p v-else class="empty-state">暂无检测任务。</p>
   </section>
 </template>

@@ -6,7 +6,7 @@ import ts from 'typescript'
 const source = await readFile(new URL('../src/api.ts', import.meta.url), 'utf8')
 const nodesView = await readFile(new URL('../src/views/NodesView.vue', import.meta.url), 'utf8')
 const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } })
-const { locationLabel, locationSourceLabel, distinctAlternateLocation, diagnosticLabel, networkWarningMessage, protocols, sourceFileLinks, parseRegionLatencyRules, appendRegionLatencyRule, invalidRegionLatencyRules, regionFilterDiagnosticsLabel, suggestionEmptyMessage } = await import('data:text/javascript;base64,' + Buffer.from(outputText).toString('base64'))
+const { locationLabel, locationSourceLabel, distinctAlternateLocation, diagnosticLabel, networkWarningMessage, protocols, sourceFileLinks, parseRegionLatencyRules, appendRegionLatencyRule, invalidRegionLatencyRules, regionFilterDiagnosticsLabel, suggestionEmptyMessage, copyText, downloadExport, exportAppLogs } = await import('data:text/javascript;base64,' + Buffer.from(outputText).toString('base64'))
 
 test('mapped edge cities display Chinese location without duplicate country or unknown region', () => {
   for (const [colo, country, city, expected] of [
@@ -96,4 +96,32 @@ test('sourceFileLinks recognizes GitHub raw/blob/gist extensionless links and re
   assert.equal(sourceFileLinks('`https://gist.githubusercontent.com/org/abc123/raw`'), true)
   assert.equal(sourceFileLinks('<https://example.com/ips.txt'), false)
   assert.equal(sourceFileLinks('https://github.com/org/repo/tree/main/dir'), false)
+})
+
+test('AndroidBridge delegates copyText, downloadExport, and exportAppLogs when present', async () => {
+  const calls = []
+  const origWindow = globalThis.window
+  globalThis.window = {
+    AndroidBridge: {
+      copyText: (text) => calls.push(['copy', text]),
+      saveTextFile: (name, content, mime) => calls.push(['save', name, content, mime]),
+      exportAppLog: () => calls.push(['log']),
+    },
+  }
+  try {
+    await copyText('1.1.1.1:443')
+    const mockResp = new Response('a,b\n1,2\n', {
+      headers: { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': 'attachment; filename="nodes.csv"' },
+    })
+    await downloadExport(mockResp)
+    await exportAppLogs()
+    assert.deepEqual(calls, [
+      ['copy', '1.1.1.1:443'],
+      ['save', 'nodes.csv', 'a,b\n1,2\n', 'text/csv'],
+      ['log'],
+    ])
+  } finally {
+    if (origWindow === undefined) delete globalThis.window
+    else globalThis.window = origWindow
+  }
 })

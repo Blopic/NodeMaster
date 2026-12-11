@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
-import { ArrowDownToLine, ChevronLeft, ChevronRight, Copy, ListFilter, Play, Plus, Search } from 'lucide-vue-next'
+import { ArrowDownToLine, ChevronLeft, ChevronRight, Copy, ListFilter, Play, Plus, Search, X } from 'lucide-vue-next'
 import Modal from '../components/Modal.vue'
 import NodeDetail from '../components/NodeDetail.vue'
 import FilterChoices from '../components/FilterChoices.vue'
@@ -13,7 +13,7 @@ import { copyText, copyableAddress, countryFilterKey, countryLabel, dateLabel, d
 type RetainPreview = { kept: number; removed: number; mode?: 'disable' | 'delete'; token: string }
 const props = defineProps<{ preset: Record<string, string | boolean>; workspace: NodeWorkspace }>()
 const emit = defineEmits<{ task: [id: number]; focusTask: [id: number]; import: []; workspace: [value: NodeWorkspace] }>()
-const workspaces = { cdn: 'CDN / 优选节点', turn: 'TURN / STUN' } as const
+const workspaces: Record<NodeWorkspace, string> = { cdn: 'CDN / 优选', turn: 'TURN / STUN', all: '全部' }
 const presetPath = '/api/nodes/filter-preset?workspace=' + props.workspace
 const pageSize = 25
 const rows = ref<NetworkNode[]>([])
@@ -66,6 +66,10 @@ const advancedFilterCount = computed(() => advancedKeys.reduce((count, key) => {
   const value = form[key]
   return count + (value !== '' && value !== false && !(key === 'sort' && value === 'recent') ? 1 : 0)
 }, 0))
+const totalFilterBadge = computed(() => {
+  const choiceCount = choiceKeys.reduce((sum, key) => sum + (choices[key].length ? 1 : 0), 0)
+  return advancedFilterCount.value + choiceCount + (form.relay_mode ? 1 : 0)
+})
 const retainPreview = ref<RetainPreview>()
 const retainMode = ref<'disable' | 'delete'>('disable')
 const rowGroups = computed(() => {
@@ -150,6 +154,10 @@ function apply() {
   void persistPreset()
   if (page.value === 1) void load()
   else page.value = 1
+}
+function clearSearch() {
+  form.q = ''
+  apply()
 }
 function resetFilters() {
   Object.assign(form, defaultFilters())
@@ -304,23 +312,43 @@ onMounted(async () => {
 
 <template>
   <section class="panel node-panel">
-    <header class="panel-heading"><div><h2>节点列表</h2><p class="muted">共 {{ total }} 个节点<span v-if="picked.length"> · 已选 {{ picked.length }} 个</span></p></div>
-      <button type="button" class="button" @click="emit('import')"><Plus :size="16" aria-hidden="true" /> 添加或导入</button></header>
+    <header class="panel-heading">
+      <div>
+        <h2>节点列表</h2>
+        <p class="muted tabular">共 {{ total }} 个节点<span v-if="picked.length"> · 已选 {{ picked.length }} 个</span></p>
+      </div>
+      <button type="button" class="button desktop-only" @click="emit('import')"><Plus :size="16" aria-hidden="true" /> 添加或导入</button>
+    </header>
+
     <div class="segmented" role="group" aria-label="节点分类">
       <button v-for="(label, key) in workspaces" :key="key" type="button" :aria-pressed="workspace === key" @click="emit('workspace', key)">{{ label }}</button>
-      <button v-if="workspace === 'all'" type="button" aria-pressed="true">全部节点</button>
     </div>
+
     <form ref="filterForm" class="stack filters" @submit.prevent="apply" :aria-busy="loading" :inert="restoringPreset">
       <div class="toolbar filter-line">
-        <label class="search-field"><Search :size="17" aria-hidden="true" /><span class="sr-only">搜索节点</span><input v-model="form.q" type="search" placeholder="搜索名称、IP 或备注" /></label>
-        <FilterChoices v-model="choices.protocol" label="协议" :options="visibleProtocols.map(value => ({ value, label: protocolLabel(value) }))" />
-        <FilterChoices v-model="choices.status" label="检测状态" :options="statuses.map(value => ({ value, label: stateLabel(value) }))" />
-        <FilterChoices v-model="choices.country" label="地区" :options="regionOptions" />
-        <FilterChoices v-if="workspace !== 'cdn'" v-model="choices.ip_type" label="IP 类型" :options="Object.entries(ipTypes).map(([value, label]) => ({ value, label }))" />
-        <label v-if="workspace === 'turn'" class="field">验证模式<select v-model="form.relay_mode"><option value="">所有中继验证模式</option><option v-for="(label, mode) in relayModeFilters" :key="mode" :value="mode">{{ label }}</option></select></label>
+        <label class="search-field">
+          <Search :size="17" aria-hidden="true" />
+          <span class="sr-only">搜索节点</span>
+          <input v-model="form.q" type="search" enterkeyhint="search" placeholder="搜索名称、IP 或备注" />
+          <button v-if="form.q" type="button" class="search-clear" aria-label="清除搜索" @click="clearSearch">
+            <X :size="15" aria-hidden="true" />
+          </button>
+        </label>
+        <div class="mobile-filter-collapsible" :class="{ 'is-open': advanced }">
+          <FilterChoices v-model="choices.protocol" label="协议" :options="visibleProtocols.map(value => ({ value, label: protocolLabel(value) }))" />
+          <FilterChoices v-model="choices.status" label="检测状态" :options="statuses.map(value => ({ value, label: stateLabel(value) }))" />
+          <FilterChoices v-model="choices.country" label="地区" :options="regionOptions" />
+          <FilterChoices v-if="workspace !== 'cdn'" v-model="choices.ip_type" label="IP 类型" :options="Object.entries(ipTypes).map(([value, label]) => ({ value, label }))" />
+          <label v-if="workspace === 'turn'" class="field">验证模式<select v-model="form.relay_mode"><option value="">所有中继验证模式</option><option v-for="(label, mode) in relayModeFilters" :key="mode" :value="mode">{{ label }}</option></select></label>
+        </div>
         <button type="submit" class="button primary">应用筛选</button>
-        <button type="button" class="button" @click="resetFilters">重置筛选</button>
-        <button type="button" class="button quiet advanced-toggle" :aria-expanded="advanced" @click="advanced = !advanced"><ListFilter :size="16" aria-hidden="true" /> 高级筛选<span v-if="advancedFilterCount" class="filter-count">{{ advancedFilterCount }}</span></button>
+        <button type="button" class="button desktop-only" @click="resetFilters">重置筛选</button>
+        <button type="button" class="button quiet advanced-toggle" :aria-expanded="advanced" @click="advanced = !advanced">
+          <ListFilter :size="16" aria-hidden="true" />
+          <span class="desktop-only">高级筛选</span>
+          <span class="mobile-only">筛选</span>
+          <span v-if="totalFilterBadge" class="filter-count">{{ totalFilterBadge }}</span>
+        </button>
       </div>
       <div v-if="advanced" class="advanced-filters">
         <section class="filter-group" aria-labelledby="basic-filter-heading">
@@ -354,45 +382,176 @@ onMounted(async () => {
             <RegionLatencyInput v-model="form.region_latency_limits" />
           </div>
         </section>
+        <div class="toolbar advanced-actions mobile-only">
+          <button type="button" class="button" @click="resetFilters">重置筛选</button>
+          <button type="submit" class="button primary">应用筛选</button>
+        </div>
       </div>
     </form>
+
     <div v-if="networkWarning" class="warning-banner" role="status"><span>{{ networkWarning }}</span><button type="button" class="button quiet" @click="hideNetworkWarning = true">忽略提示</button></div>
     <p v-if="presetError" class="error-text" role="alert">{{ presetError }}</p>
-    <p v-if="error" class="error-text" role="alert">{{ error }}</p><p v-if="message" class="notice" role="status">{{ message }}</p>
+    <p v-if="error" class="error-text" role="alert">{{ error }}</p>
+    <p v-if="message" class="notice" role="status">{{ message }}</p>
+
     <div class="toolbar table-actions">
       <button type="button" class="button primary" :disabled="busy || !total" @click="open('detect')"><Play :size="15" aria-hidden="true" /> {{ workspace === 'turn' ? '批量 TURN 测试' : picked.length ? '测速所选节点' : '批量测速' }}</button>
       <button type="button" class="button" :disabled="busy || !total" @click="open('quality')">查询 IP 质量</button>
       <button type="button" class="button" :disabled="busy || loading || !total" @click="delivery = 'copy'"><Copy :size="15" aria-hidden="true" /> 批量复制</button>
       <button type="button" class="button" :disabled="busy || loading || !total" @click="delivery = 'download'"><ArrowDownToLine :size="16" aria-hidden="true" /> 批量导出</button>
       <button v-if="hasFilter" type="button" class="button danger" :disabled="busy || loading || !total" @click="previewRetain">用筛选结果覆盖节点</button>
-      <template v-if="picked.length"><button type="button" class="button quiet" :disabled="busy" @click="mutate('enable')">启用</button><button type="button" class="button quiet" :disabled="busy" @click="mutate('disable')">停用</button>
-        <button type="button" class="button quiet" :disabled="busy" @click="open('metadata')">加标签</button><button type="button" class="button danger" :disabled="busy" @click="mutate('delete')">删除</button><button type="button" class="button quiet" @click="picked = []">清除选择</button></template>
+      <template v-if="picked.length">
+        <button type="button" class="button quiet desktop-only" :disabled="busy" @click="mutate('enable')">启用</button>
+        <button type="button" class="button quiet desktop-only" :disabled="busy" @click="mutate('disable')">停用</button>
+        <button type="button" class="button quiet desktop-only" :disabled="busy" @click="open('metadata')">加标签</button>
+        <button type="button" class="button danger desktop-only" :disabled="busy" @click="mutate('delete')">删除</button>
+        <button type="button" class="button quiet desktop-only" @click="picked = []">清除选择</button>
+      </template>
     </div>
-    <div v-if="rows.length" class="table-wrap"><table class="data-table">
-      <thead><tr><th><input type="checkbox" :checked="allPicked" aria-label="选择本页" @change="togglePage" /></th><th>名称 / 地址</th><th>协议</th><th>检测状态</th><th>延迟</th><th v-if="workspace === 'cdn' || workspace === 'all'">下载速度</th><th>地区<span v-if="workspace === 'turn' || rowGroups.some(group => group.rows.some(row => row.protocol !== 'cdn'))"> / IP 类型</span></th><th>最近检测</th><th>操作</th></tr></thead>
-      <tbody v-for="group in rowGroups" :key="group.country ?? 'unknown'">
-        <tr v-if="applied.sort === 'region'"><th class="region-heading" scope="rowgroup" :colspan="workspace === 'cdn' || workspace === 'all' ? 9 : 8">{{ countryLabel(group.country) }}</th></tr>
-        <tr v-for="row in group.rows" :key="row.id">
-        <td><input v-model="picked" type="checkbox" :value="row.id" :aria-label="'选择 ' + row.name" /></td>
-        <td><button type="button" class="text-button" @click="detail = row.id">{{ row.name }}</button>
-          <button type="button" class="address-copy mono" :aria-label="'复制 ' + copyableAddress(row)" title="复制节点地址" @click="run(() => copyAddress(row))">
-            {{ copyableAddress(row) }}<Copy :size="13" aria-hidden="true" />
-          </button>
-          <small v-if="row.tags.length" class="muted block">{{ row.tags.join(' · ') }}</small></td>
-        <td>{{ protocolLabel(row.protocol) }}<small class="muted block">{{ row.transport.toUpperCase() }}</small></td>
-        <td><span class="state-chip" :data-state="row.enabled ? row.status : 'untested'">{{ row.enabled ? stateLabel(row.status) : '已停用' }}</span>
-          <small v-if="row.level" class="muted block">{{ detectionLevelLabel(row.level, row.relay_mode) }}</small>
-          <RelayCapabilities v-if="row.protocol === 'turn' || row.protocol === 'turns'" :capabilities="row.relay_capabilities" />
-        </td>
-        <td>{{ metric(row.latency, ' ms') }}</td><td v-if="workspace === 'cdn' || workspace === 'all'">{{ metric(row.speed, ' Mbps') }}</td>
-        <td><span>{{ locationLabel(row.location) }}</span><small v-if="locationSourceLabel(row.location)" class="muted block">主来源：{{ locationSourceLabel(row.location) }}</small><small v-if="alternateLocation(row) && locationSourceLabel(alternateLocation(row))" class="muted block">辅助来源：{{ locationSourceLabel(alternateLocation(row)) }} · {{ locationLabel(alternateLocation(row)) }}</small><small v-if="row.protocol !== 'cdn'" class="muted block">{{ ipTypeLabel(row.ip_type) }}</small><a v-if="row.location?.provider === 'dbip' || alternateLocation(row)?.provider === 'dbip'" class="muted block" href="https://db-ip.com" target="_blank" rel="noreferrer">IP Geolocation by DB-IP</a><small v-if="row.quality_score != null" class="muted block">风险参考分 {{ metric(row.quality_score) }}</small></td><td>{{ dateLabel(row.tested) }}</td>
-        <td><div class="toolbar"><button type="button" class="button quiet" :aria-label="'查看 ' + row.name + ' 详情'" @click="detail = row.id">详情</button>
-          <button v-if="row.enabled && ['cdn', 'turn', 'turns', 'stun'].includes(row.protocol)" type="button" class="button quiet" :aria-label="'测速 ' + row.name" @click="open('detect', row)">测速</button></div></td>
-      </tr></tbody>
-    </table></div>
-    <div v-else class="empty-state" role="status"><strong>{{ loading ? '正在读取节点…' : '没有符合条件的节点' }}</strong><span v-if="!loading && filterDiagnostics">{{ regionFilterDiagnosticsLabel(filterDiagnostics) || '请检查当前筛选条件。' }}</span><span v-if="!loading">可以导入新节点，或试试调整筛选条件。</span><div v-if="!loading && total === 0 && filterDiagnostics?.filtered && applied.region_latency_limits" class="toolbar empty-state-actions"><button type="button" class="button primary" @click="clearRegionLatencyLimit">清除地区延迟上限</button><button type="button" class="button" @click="resetFilters">重置筛选</button></div></div>
-    <footer class="table-footer"><span>第 {{ page }} / {{ pages }} 页 · 每页 {{ pageSize }} 条</span><div class="toolbar"><button type="button" class="button icon-button" aria-label="上一页" :disabled="page <= 1 || loading" @click="page--"><ChevronLeft :size="18" aria-hidden="true" /></button><button type="button" class="button icon-button" aria-label="下一页" :disabled="page >= pages || loading" @click="page++"><ChevronRight :size="18" aria-hidden="true" /></button></div></footer>
+
+    <template v-if="rows.length">
+      <div class="table-wrap desktop-only">
+        <table class="data-table">
+          <thead><tr><th><input type="checkbox" :checked="allPicked" aria-label="选择本页" @change="togglePage" /></th><th>名称 / 地址</th><th>协议</th><th>检测状态</th><th>延迟</th><th v-if="workspace === 'cdn' || workspace === 'all'">下载速度</th><th>地区<span v-if="workspace === 'turn' || rowGroups.some(group => group.rows.some(row => row.protocol !== 'cdn'))"> / IP 类型</span></th><th>最近检测</th><th>操作</th></tr></thead>
+          <tbody v-for="group in rowGroups" :key="group.country ?? 'unknown'">
+            <tr v-if="applied.sort === 'region'"><th class="region-heading" scope="rowgroup" :colspan="workspace === 'cdn' || workspace === 'all' ? 9 : 8">{{ countryLabel(group.country) }}</th></tr>
+            <tr v-for="row in group.rows" :key="row.id">
+              <td><input v-model="picked" type="checkbox" :value="row.id" :aria-label="'选择 ' + row.name" /></td>
+              <td>
+                <button type="button" class="text-button" @click="detail = row.id">{{ row.name }}</button>
+                <button type="button" class="address-copy mono" :aria-label="'复制 ' + copyableAddress(row)" title="复制节点地址" @click="run(() => copyAddress(row))">
+                  {{ copyableAddress(row) }}<Copy :size="13" aria-hidden="true" />
+                </button>
+                <small v-if="row.tags.length" class="muted block">{{ row.tags.join(' · ') }}</small>
+              </td>
+              <td>{{ protocolLabel(row.protocol) }}<small class="muted block">{{ row.transport.toUpperCase() }}</small></td>
+              <td>
+                <span class="state-chip" :data-state="row.enabled ? row.status : 'untested'">{{ row.enabled ? stateLabel(row.status) : '已停用' }}</span>
+                <small v-if="row.level" class="muted block">{{ detectionLevelLabel(row.level, row.relay_mode) }}</small>
+                <RelayCapabilities v-if="row.protocol === 'turn' || row.protocol === 'turns'" :capabilities="row.relay_capabilities" />
+              </td>
+              <td>{{ metric(row.latency, ' ms') }}</td>
+              <td v-if="workspace === 'cdn' || workspace === 'all'">{{ metric(row.speed, ' Mbps') }}</td>
+              <td>
+                <span>{{ locationLabel(row.location) }}</span>
+                <small v-if="locationSourceLabel(row.location)" class="muted block">主来源：{{ locationSourceLabel(row.location) }}</small>
+                <small v-if="alternateLocation(row) && locationSourceLabel(alternateLocation(row))" class="muted block">辅助来源：{{ locationSourceLabel(alternateLocation(row)) }} · {{ locationLabel(alternateLocation(row)) }}</small>
+                <small v-if="row.protocol !== 'cdn'" class="muted block">{{ ipTypeLabel(row.ip_type) }}</small>
+                <a v-if="row.location?.provider === 'dbip' || alternateLocation(row)?.provider === 'dbip'" class="muted block" href="https://db-ip.com" target="_blank" rel="noreferrer">IP Geolocation by DB-IP</a>
+                <small v-if="row.quality_score != null" class="muted block">风险参考分 {{ metric(row.quality_score) }}</small>
+              </td>
+              <td>{{ dateLabel(row.tested) }}</td>
+              <td>
+                <div class="toolbar">
+                  <button type="button" class="button quiet" :aria-label="'查看 ' + row.name + ' 详情'" @click="detail = row.id">详情</button>
+                  <button v-if="row.enabled && ['cdn', 'turn', 'turns', 'stun'].includes(row.protocol)" type="button" class="button quiet" :aria-label="'测速 ' + row.name" @click="open('detect', row)">测速</button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="mobile-select-all mobile-only">
+        <label class="check">
+          <input type="checkbox" :checked="allPicked" aria-label="全选本页" @change="togglePage" />
+          <span>全选本页（{{ rows.length }}）</span>
+        </label>
+        <button v-if="picked.length" type="button" class="button quiet compact-btn" @click="picked = []">清空已选（{{ picked.length }}）</button>
+      </div>
+
+      <div class="mobile-card-list mobile-only">
+        <template v-for="group in rowGroups" :key="group.country ?? 'unknown'">
+          <div v-if="applied.sort === 'region'" class="mobile-region-header">{{ countryLabel(group.country) }}</div>
+          <article
+            v-for="row in group.rows"
+            :key="row.id"
+            class="mobile-card clickable"
+            :class="{ selected: picked.includes(row.id) }"
+            @click="detail = row.id"
+          >
+            <div class="mobile-card-head">
+              <div class="mobile-card-title-group">
+                <label class="checkbox-hit" @click.stop>
+                  <input v-model="picked" type="checkbox" :value="row.id" :aria-label="'选择 ' + row.name" />
+                </label>
+                <span class="mobile-card-title">{{ row.name }}</span>
+              </div>
+              <span class="state-chip" :data-state="row.enabled ? row.status : 'untested'">{{ row.enabled ? stateLabel(row.status) : '已停用' }}</span>
+            </div>
+
+            <div class="mobile-card-host-row">
+              <span class="mobile-card-host">{{ copyableAddress(row) }}</span>
+              <button
+                type="button"
+                class="button icon-button quiet"
+                :aria-label="'复制 ' + copyableAddress(row)"
+                title="复制节点地址"
+                @click.stop="run(() => copyAddress(row))"
+              >
+                <Copy :size="16" aria-hidden="true" />
+              </button>
+            </div>
+
+            <div class="mobile-card-meta">
+              <span class="metric-pill" :class="{ ok: row.status === 'passed' }">{{ metric(row.latency, ' ms') }}</span>
+              <span v-if="(workspace === 'cdn' || workspace === 'all') && row.speed != null" class="metric-pill">{{ metric(row.speed, ' Mbps') }}</span>
+              <span>{{ protocolLabel(row.protocol) }} · {{ row.transport.toUpperCase() }}</span>
+              <span>{{ locationLabel(row.location) }}</span>
+              <span v-if="row.protocol !== 'cdn'">{{ ipTypeLabel(row.ip_type) }}</span>
+              <span v-if="row.quality_score != null">风险分 {{ metric(row.quality_score) }}</span>
+              <span v-if="row.level">{{ detectionLevelLabel(row.level, row.relay_mode) }}</span>
+              <span v-if="locationSourceLabel(row.location)">主：{{ locationSourceLabel(row.location) }}</span>
+              <span v-if="alternateLocation(row) && locationSourceLabel(alternateLocation(row))">辅：{{ locationSourceLabel(alternateLocation(row)) }} · {{ locationLabel(alternateLocation(row)) }}</span>
+              <a v-if="row.location?.provider === 'dbip' || alternateLocation(row)?.provider === 'dbip'" href="https://db-ip.com" target="_blank" rel="noreferrer" @click.stop>DB-IP</a>
+            </div>
+            <div v-if="row.tags.length" class="mobile-card-meta">
+              <span>标签：{{ row.tags.join(' · ') }}</span>
+            </div>
+            <RelayCapabilities v-if="row.protocol === 'turn' || row.protocol === 'turns'" :capabilities="row.relay_capabilities" />
+
+            <div class="mobile-card-actions">
+              <button type="button" class="button quiet" :aria-label="'查看 ' + row.name + ' 详情'" @click.stop="detail = row.id">详情</button>
+              <button v-if="row.enabled && ['cdn', 'turn', 'turns', 'stun'].includes(row.protocol)" type="button" class="button" :aria-label="'测速 ' + row.name" @click.stop="open('detect', row)">测速</button>
+            </div>
+          </article>
+        </template>
+      </div>
+    </template>
+
+    <div v-else class="empty-state" role="status">
+      <strong>{{ loading ? '正在读取节点…' : '没有符合条件的节点' }}</strong>
+      <span v-if="!loading && filterDiagnostics">{{ regionFilterDiagnosticsLabel(filterDiagnostics) || '请检查当前筛选条件。' }}</span>
+      <span v-if="!loading">可以导入新节点，或试试调整筛选条件。</span>
+      <div v-if="!loading && total === 0 && filterDiagnostics?.filtered && applied.region_latency_limits" class="toolbar empty-state-actions">
+        <button type="button" class="button primary" @click="clearRegionLatencyLimit">清除地区延迟上限</button>
+        <button type="button" class="button" @click="resetFilters">重置筛选</button>
+      </div>
+    </div>
+
+    <footer class="table-footer">
+      <span>第 {{ page }} / {{ pages }} 页 · 每页 {{ pageSize }} 条</span>
+      <div class="toolbar">
+        <button type="button" class="button icon-button" aria-label="上一页" :disabled="page <= 1 || loading" @click="page--"><ChevronLeft :size="18" aria-hidden="true" /></button>
+        <button type="button" class="button icon-button" aria-label="下一页" :disabled="page >= pages || loading" @click="page++"><ChevronRight :size="18" aria-hidden="true" /></button>
+      </div>
+    </footer>
+
+    <div v-if="picked.length" class="sticky-bottom-bar mobile-only" role="region" aria-label="批量操作">
+      <div class="sticky-bar-summary">
+        <strong>已选 {{ picked.length }} 项</strong>
+        <button type="button" class="text-button" @click="picked = []">取消</button>
+      </div>
+      <div class="toolbar sticky-bar-actions">
+        <button type="button" class="button primary compact-btn" :disabled="busy" @click="open('detect')">测速</button>
+        <button type="button" class="button compact-btn" :disabled="busy" @click="mutate('enable')">启用</button>
+        <button type="button" class="button compact-btn" :disabled="busy" @click="mutate('disable')">停用</button>
+        <button type="button" class="button compact-btn" :disabled="busy" @click="open('metadata')">标签</button>
+        <button type="button" class="button danger compact-btn" :disabled="busy" @click="mutate('delete')">删除</button>
+      </div>
+    </div>
   </section>
+
   <NodeDetail v-if="detail !== undefined" :id="detail" @close="detail = undefined" @quality-checked="qualityChecked" />
   <ExportDialog v-if="delivery" :action="delivery" :scopes="deliveryScopes" :relay="workspace === 'turn'"
     @close="delivery = undefined" @done="deliveryDone" />

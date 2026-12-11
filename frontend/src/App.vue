@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref, watch } from 'vue'
-import { Activity, CalendarClock, Database, LayoutDashboard, Network, Plus, Rss, Settings, Workflow } from 'lucide-vue-next'
+import { Activity, CalendarClock, Database, LayoutDashboard, Network, Plus, RefreshCw, Rss, Settings, Workflow } from 'lucide-vue-next'
 import { request, type NodeWorkspace } from './api'
 import ImportDialog from './components/ImportDialog.vue'
 import OverviewView from './views/OverviewView.vue'
@@ -11,13 +11,14 @@ import SchedulesView from './views/SchedulesView.vue'
 import SettingsView from './views/SettingsView.vue'
 
 const nav = [
-  { id: 'overview', label: '工作台', icon: LayoutDashboard, text: '查看节点状态、近期检测与优选结果。' },
-  { id: 'nodes', label: '节点管理', icon: Network, text: '筛选、标记、检测和导出你维护的节点。' },
-  { id: 'tasks', label: '检测任务', icon: Activity, text: '运行检测并查看进度、诊断和每轮结果。' },
-  { id: 'sources', label: '来源与订阅', icon: Rss, text: '维护 Cloudflare 候选网段和你信任的节点列表。' },
-  { id: 'schedules', label: '定时计划', icon: CalendarClock, text: '在本机服务运行期间定时刷新或检测。' },
-  { id: 'settings', label: '设置', icon: Settings, text: '配置检测目标、评分权重、查询服务和代理出口。' },
+  { id: 'overview', label: '工作台', shortLabel: '工作台', icon: LayoutDashboard, text: '查看节点状态、近期检测与优选结果。' },
+  { id: 'nodes', label: '节点管理', shortLabel: '节点', icon: Network, text: '筛选、标记、检测和导出你维护的节点。' },
+  { id: 'tasks', label: '检测任务', shortLabel: '任务', icon: Activity, text: '运行检测并查看进度、诊断和每轮结果。' },
+  { id: 'sources', label: '来源与订阅', shortLabel: '订阅', icon: Rss, text: '维护 Cloudflare 候选网段和你信任的节点列表。' },
+  { id: 'schedules', label: '定时计划', shortLabel: '计划', icon: CalendarClock, text: '在本机服务运行期间定时刷新或检测。' },
+  { id: 'settings', label: '设置', shortLabel: '设置', icon: Settings, text: '配置检测目标、评分权重、查询服务和代理出口。' },
 ] as const
+const bottomNav = nav.slice(0, 4)
 type Page = typeof nav[number]['id']
 const nodeHashes: Record<NodeWorkspace, string> = { cdn: '#nodes', turn: '#nodes-turn', all: '#nodes-all' }
 const workspaceFromHash = () => (Object.keys(nodeHashes) as NodeWorkspace[]).find(key => nodeHashes[key] === location.hash)
@@ -122,9 +123,9 @@ onUnmounted(() => {
 
 <template>
   <div class="app-shell">
-    <aside class="sidebar">
+    <aside class="sidebar desktop-only">
       <a class="brand" href="#overview" @click.prevent="navigate('overview')">
-        <span class="brand-mark"><Workflow :size="23" aria-hidden="true" /></span>
+        <span class="brand-mark"><Workflow :size="22" aria-hidden="true" /></span>
         <span>NodeMaster<small>网络节点工作台</small></span>
       </a>
       <nav aria-label="主要导航">
@@ -138,13 +139,68 @@ onUnmounted(() => {
       </nav>
       <div class="sidebar-foot"><Database :size="17" aria-hidden="true" /><span>本机工作区<small>数据保存在此设备<span v-if="version"> · v{{ version }}</span></small></span></div>
     </aside>
+
     <main class="workspace" id="main">
       <header class="topbar">
-        <span class="connection" :data-state="ready === false ? 'failed' : ready ? 'passed' : 'unknown'">
+        <a class="mobile-brand mobile-only" href="#overview" @click.prevent="navigate('overview')">
+          <span class="brand-mark brand-mark-sm"><Workflow :size="16" aria-hidden="true" /></span>
+          <span class="mobile-brand-name">NodeMaster</span>
+          <span
+            class="status-dot"
+            :data-state="ready === false ? 'failed' : ready ? 'passed' : 'unknown'"
+            :title="ready === false ? '服务未连接' : ready ? '本机服务在线' : '正在连接'"
+            :aria-label="ready === false ? '服务未连接' : ready ? '本机服务在线' : '正在连接'"
+          ></span>
+        </a>
+
+        <span class="connection desktop-only" :data-state="ready === false ? 'failed' : ready ? 'passed' : 'unknown'">
           <span class="connection-dot" aria-hidden="true"></span>{{ ready === false ? '服务未连接' : ready ? '本机服务在线' : '正在连接' }}
         </span>
-        <button class="button primary" type="button" @click="openImport()"><Plus :size="17" aria-hidden="true" /> 导入节点</button>
+
+        <div class="topbar-actions">
+          <button class="button primary topbar-import" type="button" @click="openImport()">
+            <Plus :size="16" aria-hidden="true" />
+            <span class="desktop-only">导入节点</span>
+            <span class="mobile-only">导入</span>
+          </button>
+          <a
+            class="topbar-icon-link mobile-only"
+            href="#schedules"
+            :aria-current="page === 'schedules' ? 'page' : undefined"
+            aria-label="定时计划"
+            title="定时计划"
+            @click.prevent="navigate('schedules')"
+          >
+            <CalendarClock :size="20" aria-hidden="true" />
+          </a>
+          <a
+            class="topbar-icon-link mobile-only"
+            href="#settings"
+            :aria-current="page === 'settings' ? 'page' : undefined"
+            aria-label="设置"
+            title="设置"
+            @click.prevent="navigate('settings')"
+          >
+            <Settings :size="20" aria-hidden="true" />
+          </a>
+        </div>
       </header>
+
+      <div
+        v-if="ready !== true"
+        class="connection-banner mobile-only"
+        :data-state="ready === false ? 'failed' : 'unknown'"
+        role="status"
+      >
+        <span class="connection-banner-text">
+          <span class="status-dot" :data-state="ready === false ? 'failed' : 'unknown'" aria-hidden="true"></span>
+          {{ ready === false ? '本机服务未连接，请检查后端运行状态' : '正在连接本机服务…' }}
+        </span>
+        <button v-if="ready === false" type="button" class="button quiet compact-btn" @click="health()">
+          <RefreshCw :size="14" aria-hidden="true" />重试
+        </button>
+      </div>
+
       <div class="content">
         <div class="page-intro">
           <h1>{{ nav.find(item => item.id === page)?.label }}</h1>
@@ -161,6 +217,23 @@ onUnmounted(() => {
         <SettingsView v-else />
       </div>
     </main>
+
+    <nav class="bottom-nav mobile-only" aria-label="底部导航">
+      <a
+        v-for="item in bottomNav"
+        :key="item.id"
+        :href="'#' + item.id"
+        class="bottom-nav-item"
+        :aria-current="page === item.id ? 'page' : undefined"
+        @click.prevent="item.id === 'nodes' ? navigate('nodes', nodeWorkspace) : navigate(item.id)"
+      >
+        <span class="bottom-nav-icon">
+          <component :is="item.icon" :size="20" aria-hidden="true" />
+        </span>
+        <span class="bottom-nav-label">{{ item.shortLabel }}</span>
+      </a>
+    </nav>
+
     <ImportDialog v-if="showImport" :links-first="importLinks" @close="showImport = false" @imported="imported" @task="sourcesImported" />
   </div>
 </template>

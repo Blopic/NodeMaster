@@ -3,6 +3,7 @@ import ipaddress
 import json
 import logging
 import os
+import secrets
 import threading
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -18,9 +19,16 @@ import httpx
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from fastapi import FastAPI, HTTPException, Query, Request
-from pydantic import BaseModel, Field, ValidationError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
-from starlette.responses import FileResponse, Response
+from starlette.responses import FileResponse, RedirectResponse, Response
+
+from ._compat_pydantic import (
+    CompatBaseModel as BaseModel,
+    Field,
+    ValidationError,
+    collection_field,
+    pattern_field,
+)
 
 from . import __version__
 from .config import Settings
@@ -78,7 +86,7 @@ class ImportBody(Body):
     format: Literal["auto", "txt", "csv", "json", "yaml", "cidr"] = "auto"
     kind: Literal["nodes", "cdn"] = "nodes"
     name: str | None = Field(default=None, max_length=100)
-    tags: list[str] = Field(default_factory=list, max_length=30)
+    tags: list[str] = collection_field(default_factory=list, max_length=30)
     max_candidates: int = Field(default=32, ge=1, le=256)
 
 
@@ -88,9 +96,9 @@ class NodeBody(Body):
     host: str
     port: int = Field(ge=1, le=65535)
     transport: str | None = None
-    config: dict[str, Any] = Field(default_factory=dict, max_length=50)
+    config: dict[str, Any] = collection_field(default_factory=dict, max_length=50)
     notes: str = Field(default="", max_length=2000)
-    tags: list[str] = Field(default_factory=list, max_length=30)
+    tags: list[str] = collection_field(default_factory=list, max_length=30)
 
 
 class SourceBody(Body):
@@ -116,32 +124,32 @@ class SourceBatch(Body):
 
 
 class NodeActions(Body):
-    ids: list[int] = Field(min_length=1, max_length=1000)
+    ids: list[int] = collection_field(min_length=1, max_length=1000)
     action: Literal["enable", "disable", "metadata", "delete"]
-    tags: list[str] = Field(default_factory=list, max_length=30)
+    tags: list[str] = collection_field(default_factory=list, max_length=30)
     notes: str | None = Field(default=None, max_length=2000)
     confirm: bool = False
 
 
 class NodeSelection(Body):
-    filters: dict[str, Any] = Field(default_factory=dict, max_length=24)
+    filters: dict[str, Any] = collection_field(default_factory=dict, max_length=24)
 
 
 class RetainBody(NodeSelection):
-    token: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    token: str | None = pattern_field(r"^[0-9a-f]{64}$", default=None)
     mode: Literal["disable", "delete"] = "disable"
 
 
 class RestoreBody(Body):
     workspace: Workspace = "all"
     source_id: int | None = Field(default=None, ge=1)
-    ids: list[int] | None = Field(default=None, max_length=5000)
+    ids: list[int] | None = collection_field(default=None, max_length=5000)
     include_quarantined: bool = False
 
 
 class PurgeBody(Body):
     workspace: Workspace = "all"
-    ids: list[int] | None = Field(default=None, max_length=5000)
+    ids: list[int] | None = collection_field(default=None, max_length=5000)
     clear_eliminated: bool = False
     confirm: bool = False
 
@@ -176,13 +184,13 @@ class TaskBody(Body):
     model_config = {"extra": "forbid", "populate_by_name": True}
     kind: Literal["detect", "refresh", "quality", "workflow", "watch"] = "detect"
     group: Literal["all", "cdn", "turn", "turn_server", "turn_relay"] = "all"
-    ids: list[int] = Field(default_factory=list, max_length=5000)
-    source_ids: list[int] = Field(default_factory=list, max_length=100, alias="sources")
+    ids: list[int] = collection_field(default_factory=list, max_length=5000)
+    source_ids: list[int] = collection_field(default_factory=list, max_length=100, alias="sources")
     level: Literal["quick", "standard", "full"] = "standard"
     fast: bool = False
     only_expired: bool = True
-    filters: dict[str, Any] = Field(default_factory=dict, max_length=24)
-    subtasks: list[Literal["refresh", "detect", "quality"]] = Field(default_factory=list, max_length=3)
+    filters: dict[str, Any] = collection_field(default_factory=dict, max_length=24)
+    subtasks: list[Literal["refresh", "detect", "quality"]] = collection_field(default_factory=list, max_length=3)
     eliminate: int = Field(default=0, ge=0)
     only_passed: bool = False
     restore_deleted: bool = False
@@ -194,16 +202,34 @@ class ScheduleBody(Body):
     minutes: int = Field(default=60, ge=1, le=525600)
     cron: str | None = Field(default=None, max_length=120)
     enabled: bool = True
-    options: dict[str, Any] = Field(default_factory=dict, max_length=20)
+    options: dict[str, Any] = collection_field(default_factory=dict, max_length=20)
+
+
+async def read_limited_body(request: Request, max_bytes: int = 3 * 1024 * 1024, *, message: str = "请求体过大") -> bytes:
+    length = request.headers.get("content-length")
+    if length and (not length.isdigit() or int(length) > max_bytes):
+        raise error(413, message)
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > max_bytes:
+            raise error(413, message)
+        if chunk:
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+async def read_json_body(request: Request, *, max_bytes: int = 3 * 1024 * 1024, invalid_message: str = "请求体格式无效") -> Any:
+    body = await read_limited_body(request, max_bytes)
+    try:
+        return json.loads(body)
+    except (ValueError, TypeError) as exc:
+        raise error(422, invalid_message) from exc
 
 
 async def get_model(request: Request, model):
-    length = request.headers.get("content-length")
-    if length and (not length.isdigit() or int(length) > 3 * 1024 * 1024):
-        raise error(413, "请求体过大")
-    body = await request.body()
-    if len(body) > 3 * 1024 * 1024:
-        raise error(413, "请求体过大")
+    body = await read_limited_body(request)
     try:
         return model.model_validate_json(body)
     except ValidationError as exc:
@@ -302,6 +328,15 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
     store = Store(directory)
     store.initialize()
     port = int(os.environ.get("NODEMASTER_PORT", "8765"))
+    auth_token = os.environ.get("NODEMASTER_AUTH_TOKEN", "").strip()
+    auth_cookie_name = "nm_auth"
+    security_headers = {
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+        "X-Frame-Options": "DENY",
+        "Content-Security-Policy": "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; base-uri 'self'; frame-ancestors 'none'",
+    }
     hostnames = sorted(set(allowed_hosts or ["127.0.0.1", "localhost", "[::1]", f"127.0.0.1:{port}", "testserver"]))
     scheduler = AsyncIOScheduler(timezone=PLAN_ZONE)
 
@@ -317,6 +352,8 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
     preset_lock = threading.Lock()
     client_lock: asyncio.Lock | None = None
     client_lock_loop: asyncio.AbstractEventLoop | None = None
+    settings_lock: asyncio.Lock | None = None
+    settings_lock_loop: asyncio.AbstractEventLoop | None = None
     current_gen: _ClientGen | None = None
     retired_gens: set[_ClientGen] = set()
     closing_tasks: set[asyncio.Task[None]] = set()
@@ -328,6 +365,14 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
             client_lock = asyncio.Lock()
             client_lock_loop = loop
         return client_lock
+
+    def get_settings_lock() -> asyncio.Lock:
+        nonlocal settings_lock, settings_lock_loop
+        loop = asyncio.get_running_loop()
+        if settings_lock is None or settings_lock_loop is not loop:
+            settings_lock = asyncio.Lock()
+            settings_lock_loop = loop
+        return settings_lock
 
     async def _close_gen(gen: _ClientGen) -> None:
         try:
@@ -476,6 +521,10 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
                     task.add_done_callback(closing_tasks.discard)
             if closing_tasks:
                 await asyncio.gather(*list(closing_tasks), return_exceptions=True)
+            await db(store.close_offline_geo)
+            service = getattr(app.state, "quality_service", None)
+            if service is not None:
+                await asyncio.to_thread(service.offline_geo.close)
 
     app = FastAPI(title="NodeMaster", version=__version__, lifespan=lifespan)
     app.state.store, app.state.directory, app.state.scheduler = store, directory, scheduler
@@ -500,10 +549,30 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
             expected_ports = {port, int(os.environ.get("NODEMASTER_DEV_PORT", port))}
             if part.scheme not in {"http", "https"} or part.hostname not in {"localhost", "127.0.0.1", "::1"} or origin_port not in expected_ports:
                 return Response("拒绝跨来源请求", status_code=403)
+        if auth_token:
+            path = request.url.path
+            if request.method == "GET" and path == "/api/health":
+                pass
+            elif request.method == "GET" and path == "/" and "token" in request.query_params:
+                candidate = request.query_params.get("token", "")
+                if not secrets.compare_digest(candidate, auth_token):
+                    return Response("未授权的本地访问", status_code=403)
+                redirect = RedirectResponse(url="/", status_code=302)
+                redirect.set_cookie(
+                    key=auth_cookie_name,
+                    value=auth_token,
+                    httponly=True,
+                    samesite="strict",
+                    path="/",
+                )
+                redirect.headers.update(security_headers)
+                return redirect
+            else:
+                cookie_val = request.cookies.get(auth_cookie_name, "")
+                if not cookie_val or not secrets.compare_digest(cookie_val, auth_token):
+                    return Response("未授权的本地访问", status_code=403)
         response = await call_next(request)
-        response.headers.update({"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
-            "Referrer-Policy": "no-referrer", "X-Frame-Options": "DENY",
-            "Content-Security-Policy": "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; base-uri 'self'; frame-ancestors 'none'"})
+        response.headers.update(security_headers)
         return response
 
     def settings() -> Settings:
@@ -627,7 +696,7 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
 
     @app.get("/api/nodes/filter-preset")
     async def read_filter_preset(workspace: Workspace = "all"):
-        presets = filter_presets()
+        presets = await asyncio.to_thread(filter_presets)
         fallback = await db(store.get_setting, "node_filter_preset", {}) if workspace in {"all", "cdn"} else {}
         return {"filters": presets.get(workspace, fallback)}
 
@@ -637,7 +706,7 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
         if body.filters.keys() - PRESET_FILTERS:
             raise error(422, "包含不支持的筛选参数")
         filters = check_filters(body.filters)
-        write_filter_preset(workspace, filters)
+        await asyncio.to_thread(write_filter_preset, workspace, filters)
         return {"filters": filters}
 
     @app.post("/api/nodes/retain")
@@ -834,7 +903,7 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
 
     @app.get("/api/quality/offline-geo")
     async def offline_geo_status():
-        return offline_geo_info()
+        return await asyncio.to_thread(offline_geo_info)
 
     @app.post("/api/quality/offline-geo/update")
     async def offline_geo_update():
@@ -842,7 +911,6 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
         service = getattr(app.state, "quality_service", None)
         cfg = await async_settings()
         try:
-            await db(store.close_offline_geo)
             kwargs = {"proxy_url": cfg.quality_proxy_url} if cfg.quality_proxy_url else {}
             result = await asyncio.to_thread(update_databases, geo_dir,
                 database=service.offline_geo if service is not None else None, **kwargs)
@@ -850,22 +918,19 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
             raise error(502, "离线库下载失败，请检查网络或代理设置") from exc
         if not result.get("updated"):
             raise error(502, "离线库更新失败，现有有效库已保留")
-        info = offline_geo_info()
+        info = await asyncio.to_thread(offline_geo_info)
         info["update"] = {"updated": result.get("updated", {}),
                               "errors": result.get("errors", {})}
         return info
 
     @app.get("/api/region-latency-presets")
     async def read_region_latency_presets():
-        presets = filter_presets().get("region-latency-presets", [])
+        presets = (await asyncio.to_thread(filter_presets)).get("region-latency-presets", [])
         return {"presets": presets if isinstance(presets, list) else []}
 
     @app.put("/api/region-latency-presets")
     async def save_region_latency_presets(request: Request):
-        try:
-            body = json.loads(await request.body())
-        except (ValueError, TypeError) as exc:
-            raise error(422, "地区延迟预设需要使用 JSON 对象") from exc
+        body = await read_json_body(request, invalid_message="地区延迟预设需要使用 JSON 对象")
         presets = body.get("presets") if isinstance(body, dict) else None
         if not isinstance(presets, list) or len(presets) > 12:
             raise error(422, "常用预设最多保存 12 条")
@@ -885,12 +950,13 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
                 continue
             seen.add(name)
             cleaned.append({"name": name, "value": value})
-        write_filter_preset("region-latency-presets", cleaned)
+        await asyncio.to_thread(write_filter_preset, "region-latency-presets", cleaned)
         return {"presets": cleaned}
 
     @app.get("/api/suggestions/filter-preset")
     async def read_suggestion_preset(group: SuggestionPresetGroup = "cdn"):
-        return filter_presets().get(f"recommendation:{group}", {"mode": "combined", "filters": {}})
+        presets = await asyncio.to_thread(filter_presets)
+        return presets.get(f"recommendation:{group}", {"mode": "combined", "filters": {}})
 
     @app.put("/api/suggestions/filter-preset")
     async def save_suggestion_preset(request: Request, group: SuggestionPresetGroup = "cdn"):
@@ -899,7 +965,7 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
         if body.filters.keys() - allowed:
             raise error(422, "包含不支持的推荐筛选参数")
         preset = {"mode": body.mode, "filters": check_suggestion_filters(body.filters)}
-        write_filter_preset(f"recommendation:{group}", preset)
+        await asyncio.to_thread(write_filter_preset, f"recommendation:{group}", preset)
         return preset
 
     @app.get("/api/suggestions")
@@ -985,12 +1051,7 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
 
     @app.post("/api/exit-ip")
     async def exit_ip(request: Request):
-        length = request.headers.get("content-length")
-        if length is not None and (not length.isdigit() or int(length) > 3072):
-            raise error(413, "请求过大")
-        raw = await request.body()
-        if len(raw) > 3072:
-            raise error(413, "请求过大")
+        raw = await read_limited_body(request, 3072, message="请求过大")
         try:
             payload = json.loads(raw)
         except (ValueError, UnicodeError) as exc:
@@ -1097,14 +1158,16 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
         if body.kind == "official":
             if body.format != "cidr" or body.content not in {"both", "ipv4", "ipv6"}:
                 raise error(422, "官方来源格式设为 CIDR，内容选择 both、ipv4 或 ipv6")
-        elif body.content.startswith(("https://", "http://")) and "\n" not in body.content:
-            try:
-                body.content = normalize_url(body.content)
-                safe_host(body.content)
-            except NodeInputError as exc:
-                raise error(422, str(exc)) from exc
-            if body.format == "cidr" and body.kind != "cdn":
-                raise error(422, "远程 CIDR 请配置为优选 IP 来源")
+        else:
+            stripped = body.content.strip()
+            if stripped.startswith(("https://", "http://")) and "\n" not in stripped:
+                try:
+                    body.content = normalize_url(stripped)
+                    safe_host(body.content)
+                except NodeInputError as exc:
+                    raise error(422, str(exc)) from exc
+                if body.format == "cidr" and body.kind != "cdn":
+                    raise error(422, "远程 CIDR 请配置为优选 IP 来源")
         ident = await db(store.add_source, body.name, body.kind, body.format, body.content, body.max_candidates, enabled=body.enabled)
         return {"id": ident, "name": body.name, "kind": body.kind, "format": body.format,
                 "enabled": body.enabled, "max_candidates": body.max_candidates}
@@ -1233,22 +1296,53 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
         cfg = await async_settings()
         return await db(store.clean_history, cfg.quality_retention_days, cfg.history_retention_days, cfg.backup_keep_count)
 
+    @app.get("/api/maintenance/logs")
+    async def maintenance_logs(
+        lines: int = Query(default=500, ge=1, le=5000),
+        download: bool = Query(default=False),
+    ):
+        log_path = (directory / "logs" / "app.log").resolve()
+        max_bytes = 512 * 1024
+
+        def _read_tail() -> str:
+            if not log_path.is_file():
+                return ""
+            try:
+                with open(log_path, "rb") as stream:
+                    stream.seek(0, os.SEEK_END)
+                    size = stream.tell()
+                    stream.seek(max(0, size - max_bytes), os.SEEK_SET)
+                    raw = stream.read()
+            except OSError:
+                return ""
+            text = raw.decode("utf-8", errors="replace")
+            if auth_token:
+                text = text.replace(auth_token, "[REDACTED]")
+            tail = text.splitlines()[-lines:]
+            return ("\n".join(tail) + "\n") if tail else ""
+
+        content = await asyncio.to_thread(_read_tail)
+        headers: dict[str, str] = {}
+        if download:
+            stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+            headers["Content-Disposition"] = f'attachment; filename="nodemaster-logs-{stamp}.log"'
+        return Response(content=content, media_type="text/plain; charset=utf-8", headers=headers)
+
     @app.get("/api/settings")
     async def read_settings():
         values = (await async_settings()).model_dump()
         keys = await asyncio.gather(*(db(store.get_setting, key + "_key", "", secret=True) for key in KEY_PROVIDERS))
         values["provider_keys"] = {key: bool(token) for key, token in zip(KEY_PROVIDERS, keys, strict=True)}
-        values["offline_geo"] = offline_geo_info()
+        values["offline_geo"] = await asyncio.to_thread(offline_geo_info)
         return values
 
-    @app.put("/api/settings")
-    async def update_settings(request: Request):
-        try:
-            values = json.loads(await request.body())
-        except (ValueError, TypeError) as exc:
-            raise error(422, "检测设置需要使用 JSON 对象") from exc
+    async def _save_settings(request: Request, *, partial: bool) -> dict[str, Any]:
+        values = await read_json_body(request, invalid_message="检测设置需要使用 JSON 对象")
         if not isinstance(values, dict):
             raise error(422, "检测设置需要使用对象")
+        values = dict(values)
+        values.pop("provider_keys", None)
+        values.pop("offline_geo", None)
         secrets = {}
         for key in KEY_PROVIDERS:
             if key + "_key" in values:
@@ -1256,13 +1350,23 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
                 if not isinstance(token, str) or len(token) > 512:
                     raise error(422, "服务密钥长度无效")
                 secrets[key + "_key"] = token
-        try:
-            value = Settings.model_validate(values)
-        except ValidationError as exc:
-            raise error(422, "检测设置超出有效范围") from exc
-        await db(store.set_settings, {"app": value.model_dump()}, secrets)
-        await sync_http_clients(value.quality_proxy_url)
-        return await read_settings()
+        async with get_settings_lock():
+            payload = {**(await async_settings()).model_dump(), **values} if partial else values
+            try:
+                value = Settings.model_validate(payload)
+            except ValidationError as exc:
+                raise error(422, "检测设置超出有效范围") from exc
+            await db(store.set_settings, {"app": value.model_dump()}, secrets)
+            await sync_http_clients(value.quality_proxy_url)
+            return await read_settings()
+
+    @app.put("/api/settings")
+    async def update_settings(request: Request):
+        return await _save_settings(request, partial=False)
+
+    @app.patch("/api/settings")
+    async def patch_settings(request: Request):
+        return await _save_settings(request, partial=True)
 
 
 

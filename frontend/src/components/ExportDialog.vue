@@ -60,13 +60,13 @@ async function submit() {
       </template>
       <label v-if="isText" class="field">自定义注释<textarea v-model="form.suffix" rows="2" maxlength="500" spellcheck="false" placeholder="例如 $country · $ip_type_label · $latency_ms ms" /></label>
       <label v-if="form.format === 'template'" class="field">每个节点的模板<textarea v-model="form.template" rows="3" required maxlength="1000" spellcheck="false" /><small class="muted">$address 保留 TURN / STUN 协议前缀。也可使用 $ip、$port、$protocol。</small></label>
-      <div v-if="isText || form.format === 'template'" class="toolbar">
-        <button v-for="[label, field] in suffixFields" :key="field" class="button quiet" type="button" @click="addField(field)">{{ label }}</button>
+      <div v-if="isText || form.format === 'template'" class="toolbar suffix-chips">
+        <button v-for="[label, field] in suffixFields" :key="field" class="button quiet suffix-chip" type="button" @click="addField(field)">{{ label }}</button>
       </div>
       <label class="check"><input v-model="form.sensitive" type="checkbox" /> 包含认证信息</label>
       <label v-if="form.sensitive" class="check warning"><input v-model="form.confirm" type="checkbox" required /> 我确认内容可能包含明文密码、用户名或令牌。</label>
       <p v-if="error" class="error-text" role="alert">{{ error }}</p>
-      <div class="dialog-actions"><button type="submit" class="button primary" :disabled="busy">{{ action === 'copy' ? '复制到剪贴板' : '下载文件' }}</button></div>
+      <div class="dialog-actions"><button type="button" class="button" @click="emit('close')">取消</button><button type="submit" class="button primary" :disabled="busy">{{ action === 'copy' ? '复制到剪贴板' : '下载文件' }}</button></div>
     </form>
   </Modal>
 </template>

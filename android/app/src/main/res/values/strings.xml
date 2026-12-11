@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">NodeMaster</string>
+    <string name="notif_channel_name">NodeMaster 本地服务</string>
+    <string name="notif_channel_desc">保持 NodeMaster 本地测速后端运行，可随时一键停止</string>
+    <string name="notif_title">NodeMaster 正在运行</string>
+    <string name="notif_starting">正在启动本地服务…</string>
+    <string name="notif_running">本地服务已就绪（127.0.0.1:%1$d）</string>
+    <string name="notif_action_stop">停止服务</string>
+    <string name="vpn_banner_text">检测到已开启 VPN：建议在代理软件中将 NodeMaster 设为分应用绕过/直连以保证测速准确；如需拉取境外订阅或查询 IP 质量，可在 NodeMaster 设置中填写本地代理地址（如 http://127.0.0.1:7890）。</string>
+    <string name="vpn_banner_dismiss">关闭</string>
+    <string name="loading_starting">正在启动 NodeMaster 本地后端…</string>
+    <string name="btn_retry">重新启动</string>
+    <string name="btn_export_log">导出排错日志</string>
+    <string name="toast_copied">已复制到剪贴板</string>
+    <string name="toast_copy_failed">复制失败，请重试</string>
+    <string name="toast_saved">文件已保存</string>
+    <string name="toast_save_failed">文件保存失败：%1$s</string>
+    <string name="toast_log_empty">当前暂无可导出的排错日志</string>
+    <string name="toast_back_hint">再按一次退到后台（服务保持运行，可在通知栏停止）</string>
+    <string name="toast_service_stopped">NodeMaster 服务已停止</string>
+    <string name="toast_no_browser">未找到可用的浏览器应用</string>
+    <string name="dialog_confirm_title">确认操作</string>
+    <string name="dialog_confirm_ok">确定</string>
+    <string name="dialog_confirm_cancel">取消</string>
+</resources>

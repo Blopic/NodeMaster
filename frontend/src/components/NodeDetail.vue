@@ -113,7 +113,12 @@ onMounted(() => void load())
     <p v-if="error" class="error-text" role="alert">{{ error }}</p>
     <p v-if="loading" class="empty-state" role="status">正在读取节点详情…</p>
     <div v-if="node" class="stack detail-stack">
-      <div class="toolbar"><span class="state-chip" :data-state="node.status">{{ stateLabel(node.status) }}</span><span>{{ protocolLabel(node.protocol) }} / {{ node.transport.toUpperCase() }}</span><code>{{ endpoint(node.host, node.port) }}</code><RelayCapabilities v-if="node.protocol === 'turn' || node.protocol === 'turns'" :capabilities="node.relay_capabilities" /></div>
+      <div class="toolbar">
+        <span class="state-chip" :data-state="node.status">{{ stateLabel(node.status) }}</span>
+        <span>{{ protocolLabel(node.protocol) }} / {{ node.transport.toUpperCase() }}</span>
+        <code>{{ endpoint(node.host, node.port) }}</code>
+        <RelayCapabilities v-if="node.protocol === 'turn' || node.protocol === 'turns'" :capabilities="node.relay_capabilities" />
+      </div>
       <div class="segmented" aria-label="详情类别">
         <button type="button" :aria-pressed="tab === 'result'" @click="tab = 'result'">检测结果</button>
         <button type="button" :aria-pressed="tab === 'history'" @click="tab = 'history'">历史</button>
@@ -122,7 +127,7 @@ onMounted(() => void load())
       <section v-if="tab === 'result'" class="stack">
         <p v-if="!latest" class="muted">暂无测速结果。可在节点列表点击「测速」。</p>
         <template v-else>
-          <p>{{ dateLabel(latest.tested) }} · {{ detectionLevelLabel(latest.level, latest.data.target?.relay_mode) }}</p>
+          <p class="tabular">{{ dateLabel(latest.tested) }} · {{ detectionLevelLabel(latest.level, latest.data.target?.relay_mode) }}</p>
           <dl class="details-grid">
             <div><dt>延迟</dt><dd>{{ metric(latest.latency, ' ms') }}</dd></div>
             <div v-if="node.protocol === 'cdn'"><dt>下载速度</dt><dd>{{ metric(latest.speed, ' Mbps') }}</dd></div>
@@ -146,18 +151,47 @@ onMounted(() => void load())
         <form class="toolbar history-toolbar" @submit.prevent="load(true)">
           <label class="field">起始日期<input v-model="range.start" type="date" :max="range.end || undefined" /></label>
           <label class="field">结束日期<input v-model="range.end" type="date" :min="range.start || undefined" /></label>
-          <button class="button">查询</button>
+          <button class="button primary history-submit">查询</button>
         </form>
         <label v-if="scopes.length > 1" class="field scope-field">检测条件<select v-model="activeScope"><option v-for="(scope, index) in scopes" :key="scope" :value="scope">条件 {{ index + 1 }} · {{ detectionLevelLabel(history.find(row => row.scope === scope)?.level ?? null, history.find(row => row.scope === scope)?.data.target?.relay_mode) }}</option></select></label>
-        <div v-if="chart.points.length" class="chart"><span class="muted">{{ metric(chart.max, ' ms') }}</span>
+        <div v-if="chart.points.length" class="chart"><span class="muted tabular">{{ metric(chart.max, ' ms') }}</span>
           <svg viewBox="0 0 600 110" role="img" aria-label="同条件下历史延迟折线图"><path d="M16 98H584 M16 58H584 M16 18H584" class="chart-grid"/><polyline :points="chart.line" class="chart-line"/><circle v-for="point in chart.points" :key="point.id" :cx="point.x" :cy="point.y" r="3.5" class="chart-point" /></svg>
         </div>
-        <div v-if="sameScope.length" class="table-wrap"><table class="data-table"><thead><tr><th>检测时间</th><th>等级</th><th>状态</th><th>延迟</th><th>成功率</th><th>评分</th></tr></thead>
-          <tbody><tr v-for="item in sameScope" :key="item.id"><td><button class="text-button" type="button" @click="selectedResult = item.id">{{ dateLabel(item.tested) }}</button></td>
-            <td>{{ detectionLevelLabel(item.level, item.data.target?.relay_mode) }}</td><td>{{ stateLabel(item.status) }}<small v-if="item.task_state !== 'completed'" class="muted block">任务{{ stateLabel(item.task_state) }} · 仅供查看</small></td><td>{{ metric(item.latency, ' ms') }}</td><td>{{ metric(item.success_rate, '%') }}</td><td>{{ metric(item.score) }}</td></tr></tbody></table></div>
+        <template v-if="sameScope.length">
+          <div class="table-wrap desktop-only">
+            <table class="data-table">
+              <thead><tr><th>检测时间</th><th>等级</th><th>状态</th><th>延迟</th><th>成功率</th><th>评分</th></tr></thead>
+              <tbody>
+                <tr v-for="item in sameScope" :key="item.id">
+                  <td><button class="text-button" type="button" @click="selectedResult = item.id">{{ dateLabel(item.tested) }}</button></td>
+                  <td>{{ detectionLevelLabel(item.level, item.data.target?.relay_mode) }}</td>
+                  <td>{{ stateLabel(item.status) }}<small v-if="item.task_state !== 'completed'" class="muted block">任务{{ stateLabel(item.task_state) }} · 仅供查看</small></td>
+                  <td>{{ metric(item.latency, ' ms') }}</td>
+                  <td>{{ metric(item.success_rate, '%') }}</td>
+                  <td>{{ metric(item.score) }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="mobile-card-list mobile-only">
+            <article v-for="item in sameScope" :key="item.id" class="mobile-card clickable" :class="{ selected: result?.id === item.id }" @click="selectedResult = item.id">
+              <div class="mobile-card-head">
+                <span class="mobile-card-title tabular">{{ dateLabel(item.tested) }}</span>
+                <span class="state-chip" :data-state="item.status">{{ stateLabel(item.status) }}</span>
+              </div>
+              <div class="mobile-card-meta">
+                <span>{{ detectionLevelLabel(item.level, item.data.target?.relay_mode) }}</span>
+                <span class="metric-pill">{{ metric(item.latency, ' ms') }}</span>
+                <span>成功率 {{ metric(item.success_rate, '%') }}</span>
+                <span>评分 {{ metric(item.score) }}</span>
+                <span v-if="item.task_state !== 'completed'">任务{{ stateLabel(item.task_state) }}</span>
+              </div>
+            </article>
+          </div>
+        </template>
         <p v-else class="empty-state">所选日期没有检测记录。</p>
         <details v-if="result"><summary>分阶段结果 · {{ dateLabel(result.tested) }}</summary>
-          <p class="muted">平均延迟 {{ metric(result.data.average_ms as number | null, ' ms') }} · 波动 {{ metric(result.jitter, ' ms') }} · 超时 {{ result.data.timeouts ?? 0 }} 次</p>
+          <p class="muted tabular">平均延迟 {{ metric(result.data.average_ms as number | null, ' ms') }} · 波动 {{ metric(result.jitter, ' ms') }} · 超时 {{ result.data.timeouts ?? 0 }} 次</p>
           <div v-for="(sample, index) in samples" :key="index" class="sample"><strong>第 {{ index + 1 }} 次 · {{ sample.success ? '通过' : '未通过' }}</strong>
             <dl class="details-grid"><template v-for="(value, key) in sample" :key="key"><div v-if="labels[key]"><dt>{{ labels[key] }}</dt><dd>{{ valueLabel(value) }}</dd></div></template></dl>
             <ol v-if="Array.isArray(sample.tcp_steps)" class="plain-list"><li v-for="(step, stepIndex) in sample.tcp_steps" :key="stepIndex">{{ tcpStepLabel(step) }}</li></ol>
@@ -177,7 +211,7 @@ onMounted(() => void load())
         <p v-if="node.ip_type === 'unknown'" class="muted">{{ node.quality ? '已有记录，但查询来源未提供可确认的网络用途。可在设置中配置支持用途查询的服务后重新查询。' : '这个地址还没有 IP 质量查询结果。' }}</p>
         <template v-if="node.quality">
           <ul class="plain-list"><li v-for="(item, provider) in node.quality.providers" :key="provider">{{ qualityProviderLabel(provider) }} · {{ diagnosticLabel(item.status) }} · {{ dateLabel(item.checked) }}<span v-if="item.observed && item.observed !== item.checked"> · 最近可用数据 {{ dateLabel(item.observed) }}</span></li></ul>
-          <div v-if="Object.keys(node.quality.facts).length" class="table-wrap"><table class="data-table"><thead><tr><th>指标</th><th v-for="(_, provider) in node.quality.providers" :key="provider">{{ qualityProviderLabel(provider) }}</th></tr></thead>
+          <div v-if="Object.keys(node.quality.facts).length" class="table-wrap"><table class="data-table sticky-col-table"><thead><tr><th>指标</th><th v-for="(_, provider) in node.quality.providers" :key="provider">{{ qualityProviderLabel(provider) }}</th></tr></thead>
             <tbody><template v-for="(values, key) in node.quality.facts" :key="key"><tr v-if="key !== 'ip'"><th scope="row">{{ labels[key] ?? key }}<small v-if="node.quality.differences[key]" class="muted block">结果有差异</small></th><td v-for="(_, provider) in node.quality.providers" :key="provider">{{ valueLabel(values[provider]) }}</td></tr></template></tbody></table></div>
           <details v-if="node.quality_history.length"><summary>查询历史</summary><ul class="plain-list">
             <li v-for="check in node.quality_history" :key="check.id">{{ qualityProviderLabel(check.provider) }} · {{ dateLabel(check.checked) }} · {{ diagnosticLabel(check.status) }}</li>

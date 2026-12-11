@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue'
-import { Save, Shield, Route } from 'lucide-vue-next'
-import { dateLabel, diagnosticLabel, errorMessage, formatBytes, metric, recommendationLabels, relayModes, request, send, type MaintenanceStatus, type RecommendationWeights, type RelayMode } from '../api'
+import { RotateCcw, Route, Save, Shield } from 'lucide-vue-next'
+import { dateLabel, diagnosticLabel, errorMessage, exportAppLogs, formatBytes, metric, recommendationLabels, relayModes, request, send, type MaintenanceStatus, type RecommendationWeights, type RelayMode } from '../api'
 
 type Section = 'cdn' | 'execution' | 'ranking' | 'quality'
 type Numeric = { key: string; label: string; min: number; max: number; step?: number }
@@ -136,6 +136,16 @@ function receive(value: SettingsResponse) {
   savedTarget.value = JSON.stringify(targetSettings(settings.value))
   targetMessage.value = ''
 }
+function revertChanges() {
+  if (!savedSettings.value) return
+  settings.value = JSON.parse(savedSettings.value) as Settings
+  for (const key of Object.keys(providers) as Provider[]) {
+    secret[key] = ''
+    clearSecret[key] = false
+  }
+  error.value = ''
+  notice.value = ''
+}
 function syncCloudflareDownloadPath() {
   const current = settings.value
   if (!current || current.cdn_domain.toLowerCase() !== 'speed.cloudflare.com') return
@@ -172,6 +182,13 @@ async function runCleanup() {
     notice.value = `清理完成：质量记录 ${res.quality_deleted} 条、历史结果 ${res.results_deleted} 条、任务事件 ${res.events_deleted} 条、旧备份 ${res.backups_deleted} 份（释放 ${formatBytes(res.backups_freed_bytes)}）。说明：此操作仅清理超期历史，不会删除已移出节点。`
   } catch (e) { error.value = errorMessage(e) }
   finally { cleanupBusy.value = false }
+}
+async function exportLogs() {
+  error.value = ''; notice.value = ''
+  try {
+    await exportAppLogs()
+    notice.value = '已触发排错日志导出。'
+  } catch (e) { error.value = errorMessage(e) }
 }
 async function restoreDeletedNodes() {
   if (cleanupBusy.value) return
@@ -284,10 +301,24 @@ onMounted(load)
 
 <template>
   <section class="panel settings-panel">
-    <header class="panel-heading"><div><h2>应用设置</h2><p class="muted">设置保存在本机，修改后请保存。</p><p v-if="hasUnsavedChanges" class="settings-dirty" role="status">有未保存更改</p></div><button v-if="settings" type="submit" form="settings-form" class="button primary" :disabled="busy"><Save :size="16" aria-hidden="true" /> 保存设置</button></header>
+    <header class="panel-heading">
+      <div>
+        <h2>应用设置</h2>
+        <p class="muted">设置保存在本机，修改后请保存。</p>
+        <p v-if="hasUnsavedChanges" class="settings-dirty" role="status">有未保存更改</p>
+      </div>
+      <div v-if="settings" class="toolbar desktop-only">
+        <button v-if="hasUnsavedChanges" type="button" class="button" :disabled="busy" @click="revertChanges"><RotateCcw :size="15" aria-hidden="true" /> 撤销</button>
+        <button type="submit" form="settings-form" class="button primary" :disabled="busy"><Save :size="16" aria-hidden="true" /> 保存设置</button>
+      </div>
+    </header>
     <p v-if="error" class="error-text" role="alert">{{ error }} <button v-if="!settings" type="button" class="button" @click="load">重试</button></p>
     <p v-if="notice" class="notice" role="status">{{ notice }}</p>
-    <div v-if="settings" class="segmented settings-tabs" aria-label="设置类别"><button v-for="item in sections" :key="item.id" type="button" :aria-pressed="tab === item.id" @click="tab = item.id">{{ item.title }}</button></div>
+    <div v-if="settings" class="settings-tabs-wrap">
+      <div class="segmented settings-tabs" aria-label="设置类别">
+        <button v-for="item in sections" :key="item.id" type="button" :aria-pressed="tab === item.id" @click="tab = item.id">{{ item.title }}</button>
+      </div>
+    </div>
     <form v-if="settings" id="settings-form" class="stack" @submit.prevent="save">
       <template v-if="tab === 'cdn'">
         <div class="settings-block"><h3>CDN 优选测速</h3><p class="muted">连接实际候选 IP，并使用这里配置的域名与请求路径。默认端口用于新导入、未显式指定端口的 CDN 地址。</p>
@@ -352,7 +383,10 @@ onMounted(load)
               <button type="button" class="button danger" :disabled="cleanupBusy || busy" @click="purgeDeletedNodes">彻底清除已移出</button>
             </div>
           </div>
-          <button type="button" class="button" :disabled="cleanupBusy || busy" @click="runCleanup">{{ cleanupBusy ? '清理中…' : '立即清理旧数据' }}</button>
+          <div class="toolbar">
+            <button type="button" class="button" :disabled="cleanupBusy || busy" @click="runCleanup">{{ cleanupBusy ? '清理中…' : '立即清理旧数据' }}</button>
+            <button type="button" class="button" :disabled="busy" @click="exportLogs">导出排错日志</button>
+          </div>
         </div>
         <p class="muted">查询和导入节点时不会测速。可在节点管理中给单个节点测速，或批量测速。</p>
       </template>
@@ -360,13 +394,15 @@ onMounted(load)
         <div class="settings-block"><h3>综合候选推荐权重</h3><p class="muted">各项以 0–100 分计，权重为 0 时关闭该项。缺失数据只分摊到有实测结果的项目。</p>
           <div class="form-grid"><label v-for="(label, key) in recommendationLabels" :key="key" class="field">{{ label }}权重<input v-model.number="settings.recommendation_weights[key]" type="number" min="0" max="100" step="any" required /></label></div>
         </div>
-        <h3>基础测速评分与历史更新</h3>
-        <div class="form-grid"><label v-for="(label, key) in weights" :key="key" class="field">{{ label }}<input v-model.number="settings.weights[key]" type="number" min="0" max="100" step="any" required /></label>
-          <label v-for="field in ranking" :key="field.key" class="field">{{ field.label }}<input v-model.number="settings[field.key]" type="number" :min="field.min" :max="field.max" :step="field.step ?? 1" required /></label>
-          <label class="field">CDN 推荐列表策略<select v-model="settings.update_policy"><option value="top">按分数保留 Top N</option><option value="threshold">达到最低评分后取 Top N</option><option value="keep">优先保留未复测的旧推荐</option><option value="latest">仅保留本轮通过的 Top N</option><option value="successful">保留所有仍通过的节点</option><option value="archive_stale">保留 Top N，停用长期失败的节点</option></select></label>
-          <label v-if="settings.update_policy === 'threshold'" class="field">最低推荐评分<input v-model.number="settings.min_recommend_score" type="number" min="0" max="100" step="any" required /></label>
-          <label v-if="settings.update_policy === 'archive_stale'" class="field">连续失败至少（天）<input v-model.number="settings.stale_days" type="number" min="1" max="3650" required /><small class="muted">同条件本轮至少有一个节点通过才会停用，可随时手动恢复。</small></label>
-          <label class="field">来源更新方式<select v-model="settings.refresh_mode"><option value="append">只添加和更新已见记录</option><option value="replace">刷新成功后标记本次未出现的来源关联</option></select></label>
+        <div class="settings-block">
+          <h3>基础测速评分与历史更新</h3>
+          <div class="form-grid"><label v-for="(label, key) in weights" :key="key" class="field">{{ label }}<input v-model.number="settings.weights[key]" type="number" min="0" max="100" step="any" required /></label>
+            <label v-for="field in ranking" :key="field.key" class="field">{{ field.label }}<input v-model.number="settings[field.key]" type="number" :min="field.min" :max="field.max" :step="field.step ?? 1" required /></label>
+            <label class="field">CDN 推荐列表策略<select v-model="settings.update_policy"><option value="top">按分数保留 Top N</option><option value="threshold">达到最低评分后取 Top N</option><option value="keep">优先保留未复测的旧推荐</option><option value="latest">仅保留本轮通过的 Top N</option><option value="successful">保留所有仍通过的节点</option><option value="archive_stale">保留 Top N，停用长期失败的节点</option></select></label>
+            <label v-if="settings.update_policy === 'threshold'" class="field">最低推荐评分<input v-model.number="settings.min_recommend_score" type="number" min="0" max="100" step="any" required /></label>
+            <label v-if="settings.update_policy === 'archive_stale'" class="field">连续失败至少（天）<input v-model.number="settings.stale_days" type="number" min="1" max="3650" required /><small class="muted">同条件本轮至少有一个节点通过才会停用，可随时手动恢复。</small></label>
+            <label class="field">来源更新方式<select v-model="settings.refresh_mode"><option value="append">只添加和更新已见记录</option><option value="replace">刷新成功后标记本次未出现的来源关联</option></select></label>
+          </div>
         </div>
       </template>
       <template v-else>
@@ -402,5 +438,13 @@ onMounted(load)
       </template>
     </form>
     <p v-else-if="!error" class="empty-state" role="status">正在读取设置…</p>
+
+    <div v-if="settings && hasUnsavedChanges" class="sticky-bottom-bar settings-save-bar mobile-only" role="region" aria-label="未保存设置操作">
+      <span class="settings-dirty-inline">有未保存更改</span>
+      <div class="toolbar sticky-bar-actions">
+        <button type="button" class="button compact-btn" :disabled="busy" @click="revertChanges"><RotateCcw :size="15" aria-hidden="true" /> 撤销</button>
+        <button type="submit" form="settings-form" class="button primary compact-btn" :disabled="busy"><Save :size="15" aria-hidden="true" /> 保存</button>
+      </div>
+    </div>
   </section>
 </template>

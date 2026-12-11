@@ -28,6 +28,7 @@ ENV_FAILURE_ERRORS = frozenset({
     "udp_proxy_required", "proxy_connect_failed", "proxy_connect_rejected", "proxy_config_invalid",
     "relay_peer_dns_failed", "echo_unconfigured", "echo_family_mismatch",
     "relay_peer_unresolved", "relay_peer_non_public", "invalid_config",
+    "tcp_port_closed",
 })
 HARD_FAILURE_ERRORS = frozenset({
     "authentication", "tls_certificate", "tcp_relay_unsupported",
@@ -175,9 +176,8 @@ def filter_region_rows(rows: list[dict[str, Any]], filters: dict[str, Any]) -> l
         return selected
     by_region: dict[str, list[dict[str, Any]]] = {}
     for row in selected:
-        if row.get("protocol") == "cdn":
-            by_region.setdefault(_region_key(row), []).append(row)
-    kept = {id(row) for row in selected if row.get("protocol") != "cdn"}
+        by_region.setdefault(_region_key(row), []).append(row)
+    kept: set[int] = set()
     for rows_in_region in by_region.values():
         ranked = sorted(rows_in_region, key=lambda row: (
             -(row["score"] if row.get("score") is not None else -1),
@@ -493,38 +493,66 @@ class Store:
         failed_quality_cutoff = (now_utc - timedelta(days=min(history_days, 7))).isoformat()
         history_cutoff = (now_utc - timedelta(days=history_days)).isoformat()
         with self.connect(write=True) as db:
+            cfg = self._settings(db)
             extra_q = db.execute(
                 "DELETE FROM quality_checks WHERE status!='passed' AND data='{}' AND raw='{}' AND checked < ?",
                 (failed_quality_cutoff,),
             ).rowcount
             quality_deleted += extra_q
-            results_deleted = db.execute(
-                """DELETE FROM results
-                   WHERE tested < ?
-                     AND id NOT IN (SELECT latest_id FROM nodes WHERE latest_id IS NOT NULL)
-                     AND id NOT IN (SELECT result_id FROM recommendations)
-                     AND (
-                         node_id IN (SELECT id FROM nodes WHERE deleted IS NOT NULL)
-                         OR task_id IN (SELECT id FROM tasks WHERE state != 'completed')
-                     )""",
-                (history_cutoff,),
-            ).rowcount
+            if cfg.update_policy == "archive_stale" and cfg.stale_days >= history_days:
+                stale_guard_cutoff = (now_utc - timedelta(days=cfg.stale_days + 1)).isoformat()
+                results_deleted = db.execute(
+                    """DELETE FROM results
+                       WHERE tested < ?
+                         AND id NOT IN (SELECT latest_id FROM nodes WHERE latest_id IS NOT NULL)
+                         AND id NOT IN (SELECT result_id FROM recommendations)""",
+                    (stale_guard_cutoff,),
+                ).rowcount
+            else:
+                results_deleted = db.execute(
+                    """DELETE FROM results
+                       WHERE tested < ?
+                         AND id NOT IN (SELECT latest_id FROM nodes WHERE latest_id IS NOT NULL)
+                         AND id NOT IN (SELECT result_id FROM recommendations)""",
+                    (history_cutoff,),
+                ).rowcount
             events_deleted = db.execute(
                 "DELETE FROM task_events WHERE time < ?",
+                (history_cutoff,),
+            ).rowcount
+            tasks_deleted = db.execute(
+                """DELETE FROM tasks
+                   WHERE state NOT IN ('queued', 'running')
+                     AND COALESCE(finished, created) < ?
+                     AND id NOT IN (SELECT DISTINCT task_id FROM results)
+                     AND id NOT IN (SELECT DISTINCT task_id FROM task_events)""",
+                (history_cutoff,),
+            ).rowcount
+            audit_deleted = db.execute(
+                "DELETE FROM audit WHERE time < ?",
                 (history_cutoff,),
             ).rowcount
             self.audit(db, "clean_history", {
                 "quality_deleted": quality_deleted,
                 "results_deleted": results_deleted,
                 "events_deleted": events_deleted,
+                "tasks_deleted": tasks_deleted,
+                "audit_deleted": audit_deleted,
                 "history_days": history_days,
                 "backup_keep": backup_keep,
             })
+        try:
+            with self.connect() as db:
+                db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.Error:
+            pass
         backups_deleted, backups_freed = self.prune_backups(backup_keep)
         return {
             "quality_deleted": quality_deleted,
             "results_deleted": results_deleted,
             "events_deleted": events_deleted,
+            "tasks_deleted": tasks_deleted,
+            "audit_deleted": audit_deleted,
             "backups_deleted": backups_deleted,
             "backups_freed_bytes": backups_freed,
             "status": self.maintenance_status(),
@@ -890,6 +918,15 @@ class Store:
                        WHERE id IN (SELECT value FROM json_each(?))""",
                     (del_json,),
                 ).rowcount
+                present_clauses = ["node_id IN (SELECT value FROM json_each(?))"]
+                present_params: list[Any] = [del_json]
+                if source_id is not None:
+                    present_clauses.append("source_id=?")
+                    present_params.append(source_id)
+                db.execute(
+                    f"UPDATE node_sources SET present=1 WHERE {' AND '.join(present_clauses)}",
+                    present_params,
+                )
             reactivated = 0
             if include_quarantined:
                 reactivated = db.execute(
@@ -1084,10 +1121,16 @@ class Store:
 
     def add_sources(self, sources: list[tuple[str, str, str, str, int, bool]]) -> list[int]:
         with self.connect(write=True) as db:
-            return [db.execute("INSERT INTO sources(name,kind,format,input,max_candidates,enabled,remote) VALUES(?,?,?,?,?,?,?)",
-                               (name, kind, fmt, self.encrypt(content), cap, enabled,
-                                kind != "official" and content.startswith(("https://", "http://")) and "\n" not in content)).lastrowid
-                    for name, kind, fmt, content, cap, enabled in sources]
+            rows = []
+            for name, kind, fmt, content, cap, enabled in sources:
+                stripped = content.strip()
+                is_remote = kind != "official" and stripped.startswith(("https://", "http://")) and "\n" not in stripped
+                stored_content = stripped if is_remote else content
+                rows.append(db.execute(
+                    "INSERT INTO sources(name,kind,format,input,max_candidates,enabled,remote) VALUES(?,?,?,?,?,?,?)",
+                    (name, kind, fmt, self.encrypt(stored_content), cap, enabled, is_remote),
+                ).lastrowid)
+            return rows
 
     def list_sources(self) -> list[dict[str, Any]]:
         with self.connect() as db:

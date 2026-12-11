@@ -1,0 +1,14 @@
+# Android (Chaquopy 17.2.0 / Python 3.13 / arm64-v8a) dependency pins.
+# Desktop Windows builds continue using the untouched root requirements.txt.
+fastapi>=0.114,<0.115
+uvicorn>=0.34,<1
+pydantic>=1.10.17,<2
+httpx[socks]>=0.28.1,<0.29
+h11>=0.16,<0.17
+PyYAML>=6.0.2,<7
+cryptography==42.0.8
+aioice==0.13.0
+APScheduler>=3.11,<4
+python-dotenv>=1.0,<2
+maxminddb>=2.6,<3
+tzdata

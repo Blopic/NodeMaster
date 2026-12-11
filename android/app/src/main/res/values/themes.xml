@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.NodeMaster" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/nm_accent</item>
+        <item name="colorPrimaryDark">@color/nm_accent_deep</item>
+        <item name="colorAccent">@color/nm_accent</item>
+        <item name="android:windowBackground">@color/nm_ground</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
+</resources>
