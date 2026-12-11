@@ -7,6 +7,7 @@ name = "nodemaster-local"
 version = "0.3.4"
 description = "A local network node manager and diagnostics application"
 readme = "README.md"
+license = { text = "MIT" }
 requires-python = ">=3.11"
 dynamic = ["dependencies"]
 

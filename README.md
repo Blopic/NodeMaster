@@ -45,3 +45,12 @@ NodeMaster 是运行在 Windows 本机的网络节点管理和检测工具。CDN
 协议测试使用本机服务，第三方 API 测试使用模拟响应。技术选型、数据结构和接口见 [架构文档](docs/architecture.md)。安装或检测失败时，参阅 [故障排查](docs/troubleshooting.md)。
 
 发布变更见 [更新日志](CHANGELOG.md)。
+
+## Android 移植版
+
+- Android 版 APK 可直接在 GitHub Releases 中下载安装，对应移植源码位于本仓库 `android` 分支。
+
+## 开源协议与数据归属
+
+- 本项目基于 [MIT License](LICENSE) 开源。
+- 可选下载的离线 IP 归属地数据库来自 [DB-IP Lite](https://db-ip.com)（CC BY 4.0）。
