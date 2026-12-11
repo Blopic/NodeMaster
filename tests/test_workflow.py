@@ -534,7 +534,6 @@ def test_import_and_search_do_not_probe_and_explicit_fast_batch_covers_all_match
         assert wait_for_task(client, batch.raise_for_status().json()["task_id"])["succeeded"] == 3
         expected_hosts = [f"test-{name}.example.com" for name in ("one", "three", "two")]
         assert sorted(checked) == sorted(
-            [(host, 1, 0, 1) for host in expected_hosts] +
             [(host, 1, 0, 65_536) for host in expected_hosts]
         )
 

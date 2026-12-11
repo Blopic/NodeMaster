@@ -2,7 +2,9 @@
 setlocal
 cd /d "%~dp0"
 if not "%NO_PROXY%"=="*" set "NO_PROXY=127.0.0.1,localhost,127.0.0.0/8,::1,%NO_PROXY%"
-if exist .venv\Scripts\python.exe goto :install
+set "NEED_INSTALL=0"
+if exist .venv\Scripts\python.exe goto :check_deps
+set "NEED_INSTALL=1"
 for %%P in ("py -3.11" "py -3" "python") do (
   call %%~P -c "import sys; sys.exit(sys.version_info < (3, 11))" >nul 2>&1
   if not errorlevel 1 (
@@ -18,11 +20,18 @@ exit /b 1
 call %NODEMASTER_PYTHON% -m venv .venv
 if errorlevel 1 exit /b %errorlevel%
 
-:install
-.venv\Scripts\python.exe -c "import pip" >nul 2>nul
-if errorlevel 1 .venv\Scripts\python.exe -m ensurepip --upgrade
-.venv\Scripts\python.exe -m pip install --disable-pip-version-check -r requirements.txt
-if errorlevel 1 exit /b 1
+:check_deps
+if "%NEED_INSTALL%"=="0" (
+  .venv\Scripts\python.exe -c "import hashlib, pathlib, sys; h = hashlib.sha256(pathlib.Path('requirements.txt').read_bytes()).hexdigest(); s = pathlib.Path('.venv/.requirements.stamp'); sys.exit(0 if s.is_file() and s.read_text(encoding='ascii').strip() == h else 1)" >nul 2>&1
+  if errorlevel 1 set "NEED_INSTALL=1"
+)
+if "%NEED_INSTALL%"=="1" (
+  .venv\Scripts\python.exe -c "import pip" >nul 2>nul
+  if errorlevel 1 .venv\Scripts\python.exe -m ensurepip --upgrade
+  .venv\Scripts\python.exe -m pip install --disable-pip-version-check -r requirements.txt
+  if errorlevel 1 exit /b 1
+  .venv\Scripts\python.exe -c "import hashlib, pathlib; pathlib.Path('.venv/.requirements.stamp').write_text(hashlib.sha256(pathlib.Path('requirements.txt').read_bytes()).hexdigest(), encoding='ascii')"
+)
 if not exist nodemaster\static\index.html (
   where npm.cmd >nul 2>nul
   if errorlevel 1 (

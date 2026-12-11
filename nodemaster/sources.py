@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import ipaddress
 import json
+import re
 import socket
 import ssl
 from math import gcd
@@ -109,6 +110,20 @@ def normalize_url(url: str, *, https_only: bool = False) -> str:
             parts = [part for part in parsed.path.strip("/").split("/") if part]
             if len(parts) >= 4:
                 return urlunsplit(("https", "raw.githubusercontent.com", "/" + "/".join(parts), parsed.query, ""))
+        if parsed.hostname == "gist.github.com" and parsed.scheme == "https" and not parsed.username and parsed.port is None:
+            parts = [part for part in parsed.path.strip("/").split("/") if part]
+            if len(parts) == 1:
+                if re.fullmatch(r"[0-9a-fA-F]{20,32}", parts[0]):
+                    return urlunsplit(("https", "gist.githubusercontent.com", f"/raw/{parts[0]}", parsed.query, ""))
+                raise NodeInputError("这是 GitHub Gist 用户主页，请填写具体 Gist 文件链接")
+            if len(parts) >= 2:
+                if len(parts) >= 3 and parts[2] == "raw":
+                    path = "/" + "/".join(parts)
+                elif len(parts) == 3 and re.fullmatch(r"[0-9a-fA-F]{7,40}", parts[2]):
+                    path = "/" + "/".join([parts[0], parts[1], "raw", parts[2]])
+                else:
+                    path = "/" + "/".join(parts[:2]) + "/raw"
+                return urlunsplit(("https", "gist.githubusercontent.com", path, parsed.query, ""))
         return url
     except NodeInputError:
         raise

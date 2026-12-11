@@ -20,6 +20,7 @@ def fast_settings(settings: Settings) -> Settings:
         "attempts": 1,
         "retries": 0,
         "download_bytes": min(settings.download_bytes, 65_536),
+        "two_stage_speedtest": False,
     })
 
 
@@ -65,6 +66,7 @@ class TaskManager:
         self.tasks: dict[int, asyncio.Task[None]] = {}
         self.active: set[int] = set()
         self.cancel_events: dict[int, asyncio.Event] = {}
+        self._committed_terminal: set[int] = set()
         self.in_flight: set[str] = set()
         self.lifecycle_lock = asyncio.Lock()
         self._progress_lock = asyncio.Lock()
@@ -107,11 +109,16 @@ class TaskManager:
                 raise RuntimeError("任务队列已关闭")
             identity = kind + ":" + canonical_json(options)
             if identity in self.in_flight:
-                existing = next(ident for ident in self.in_flight_by_id if self.in_flight_by_id[ident] == identity)
-                row = await self.store.run_async(self.store.task, existing)
-                if row and row["state"] in {"queued", "running"}:
-                    return existing
-                self.finish_tracking(existing)
+                existing = next((ident for ident, val in self.in_flight_by_id.items() if val == identity), None)
+                if existing is not None:
+                    event = self.cancel_events.get(existing)
+                    if event is not None and not event.is_set():
+                        row = await self.store.run_async(self.store.task, existing)
+                        if row and row["state"] in {"queued", "running"}:
+                            return existing
+                    self._detach_identity(existing)
+                else:
+                    self.in_flight.discard(identity)
             ident = await self.store.run_async(self.store.create_task, kind, options)
             self.in_flight.add(identity)
             self.in_flight_by_id[ident] = identity
@@ -137,43 +144,54 @@ class TaskManager:
             try:
                 if ident is None:
                     return
-                event = self.cancel_events.get(ident)
-                if event is not None and not event.is_set():
-                    self.active.add(ident)
-                    task = asyncio.create_task(self.execute(ident, event))
-                    self.tasks[ident] = task
+                task: asyncio.Task[None] | None = None
+                async with self.lifecycle_lock:
+                    event = self.cancel_events.get(ident)
+                    if event is not None and not event.is_set():
+                        self.active.add(ident)
+                        task = asyncio.create_task(self.execute(ident, event))
+                        self.tasks[ident] = task
+                if task is not None:
                     try:
                         await task
                     except asyncio.CancelledError:
-                        await self.store.run_async(self.store.finish_task, ident, "cancelled", {"reason": "cancelled"})
+                        if ident not in self._committed_terminal:
+                            await self.store.run_async(self.store.finish_task, ident, "cancelled", {"reason": "cancelled"})
             finally:
                 if ident is not None:
-                    self.finish_tracking(ident)
-                if ident is not None:
-                    self.active.discard(ident)
+                    async with self.lifecycle_lock:
+                        self.finish_tracking(ident)
+                        self.active.discard(ident)
+                        self._committed_terminal.discard(ident)
                 queue.task_done()
 
-    def finish_tracking(self, ident: int) -> None:
+    def _detach_identity(self, ident: int) -> None:
         identity = self.in_flight_by_id.pop(ident, None)
-        if identity:
+        if identity and identity not in self.in_flight_by_id.values():
             self.in_flight.discard(identity)
+
+    def finish_tracking(self, ident: int) -> None:
+        self._detach_identity(ident)
         self.cancel_events.pop(ident, None)
         self.tasks.pop(ident, None)
 
     async def cancel(self, ident: int) -> bool:
-        task = await self.store.run_async(self.store.task, ident)
-        event = self.cancel_events.get(ident)
-        if not task or not event or task["state"] not in {"queued", "running"}:
-            return False
-        event.set()
-        if ident in self.active:
-            running = self.tasks.get(ident)
-            if running:
-                running.cancel()
-        else:
-            await self.store.run_async(self.store.task_update, ident, state="cancelled", finished=now())
-            await self.store.run_async(self.store.task_event, ident, "cancelled", {})
-        return True
+        async with self.lifecycle_lock:
+            task = await self.store.run_async(self.store.task, ident)
+            event = self.cancel_events.get(ident)
+            if not task or not event or event.is_set() or task["state"] not in {"queued", "running"}:
+                return False
+            event.set()
+            if ident in self.active:
+                self._detach_identity(ident)
+                running = self.tasks.get(ident)
+                if running:
+                    running.cancel()
+            else:
+                await self.store.run_async(self.store.task_update, ident, state="cancelled", finished=now())
+                await self.store.run_async(self.store.task_event, ident, "cancelled", {})
+                self.finish_tracking(ident)
+            return True
 
     async def execute(self, ident: int, cancel_event: asyncio.Event | None = None):
         task = await self.store.run_async(self.store.task, ident)
@@ -184,6 +202,7 @@ class TaskManager:
             return
         await self.store.run_async(self.store.task_update, ident, state="running", started=now())
         await self.store.run_async(self.store.task_event, ident, "started", {"kind": task["kind"]})
+        terminal_committed = False
         try:
             results, details, updates = [], [], []
             cooldown_skipped = 0
@@ -317,14 +336,35 @@ class TaskManager:
             if not progress["total"]:
                 report["reason"] = {"detect": "no_eligible_nodes", "quality": "no_public_addresses",
                                     "watch": "no_remote_sources", "refresh": "no_sources"}.get(kind, "no_eligible_nodes")
-            await self.store.run_async(self.store.finish_task, ident, state, report, updates, progress=dict(progress))
+            async with self.lifecycle_lock:
+                if cancel.is_set():
+                    raise asyncio.CancelledError
+                await self.store.run_async(self.store.finish_task, ident, state, report, updates, progress=dict(progress))
+                terminal_committed = True
+                self._committed_terminal.add(ident)
+                self.finish_tracking(ident)
+                self.active.discard(ident)
             await self.store.run_async(self.store.task_event, ident, "finished", {"state": state, "count": progress["done"]})
         except asyncio.CancelledError:
-            await self.store.run_async(self.store.finish_task, ident, "cancelled", {"reason": "cancelled"})
-            await self.store.run_async(self.store.task_event, ident, "cancelled", {})
+            if not terminal_committed:
+                async with self.lifecycle_lock:
+                    if ident not in self._committed_terminal:
+                        await self.store.run_async(self.store.finish_task, ident, "cancelled", {"reason": "cancelled"})
+                        terminal_committed = True
+                        self._committed_terminal.add(ident)
+                        self.finish_tracking(ident)
+                        self.active.discard(ident)
+                await self.store.run_async(self.store.task_event, ident, "cancelled", {})
         except Exception as exc:
-            await self.store.run_async(self.store.finish_task, ident, "failed", {"reason": type(exc).__name__, "message": safe_error(exc)})
-            await self.store.run_async(self.store.task_event, ident, "failed", {"error": type(exc).__name__})
+            if not terminal_committed:
+                async with self.lifecycle_lock:
+                    if ident not in self._committed_terminal:
+                        await self.store.run_async(self.store.finish_task, ident, "failed", {"reason": type(exc).__name__, "message": safe_error(exc)})
+                        terminal_committed = True
+                        self._committed_terminal.add(ident)
+                        self.finish_tracking(ident)
+                        self.active.discard(ident)
+                await self.store.run_async(self.store.task_event, ident, "failed", {"error": type(exc).__name__})
 
     async def plan_step(self, ident: int, progress: dict[str, int], step: str, count: int) -> None:
         async with self._progress_lock:

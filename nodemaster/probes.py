@@ -360,15 +360,14 @@ async def check_relay_target(settings: Settings) -> dict[str, Any]:
     if result.get("status") == "echo_timeout":
         reader = writer = None
         try:
-            reader, writer = await open_probe_stream(settings.relay_host, settings.relay_port,
-                                                     force_direct=settings.cdn_direct_probe)
+            async with asyncio.timeout(settings.connect_timeout):
+                reader, writer = await open_probe_stream(settings.relay_host, settings.relay_port,
+                                                         force_direct=settings.cdn_direct_probe)
         except (OSError, TimeoutError):
             pass
         else:
             result["tcp_reachable"] = True
-            writer.close()
-            with suppress(OSError, TimeoutError):
-                await writer.wait_closed()
+            await close_stream(writer)
     return result
 
 
@@ -401,12 +400,16 @@ async def turn_sample(node: Node, settings: Settings, level: str, row: dict[str,
                       context: ssl.SSLContext | None) -> bool:
     loop = asyncio.get_running_loop()
     udp = node.transport == "udp"
+    use_tcp_relay = level == "full" and settings.relay_mode == "tcp"
     ipv = node.config.get("ip_version")
     family = {"4": socket.AF_INET, "6": socket.AF_INET6}.get(str(ipv), socket.AF_UNSPEC)
     row["stage"] = "dns"
     start = perf_counter()
     async with asyncio.timeout(settings.connect_timeout):
-        addresses = await loop.getaddrinfo(node.host, node.port, family=family, type=socket.SOCK_DGRAM if udp else socket.SOCK_STREAM)
+        addresses = await loop.getaddrinfo(
+            node.host, node.port, family=family,
+            type=socket.SOCK_STREAM if (not udp or use_tcp_relay) else socket.SOCK_DGRAM,
+        )
     choices = list(dict.fromkeys((item[0], item[4]) for item in addresses))
     family, address = choices[attempt % len(choices)]
     ip = address[0]
@@ -417,7 +420,8 @@ async def turn_sample(node: Node, settings: Settings, level: str, row: dict[str,
                resolved_addresses=real_addresses, transport=node.transport)
     if is_fake:
         row["host_dns_warning"] = "non_public_dns_answer"
-    if level == "full" and settings.relay_mode == "tcp":
+    if use_tcp_relay:
+        row["effective_transport"] = "tls" if (node.transport == "tls" or node.protocol == "turns") else "tcp"
         try:
             kwargs = {"proxy_url": settings.quality_proxy_url} if settings.quality_proxy_url else {}
             target_addresses = await resolve_tcp_target(settings.relay_tcp_host, settings.relay_tcp_port,
@@ -439,7 +443,13 @@ async def turn_sample(node: Node, settings: Settings, level: str, row: dict[str,
                 if writer is not None:
                     writer.close()
                 raise
-        return await turn_tcp_sample(node, settings, row, (ip, node.port), target_peer, connect, context)
+        try:
+            return await turn_tcp_sample(node, settings, row, (ip, node.port), target_peer, connect, context)
+        except ConnectionRefusedError:
+            if udp and row.get("stage") == "tcp_control_connect":
+                row["error"] = "tcp_port_closed"
+                return False
+            raise
     observed = ObservedUdp if udp else ObservedTcp
     protocol = observed((ip, node.port), node.config.get("username"), node.config.get("password"), 60, 30, observed=row)
     transport = None
@@ -456,7 +466,7 @@ async def turn_sample(node: Node, settings: Settings, level: str, row: dict[str,
             start = perf_counter()
             async with asyncio.timeout(settings.connect_timeout):
                 await loop.sock_connect(sock, address)
-            row.update(tcp_ms=milliseconds(start), endpoint_reachable=True)
+            row.update(tcp_ms=milliseconds(start), endpoint_reachable=(node.transport != "tls"))
             if node.transport == "tls":
                 row["stage"] = "tls"
                 sni = clean_host(node.config.get("sni") or node.config.get("servername") or node.host)
@@ -465,7 +475,7 @@ async def turn_sample(node: Node, settings: Settings, level: str, row: dict[str,
                     transport, _ = await loop.create_connection(lambda: protocol, sock=sock,
                         ssl=context or default_tls_context(), server_hostname=sni,
                         ssl_handshake_timeout=settings.connect_timeout)
-                row["tls_ms"] = milliseconds(start)
+                row.update(tls_ms=milliseconds(start), endpoint_reachable=True)
             else:
                 transport, _ = await loop.create_connection(lambda: protocol, sock=sock)
             sock = None
@@ -602,7 +612,8 @@ async def detect(node: Node, settings: Settings, level: str = "standard", *, ssl
                                                "echo_family_mismatch", "echo_timeout", "channel_rejected",
                                                "stun_peer_timeout", "relay_peer_unresolved",
                                                "relay_peer_dns_failed", "udp_proxy_required",
-                                               "proxy_config_invalid", "proxy_connect_rejected"}:
+                                               "proxy_config_invalid", "proxy_connect_rejected",
+                                               "tcp_port_closed"}:
                 break
             if retry < settings.retries:
                 await asyncio.sleep(settings.retry_delay)

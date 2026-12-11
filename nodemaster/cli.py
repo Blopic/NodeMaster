@@ -24,12 +24,77 @@ class CliError(RuntimeError):
         self.code = code
 
 
+def _pid_alive(pid: Any) -> bool:
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+
+            handle = kernel32.OpenProcess(0x1000, False, pid)
+            if not handle:
+                return ctypes.get_last_error() == 5
+            try:
+                exit_code = wintypes.DWORD()
+                return bool(kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))) and exit_code.value == 259
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _discover_runtime_url() -> str | None:
+    root = Path(__file__).resolve().parent.parent
+    directory = (root / os.environ.get("NODEMASTER_DATA_DIR", "runtime")).resolve()
+    runtime_file = directory / ".runtime.json"
+    if not runtime_file.is_file():
+        return None
+    try:
+        data = json.loads(runtime_file.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            pid = data.get("pid")
+            if pid is not None and not _pid_alive(pid):
+                return None
+            url = data.get("url")
+            if isinstance(url, str) and url.strip():
+                return url.strip().rstrip("/")
+            port = data.get("port")
+            if isinstance(port, int) and 1 <= port <= 65535:
+                return f"http://127.0.0.1:{port}"
+    except (OSError, ValueError, TypeError):
+        return None
+    return None
+
+
 def default_base_url() -> str:
     explicit = os.environ.get("NODEMASTER_URL", "").strip()
     if explicit:
         return explicit.rstrip("/")
-    port = os.environ.get("NODEMASTER_PORT", "8765").strip() or "8765"
-    return f"http://127.0.0.1:{port}"
+    discovered = _discover_runtime_url()
+    if discovered:
+        return discovered
+    env_port = os.environ.get("NODEMASTER_PORT", "").strip()
+    if env_port:
+        return f"http://127.0.0.1:{env_port}"
+    return "http://127.0.0.1:8765"
 
 
 def validate_base_url(value: str) -> str:
@@ -208,17 +273,20 @@ def build_parser() -> argparse.ArgumentParser:
         prog="python -m nodemaster",
         description="NodeMaster 命令行工具（通过本机 HTTP API 调度任务与导出节点）",
     )
-    parser.add_argument("--base-url", default=None, help="本机服务地址（默认读 NODEMASTER_URL 或 http://127.0.0.1:8765）")
+    parser.add_argument("--base-url", default=None, help="本机服务地址（默认读 NODEMASTER_URL、活跃实例端口或 8765）")
     parser.add_argument("--http-timeout", type=float, default=60.0, help="单次 HTTP 请求读写超时秒数（默认 60）")
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--base-url", default=argparse.SUPPRESS, help="本机服务地址（同全局 --base-url）")
+    common.add_argument("--http-timeout", type=float, default=argparse.SUPPRESS, help="单次 HTTP 请求读写超时秒数（同全局 --http-timeout）")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    p_status = subparsers.add_parser("status", help="查看服务健康状态与节点概览")
+    p_status = subparsers.add_parser("status", parents=[common], help="查看服务健康状态与节点概览")
     p_status.add_argument("--json", action="store_true", help="以 JSON 格式输出")
 
-    p_sources = subparsers.add_parser("sources", help="列出已配置的来源与订阅")
+    p_sources = subparsers.add_parser("sources", parents=[common], help="列出已配置的来源与订阅")
     p_sources.add_argument("--json", action="store_true", help="以 JSON 格式输出")
 
-    p_run = subparsers.add_parser("run", help="触发刷新、测速、质量查询或工作流任务")
+    p_run = subparsers.add_parser("run", parents=[common], help="触发刷新、测速、质量查询或工作流任务")
     p_run.add_argument("kind", choices=["refresh", "detect", "quality", "workflow", "watch"], help="任务类型")
     p_run.add_argument("--group", choices=["all", "cdn", "turn", "turn_server", "turn_relay"], default="all")
     p_run.add_argument("--level", choices=["quick", "standard", "full"], default="standard")
@@ -235,14 +303,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--timeout", type=float, default=1800.0, help="等待超时（秒）")
     p_run.add_argument("--json", action="store_true", help="以 JSON 格式输出")
 
-    p_task = subparsers.add_parser("task", help="查询或等待指定任务")
+    p_task = subparsers.add_parser("task", parents=[common], help="查询、等待或取消指定任务")
     p_task.add_argument("id", type=int, help="任务 ID")
     p_task.add_argument("--wait", action="store_true", help="等待任务完成")
+    p_task.add_argument("--cancel", action="store_true", help="取消正在排队或运行的任务")
     p_task.add_argument("--poll", type=float, default=1.5, help="轮询间隔（秒）")
     p_task.add_argument("--timeout", type=float, default=1800.0, help="等待超时（秒）")
     p_task.add_argument("--json", action="store_true", help="以 JSON 格式输出")
 
-    p_rec = subparsers.add_parser("recommend", help="按门槛获取推荐节点列表")
+    p_rec = subparsers.add_parser("recommend", parents=[common], help="按门槛获取推荐节点列表")
     p_rec.add_argument("--group", choices=["cdn", "turn", "turn_server", "all"], default="cdn")
     p_rec.add_argument("--mode", choices=["combined", "overall", "latency", "stability", "quality"], default=None)
     _add_filter_args(p_rec)
@@ -251,7 +320,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--format", choices=["table", "json", "address"], default="table", dest="out_format")
     p_rec.add_argument("--out", help="写入输出文件路径（UTF-8）")
 
-    p_exp = subparsers.add_parser("export", help="调用 /api/export 导出节点或推荐结果")
+    p_exp = subparsers.add_parser("export", parents=[common], help="调用 /api/export 导出节点或推荐结果")
     p_exp.add_argument("--format", choices=["txt", "csv", "json", "yaml", "template"], default="txt", dest="out_format")
     p_exp.add_argument("--group", choices=["cdn", "turn", "turn_server", "all"], default=None, help="按推荐分组导出")
     p_exp.add_argument("--mode", choices=["combined", "overall", "latency", "stability", "quality"], default=None)
@@ -267,7 +336,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--confirm", action="store_true", help="确认导出敏感字段")
     p_exp.add_argument("--out", help="写入输出文件路径（UTF-8）")
 
-    p_imp = subparsers.add_parser("import", help="导入本地节点文件或批量 HTTPS 文件直链")
+    p_imp = subparsers.add_parser("import", parents=[common], help="导入本地节点文件或批量 HTTPS 文件直链")
     p_imp.add_argument("--file", required=True, help="输入文件路径，或 - 表示 stdin")
     p_imp.add_argument("--encoding", default="auto", help="本地文件编码（默认 auto：先 UTF-8-SIG，再回退 GB18030）")
     p_imp.add_argument("--links", action="store_true", help="按每行一个 HTTPS 直链批量添加来源")
@@ -279,7 +348,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_imp.add_argument("--timeout", type=float, default=1800.0, help="等待超时（秒）")
     p_imp.add_argument("--json", action="store_true", help="以 JSON 格式输出")
 
-    p_mnt = subparsers.add_parser("maintain", help="查看存储/备份/已移出节点状态，或执行清理/恢复/物理清除")
+    p_mnt = subparsers.add_parser("maintain", parents=[common], help="查看存储/备份/已移出节点状态，或执行清理/恢复/物理清除")
     p_mnt.add_argument("--cleanup", action="store_true", help="清理超期历史记录并修剪旧备份")
     p_mnt.add_argument("--restore-deleted", action="store_true", help="恢复已移出（软删除）节点并清除淘汰标记")
     p_mnt.add_argument("--include-quarantined", action="store_true", help="配合 --restore-deleted 同时复活冷却/软隔离节点")
@@ -371,6 +440,12 @@ def _execute(args: argparse.Namespace, client: httpx.Client) -> int:
         return 0 if task.get("state") == "completed" else 1
 
     if cmd == "task":
+        if args.cancel:
+            if args.wait:
+                raise CliError("--cancel 与 --wait 不能同时使用。", code=2)
+            res = _request_json(client, "POST", f"/api/tasks/{args.id}/cancel")
+            print(json.dumps(res, ensure_ascii=False) if args.json else f"task #{args.id}: cancelled")
+            return 0
         task = _wait_task(client, args.id, args.poll, args.timeout, quiet=args.json) if args.wait else _request_json(client, "GET", f"/api/tasks/{args.id}")
         if args.json:
             print(json.dumps(task, ensure_ascii=False, indent=2))

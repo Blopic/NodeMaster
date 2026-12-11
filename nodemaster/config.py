@@ -1,10 +1,13 @@
-from ipaddress import ip_address
+from ipaddress import IPv6Address, ip_address
+import re
 from typing import Literal
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .nodes import clean_host
+
+_NUMERIC_HOST_LABEL = re.compile(r"^(?:0x[0-9a-f]+|[0-9]+)$")
 
 
 class PositiveWeights(BaseModel):
@@ -97,6 +100,40 @@ class Settings(BaseModel):
     @classmethod
     def validate_dns_name(cls, value: str) -> str:
         return clean_host(value) if value else value
+
+    @field_validator("exit_url")
+    @classmethod
+    def validate_exit_url(cls, value: str) -> str:
+        url = value.strip()
+        if not url or any(ord(char) < 33 for char in url) or "\\" in url:
+            raise ValueError("出口查询地址需为有效的公网 HTTPS 地址")
+        part = urlsplit(url)
+        try:
+            port = part.port
+        except ValueError as exc:
+            raise ValueError("出口查询地址端口无效") from exc
+        raw_host = (part.hostname or "").strip()
+        if (part.scheme != "https" or not raw_host or part.fragment
+                or part.username is not None or part.password is not None
+                or port not in (None, 443)):
+            raise ValueError("出口查询地址需为公网 HTTPS 地址（端口 443，无内嵌凭据或片段）")
+        try:
+            host = clean_host(raw_host)
+        except ValueError as exc:
+            raise ValueError("出口查询地址需为有效的公网 HTTPS 地址") from exc
+        try:
+            ip = ip_address(host)
+        except ValueError:
+            labels = host.split(".")
+            if ("." not in host or host.endswith((".localhost", ".local", ".internal"))
+                    or all(_NUMERIC_HOST_LABEL.fullmatch(label) for label in labels)):
+                raise ValueError("出口查询地址不能使用本地或内网域名") from None
+        else:
+            if isinstance(ip, IPv6Address) and ip.ipv4_mapped:
+                ip = ip.ipv4_mapped
+            if not (ip.is_global and not (ip.is_multicast or ip.is_reserved)):
+                raise ValueError("出口查询地址必须使用公网 IP")
+        return url
 
     @field_validator("quality_proxy_url")
     @classmethod

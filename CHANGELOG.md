@@ -1,5 +1,13 @@
 # 更新日志
 
+## 0.3.4 · 2026-12-11
+
+- **历史清理与存储维护修复**：修复 `Store.clean_history` 因多余条件导致活跃节点已完成测速历史永不清理的问题；同步清理超期已完成 `tasks` 与 `audit` 记录并执行 `PRAGMA wal_checkpoint(TRUNCATE)` 回收 WAL 空间，同时在 `archive_stale` 策略下保护 `stale_days` 窗口内的测速历史（含失败与恢复记录）不被误清；修复 `restore_nodes` 恢复软删除节点后漏恢复 `node_sources.present=1` 导致来源归属与计数断裂的问题。
+- **Windows 离线 MMDB 更新与并发安全**：`offline_geo.py` 引入目录级可重入锁与实例弱引用注册表，仅在 `close -> replace` 毫秒级临界区关闭同目录所有 MMDB 句柄，避免 Windows mmap 锁导致的 `PermissionError`；修复月初首个候选月份 404 后降级成功却残留伪错误的问题；服务关闭时自动释放离线库句柄，移除 `update_databases()` 末尾多余的 MMDB 重复开关，并将设置/预设/离线库状态磁盘 I/O 移出事件循环。
+- **TURN 探测与任务队列并发加固**：修复 `check_relay_target()` TCP 兜底探测缺少超时保护的问题；TURNS 探测改为仅在 TLS 握手成功后标记可达；TCP 中继模式改用 `SOCK_STREAM` 解析并在 UDP 标记节点遭遇 TCP 拒连时返回 `tcp_port_closed`（归入环境类错误，避免误伤生命周期，同时保留对支持 TCP 的 `turn://host:3478` 节点的兼容）；修复 `TaskManager.cancel()` / `run()` 无锁竞态、取消后立刻重提交复用旧 `task_id` 以及终态提交被取消/关闭覆写的问题；`--fast` 与 `watch` 模式自动关闭两阶段测速，避免重复 TLS 握手。
+- **接口校验、链接规范化与导出修复**：`normalize_url()` 补全 GitHub Gist 规范化（兼容 20–32 位短链 ID 与 revision SHA，自动忽略 `/revisions`、`/forks`、`/stargazers` 等页面后缀并拒绝用户主页）；`POST /api/sources` 先 `.strip()` 防止带空格/换行的直链被误存为本地文本；`Settings.exit_url` 补齐公网 HTTPS 校验（先经 IDNA/主机名规范化并拦截等价回环与歧义数字主机）；`PUT /api/settings`、`PATCH /api/settings`、`PUT /api/region-latency-presets` 与 `/api/exit-ip` 统一采用流式请求体字节上限（超限立即返回 413），新增 `PATCH /api/settings` 局部更新并发加锁保护（自动忽略 `GET /api/settings` 附带的 `provider_keys`、`offline_geo` 只读字段），并将推荐筛选预设读写也移出事件循环；修复 `template` 导出在 `sensitive=True` 时 `$address` 忽略凭据的问题；统一 `per_region_limit` 在列表与推荐接口中的生效范围。
+- **Windows 启动与 CLI 体验优化**：`run.bat` 通过比对 `requirements.txt` SHA256 与 `.venv/.requirements.stamp` 实现依赖未变时离线秒启；服务端启动后原子写入 `.runtime.json` 供 CLI 自动发现回退端口（优先于 `NODEMASTER_PORT` 回退），读取时通过显式 Win64 `HANDLE` 签名校验 `pid` 存活以忽略异常崩溃残留文件；统一 `python -m nodemaster --help` 提示，支持 `--base-url` / `--http-timeout` 写在子命令之后，并新增 `task <id> --cancel` 取消命令。
+
 ## 0.3.3 · 2026-12-09
 
 - **方案 A 节点生命周期状态机**：为 `nodes` 表新增 `fail_streak`、`last_fail_counted`、`cooldown_until`、`lifecycle`（`active` / `cooldown` / `quarantined`）及 `has_auth`（仅存储布尔标记，不暴露凭据）；按失败分级计权——环境/代理/DNS 类错误计 `0`（不累计且不受 `watch` 淘汰误伤）、瞬态超时计 `1`、认证/协议/证书类硬错计 `2`（含 TURN 拒连的 `partial` 状态），1 小时内同类失败去重；达到冷却阈值后按 `1x / 2x / 6x` 退避冷却，常规批量测速自动跳过冷却中节点，达到软隔离阈值后自动停用（不软删除）；显式 `only_expired=false`（`--all-items`）可穿透冷却，手动定向检测或检测通过时自动清零失败计数并复活启用；「用筛选结果覆盖节点」默认改为停用（`disable`）并校验跨模式确认令牌防误删。
