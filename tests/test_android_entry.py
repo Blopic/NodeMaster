@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import importlib.util
 import os
 import socket
 import sys
 import threading
+import types
 from pathlib import Path
 
 import httpx
@@ -142,6 +144,119 @@ def test_compat_multiple_and_inherited_after_model_validators():
         ChildModelCheck.model_validate({"a": 4, "b": 2, "c": 6})
     with pytest.raises(ValidationError):
         ChildModelCheck.model_validate({"a": 2, "b": 3, "c": 9})
+
+
+def test_compat_pydantic_simulated_v1_field_validator_and_exit_url(monkeypatch):
+    compat_path = Path(__file__).resolve().parents[1] / "nodemaster" / "_compat_pydantic.py"
+    recorded: list[dict[str, object]] = []
+
+    class FakeValidationError(ValueError):
+        pass
+
+    class FakeBaseModel:
+        def __init__(self, **data):
+            validators = getattr(self.__class__, "_fake_validators", [])
+            for fields, fn in validators:
+                for field_name in fields:
+                    if field_name in data:
+                        data[field_name] = fn(self.__class__, data[field_name])
+            for k, v in data.items():
+                setattr(self, k, v)
+
+        @classmethod
+        def parse_obj(cls, obj):
+            return cls(**obj)
+
+    def fake_validator(*fields, **kwargs):
+        assert kwargs.get("allow_reuse") is True
+        assert "check_fields" not in kwargs or kwargs["check_fields"] is not None
+
+        def decorator(fn):
+            assert not isinstance(fn, classmethod), "v1 compat layer must unwrap @classmethod"
+            recorded.append({"fields": fields, "pre": kwargs.get("pre", False), "fn": fn})
+            fn._fake_validator_fields = fields
+            return classmethod(fn)
+
+        return decorator
+
+    def fake_root_validator(*args, **kwargs):
+        def decorator(fn):
+            return fn
+
+        return decorator
+
+    def fake_field(default=None, **kwargs):
+        return default
+
+    fake_pydantic = types.ModuleType("pydantic")
+    fake_pydantic.__version__ = "1.10.17"
+    fake_pydantic.BaseModel = FakeBaseModel
+    fake_pydantic.Field = fake_field
+    fake_pydantic.ValidationError = FakeValidationError
+    fake_pydantic.validator = fake_validator
+    fake_pydantic.root_validator = fake_root_validator
+
+    monkeypatch.setitem(sys.modules, "pydantic", fake_pydantic)
+    spec = importlib.util.spec_from_file_location("_test_compat_pydantic_v1_sim", compat_path)
+    assert spec is not None and spec.loader is not None
+    compat_v1 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(compat_v1)
+
+    assert compat_v1.PYDANTIC_V2 is False
+
+    class SimulatedSettings(compat_v1.CompatBaseModel):
+        model_config = compat_v1.ConfigDict(extra="forbid")
+
+        @compat_v1.field_validator("exit_url", check_fields=None)
+        @classmethod
+        def validate_exit_url(cls, value: str) -> str:
+            return Settings.validate_exit_url(value)
+
+        @compat_v1.field_validator("tag", mode="before")
+        @classmethod
+        def normalize_tag(cls, value: str) -> str:
+            return value.strip().lower()
+
+    SimulatedSettings._fake_validators = [
+        (item["fields"], item["fn"]) for item in recorded
+    ]
+
+    assert SimulatedSettings.Config.extra == "forbid"
+    assert [item["pre"] for item in recorded] == [False, True]
+
+    ok = SimulatedSettings.model_validate({"exit_url": "  https://api.ipify.org?format=json  ", "tag": "  CDN  "})
+    assert ok.exit_url == "https://api.ipify.org?format=json"
+    assert ok.tag == "cdn"
+
+    for bad in (
+        "http://api.ipify.org/",
+        "https://127.0.0.1/",
+        "https://127\u30020.0.1/",
+        "https://localhost/",
+        "https://api.ipify.org:8443/",
+        "https://user:pass@api.ipify.org/",
+    ):
+        with pytest.raises(ValueError):
+            SimulatedSettings.model_validate({"exit_url": bad})
+
+    with pytest.raises(NotImplementedError):
+        compat_v1.field_validator("exit_url", mode="wrap")
+
+
+def test_settings_exit_url_and_patch_settings_validation(tmp_path: Path, clean_env):
+    trimmed = Settings.model_validate({"exit_url": "  https://1.1.1.1/cdn-cgi/trace  "})
+    assert trimmed.exit_url == "https://1.1.1.1/cdn-cgi/trace"
+
+    with pytest.raises(ValidationError):
+        Settings.model_validate({"exit_url": "http://127.0.0.1/"})
+
+    with TestClient(create_app(tmp_path)) as client:
+        bad_resp = client.patch("/api/settings", json={"exit_url": "https://127\u30020.0.1/"})
+        assert bad_resp.status_code == 422
+
+        ok_resp = client.patch("/api/settings", json={"exit_url": "  https://1.1.1.1/cdn-cgi/trace  "})
+        assert ok_resp.status_code == 200
+        assert ok_resp.json()["exit_url"] == "https://1.1.1.1/cdn-cgi/trace"
 
 
 def test_dns_injection_and_fallback():

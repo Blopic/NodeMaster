@@ -37,8 +37,21 @@ else:
         return dict(kwargs)
 
     def field_validator(*fields: str, **kwargs: Any):
-        kwargs.pop("mode", None)
-        return validator(*fields, allow_reuse=True, **kwargs)
+        mode = kwargs.pop("mode", "after")
+        if mode == "before":
+            kwargs["pre"] = True
+        elif mode != "after":
+            raise NotImplementedError(f"Unsupported field_validator mode={mode!r} in Pydantic v1 compat")
+        if kwargs.get("check_fields") is None:
+            kwargs.pop("check_fields", None)
+        decorator = validator(*fields, allow_reuse=True, **kwargs)
+
+        def _wrap(fn: Any):
+            if isinstance(fn, classmethod):
+                fn = fn.__func__
+            return decorator(fn)
+
+        return _wrap
 
     def model_validator(*, mode: str = "after"):
         if mode != "after":

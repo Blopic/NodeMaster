@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Secondary mesh links to relay node -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M50,40.5L63.5,40.5"
+        android:strokeColor="#99C7D2FE"
+        android:strokeLineCap="round"
+        android:strokeWidth="2.8" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M67.5,44.5L67.5,58"
+        android:strokeColor="#99C7D2FE"
+        android:strokeLineCap="round"
+        android:strokeWidth="2.8" />
+
+    <!-- Primary routing bus connecting source and target nodes -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M40.5,50L40.5,60.5A7,7 0,0 0,47.5 67.5L58,67.5"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="4.2" />
+
+    <!-- Top-left primary node -->
+    <path
+        android:fillColor="#24FFFFFF"
+        android:pathData="M35.5,31L45.5,31A4.5,4.5 0,0 1,50 35.5L50,45.5A4.5,4.5 0,0 1,45.5 50L35.5,50A4.5,4.5 0,0 1,31 45.5L31,35.5A4.5,4.5 0,0 1,35.5 31Z"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineJoin="round"
+        android:strokeWidth="4.2" />
+    <path
+        android:fillColor="#FF7DD3FC"
+        android:pathData="M40.5,40.5m-2.7,0a2.7,2.7 0,1 1,5.4 0a2.7,2.7 0,1 1,-5.4 0" />
+
+    <!-- Bottom-right target node -->
+    <path
+        android:fillColor="#24FFFFFF"
+        android:pathData="M62.5,58L72.5,58A4.5,4.5 0,0 1,77 62.5L77,72.5A4.5,4.5 0,0 1,72.5 77L62.5,77A4.5,4.5 0,0 1,58 72.5L58,62.5A4.5,4.5 0,0 1,62.5 58Z"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineJoin="round"
+        android:strokeWidth="4.2" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M67.5,67.5m-2.7,0a2.7,2.7 0,1 1,5.4 0a2.7,2.7 0,1 1,-5.4 0" />
+
+    <!-- Top-right relay satellite node -->
+    <path
+        android:fillColor="#FF7DD3FC"
+        android:pathData="M67.5,40.5m-4.2,0a4.2,4.2 0,1 1,8.4 0a4.2,4.2 0,1 1,-8.4 0" />
+</vector>
