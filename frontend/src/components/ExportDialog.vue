@@ -1,24 +1,48 @@
 <script setup lang="ts">
-import { computed, reactive, ref } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import Modal from './Modal.vue'
 import { copyText, downloadExport, errorMessage, fetchExport, type ExportSelection } from '../api'
 
 const props = defineProps<{
-  action: 'copy' | 'download'; scopes: { label: string; selection: ExportSelection }[];
-  relay?: boolean; startPaired?: boolean;
+  action: 'copy' | 'download'
+  scopes: { label: string; selection: ExportSelection }[]
+  relay?: boolean
+  startPaired?: boolean
 }>()
 const emit = defineEmits<{ close: []; done: [message: string] }>()
 const scope = ref(0)
-const form = reactive({ format: props.startPaired ? 'relay' : 'txt', suffix: '', template: '$address',
-  preferred: '', sensitive: false, confirm: false })
+const form = reactive({
+  format: props.startPaired ? 'relay' : 'txt',
+  suffix: '',
+  template: '$address',
+  preferred: '',
+  sensitive: false,
+  confirm: false,
+})
+
+watch(() => form.sensitive, enabled => {
+  if (!enabled) form.confirm = false
+})
+
 const formats = computed(() => [
-  { value: 'txt', label: 'TXT' }, { value: 'csv', label: 'CSV' }, { value: 'json', label: 'JSON' },
+  { value: 'txt', label: 'TXT' },
+  { value: 'csv', label: 'CSV' },
+  { value: 'json', label: 'JSON' },
   { value: 'yaml', label: 'YAML' },
-  { value: 'template', label: '自定义模板' }, ...(props.relay ? [{ value: 'relay', label: '优选 IP + TURN 中继' }] : []),
+  { value: 'template', label: '自定义模板' },
+  ...(props.relay ? [{ value: 'relay', label: '优选 IP + TURN 中继' }] : []),
 ])
-const suffixFields = [ ['地区', '$location'], ['IP 类型', '$ip_type_label'], ['延迟', '$latency_ms ms'],
-  ['下载速度', '$speed_mbps Mbps'], ['测速评分', '$score'], ['IP 风险参考分', '$quality_score'],
-  ['综合分', '$combined_score'], ['序号', '$index'], ['节点名称', '$name'] ]
+const suffixFields = [
+  ['地区', '$location'],
+  ['IP 类型', '$ip_type_label'],
+  ['延迟', '$latency_ms ms'],
+  ['下载速度', '$speed_mbps Mbps'],
+  ['测速评分', '$score'],
+  ['IP 风险参考分', '$quality_score'],
+  ['综合分', '$combined_score'],
+  ['序号', '$index'],
+  ['节点名称', '$name'],
+]
 const busy = ref(false)
 const error = ref('')
 const isText = computed(() => form.format === 'txt' || form.format === 'relay')
@@ -33,11 +57,15 @@ async function submit() {
   busy.value = true
   error.value = ''
   try {
-    const result = await fetchExport({ ...props.scopes[scope.value]!.selection,
+    const result = await fetchExport({
+      ...props.scopes[scope.value]!.selection,
       format: form.format === 'relay' ? 'txt' : form.format,
       suffix: isText.value ? form.suffix.trim().replace(/^#/, '') : '',
-      template: form.template, preferred_endpoint: form.format === 'relay' ? form.preferred : '',
-      sensitive: form.sensitive, confirm: form.confirm, addresses_only: props.action === 'copy' && !form.sensitive,
+      template: form.template,
+      preferred_endpoint: form.format === 'relay' ? form.preferred : '',
+      sensitive: form.sensitive,
+      confirm: form.confirm,
+      addresses_only: props.action === 'copy' && !form.sensitive,
     })
     if (props.action === 'copy') await copyText((await result.text()).trimEnd())
     else await downloadExport(result)
@@ -55,18 +83,21 @@ async function submit() {
         <label class="field">格式<select v-model="form.format"><option v-for="item in formats" :key="item.value" :value="item.value">{{ item.label }}</option></select></label>
       </div>
       <template v-if="form.format === 'relay'">
-        <label class="field">优选 IP 与端口<input v-model.trim="form.preferred" required maxlength="300" placeholder="192.0.2.10:8443" spellcheck="false" /></label>
+        <label class="field">优选 IP 与端口<input v-model.trim="form.preferred" required maxlength="300" placeholder="192.0.2.10:8443…" spellcheck="false" /></label>
         <p class="muted mono">优选IP:端口#注释$turn://中继地址:端口</p>
       </template>
-      <label v-if="isText" class="field">自定义注释<textarea v-model="form.suffix" rows="2" maxlength="500" spellcheck="false" placeholder="例如 $country · $ip_type_label · $latency_ms ms" /></label>
-      <label v-if="form.format === 'template'" class="field">每个节点的模板<textarea v-model="form.template" rows="3" required maxlength="1000" spellcheck="false" /><small class="muted">$address 保留 TURN / STUN 协议前缀。也可使用 $ip、$port、$protocol。</small></label>
-      <div v-if="isText || form.format === 'template'" class="toolbar suffix-chips">
-        <button v-for="[label, field] in suffixFields" :key="field" class="button quiet suffix-chip" type="button" @click="addField(field)">{{ label }}</button>
+      <label v-if="isText" class="field">自定义注释<textarea v-model="form.suffix" rows="2" maxlength="500" spellcheck="false" placeholder="例如 $country · $ip_type_label · $latency_ms ms…" /></label>
+      <label v-if="form.format === 'template'" class="field">每个节点的模板<textarea v-model="form.template" rows="3" required maxlength="1000" spellcheck="false" /><small class="muted">$address 保留 TURN / STUN 协议前缀，也可使用 $ip、$port、$protocol。</small></label>
+      <div v-if="isText || form.format === 'template'" class="toolbar" role="group" aria-label="插入变量">
+        <button v-for="[label, field] in suffixFields" :key="field" class="button chip-btn" type="button" @click="addField(field)">+ {{ label }}</button>
       </div>
       <label class="check"><input v-model="form.sensitive" type="checkbox" /> 包含认证信息</label>
       <label v-if="form.sensitive" class="check warning"><input v-model="form.confirm" type="checkbox" required /> 我确认内容可能包含明文密码、用户名或令牌。</label>
       <p v-if="error" class="error-text" role="alert">{{ error }}</p>
-      <div class="dialog-actions"><button type="button" class="button" @click="emit('close')">取消</button><button type="submit" class="button primary" :disabled="busy">{{ action === 'copy' ? '复制到剪贴板' : '下载文件' }}</button></div>
+      <div class="dialog-actions">
+        <button type="button" class="button" @click="emit('close')">取消</button>
+        <button type="submit" class="button primary" :disabled="busy">{{ busy ? '处理中…' : action === 'copy' ? '复制到剪贴板' : '下载文件' }}</button>
+      </div>
     </form>
   </Modal>
 </template>

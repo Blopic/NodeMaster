@@ -1,16 +1,17 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { X } from 'lucide-vue-next'
 
-defineProps<{ title: string; wide?: boolean }>()
+defineProps<{ title: string; wide?: boolean; compact?: boolean }>()
 const emit = defineEmits<{ close: [] }>()
 const dialog = ref<HTMLDialogElement>()
+let previousFocus: HTMLElement | null = null
 let pointerDownOnBackdrop = false
-let closeEmitted = false
+let closed = false
 
-function emitCloseOnce() {
-  if (closeEmitted) return
-  closeEmitted = true
+function emitClose() {
+  if (closed) return
+  closed = true
   emit('close')
 }
 
@@ -18,48 +19,50 @@ function onPointerDown(event: PointerEvent) {
   pointerDownOnBackdrop = event.target === dialog.value
 }
 
-function onBackdropClick(event: MouseEvent) {
+function onClick(event: MouseEvent) {
   if (pointerDownOnBackdrop && event.target === dialog.value) {
-    emitCloseOnce()
+    emitClose()
   }
   pointerDownOnBackdrop = false
 }
 
-function onCancel() {
-  emitCloseOnce()
-}
-
-function onNativeClose() {
-  emitCloseOnce()
-}
-
 onMounted(() => {
-  closeEmitted = false
-  dialog.value?.showModal()
+  previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
+  const el = dialog.value
+  if (el && !el.open) {
+    el.showModal()
+  }
+})
+
+onBeforeUnmount(() => {
+  const el = dialog.value
+  if (el?.open) {
+    try { el.close() } catch { /* ignore */ }
+  }
+  if (previousFocus && document.contains(previousFocus)) {
+    try { previousFocus.focus({ preventScroll: true }) } catch { /* ignore */ }
+  }
 })
 </script>
 
 <template>
   <dialog
     ref="dialog"
-    :class="{ 'dialog-wide': wide }"
+    :class="{ 'dialog-wide': wide, 'dialog-compact': compact }"
     :aria-label="title"
-    @cancel.prevent="onCancel"
-    @close="onNativeClose"
+    @cancel.prevent="emitClose"
+    @close="emitClose"
     @pointerdown="onPointerDown"
-    @click="onBackdropClick"
+    @click="onClick"
   >
     <div class="dialog-content">
-      <div class="sheet-handle mobile-only" aria-hidden="true"></div>
-      <header class="panel-heading dialog-header">
+      <header class="panel-heading">
         <h2>{{ title }}</h2>
-        <button type="button" class="button icon-button quiet" aria-label="关闭对话框" @click="emitCloseOnce">
-          <X :size="20" aria-hidden="true" />
+        <button type="button" class="button icon-button quiet" aria-label="关闭对话框" @click="emitClose">
+          <X :size="19" aria-hidden="true" />
         </button>
       </header>
-      <div class="dialog-body">
-        <slot />
-      </div>
+      <slot />
     </div>
   </dialog>
 </template>

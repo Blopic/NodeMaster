@@ -57,21 +57,21 @@ summary.button { display: list-item; cursor: pointer; min-width: 112px; font-var
   max-height: 260px;
   overflow: auto;
   padding: 8px 12px;
-  background: var(--surface);
+  background: var(--surface-elevated);
   color: var(--ink);
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  box-shadow: var(--shadow-sheet);
+  border: 1px solid var(--line-strong);
+  border-radius: 9px;
+  box-shadow: var(--shadow-pop);
 }
-.filter-options .check { cursor: pointer; }
+.filter-options .check { cursor: pointer; display: flex; width: 100%; }
 .clear-choice { display: block; width: 100%; min-height: 30px; padding-block: 4px; text-align: left; }
-.clear-choice:disabled { color: var(--muted); cursor: default; opacity: .55; }
+.clear-choice:disabled { color: var(--muted); cursor: default; opacity: 0.55; }
 
 @media (max-width: 859px) {
   .filter-choices { width: 100%; }
   summary.button {
     width: 100%;
-    min-height: 44px;
+    min-height: 42px;
     justify-content: flex-start;
     text-align: left;
   }
@@ -80,20 +80,13 @@ summary.button { display: list-item; cursor: pointer; min-width: 112px; font-var
     width: 100%;
     min-width: 0;
     max-width: none;
-    max-height: 240px;
+    max-height: 230px;
     margin-top: 6px;
     padding: 6px 10px;
-    background: var(--surface-elevated);
+    background: var(--surface-subtle);
     box-shadow: none;
   }
-  .filter-options .check {
-    min-height: 44px;
-    padding: 4px 2px;
-  }
-  .clear-choice {
-    min-height: 44px;
-    display: flex;
-    align-items: center;
-  }
+  .filter-options .check { min-height: 40px; padding: 3px 2px; }
+  .clear-choice { min-height: 40px; display: flex; align-items: center; }
 }
 </style>
