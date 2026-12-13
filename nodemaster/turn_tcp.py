@@ -22,7 +22,7 @@ from aioice.turn import TCP_TRANSPORT, make_integrity_key
 
 from .config import Settings
 from .nodes import Node
-from .probe_proxy import http_proxy
+from .probe_proxy import close_probe_stream, http_proxy, local_probe_error
 from .sources import public_address, resolve_over_https
 
 
@@ -49,6 +49,8 @@ def clear_tcp_target_cache() -> None:
 def _classify_doh_error(exc: BaseException) -> str:
     if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
         return "timeout"
+    if local_error := local_probe_error(exc):
+        return local_error
     if isinstance(exc, httpx.HTTPStatusError):
         return f"http_{exc.response.status_code}"
     cur: BaseException | None = exc
@@ -95,7 +97,11 @@ async def resolve_tcp_target(host: str, port: int, timeout: float, row: dict[str
             async with asyncio.timeout(min(1, timeout / 2)):
                 entries = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
                 local = list(dict.fromkeys(entry[4][0] for entry in entries))
-        except (OSError, TimeoutError):
+        except OSError as exc:
+            if local_probe_error(exc):
+                raise
+            row["peer_dns_warning"] = "local_dns_failed"
+        except TimeoutError:
             row["peer_dns_warning"] = "local_dns_failed"
         row["peer_local_addresses"] = local
         if local and not all(map(public_address, local)):
@@ -141,9 +147,12 @@ async def resolve_tcp_target(host: str, port: int, timeout: float, row: dict[str
                 try:
                     addresses = list(await asyncio.shield(task))
                 except (OSError, TimeoutError, ValueError, httpx.HTTPError) as exc:
-                    row["peer_dns_error"] = "relay_peer_dns_failed"
+                    row["peer_dns_error"] = local_probe_error(exc) or "relay_peer_dns_failed"
                     row["peer_dns_detail"] = _classify_doh_error(exc)
                     raise ValueError("Public DNS could not resolve the TCP relay target") from None
+    if not addresses:
+        row["peer_dns_error"] = row.get("peer_dns_error", "relay_peer_dns_failed")
+        raise ValueError("TCP relay target resolved without any addresses")
     # TCP Allocate defaults to IPv4. Prefer A answers; do not randomly mix address families.
     ipv4 = [address for address in addresses if ipaddress.ip_address(address).version == 4]
     addresses = ipv4 or addresses
@@ -376,11 +385,7 @@ def milliseconds(start: float) -> float:
 
 
 async def close(writer: asyncio.StreamWriter | None) -> None:
-    if writer is not None:
-        writer.close()
-        with suppress(OSError, TimeoutError):
-            async with asyncio.timeout(0.3):
-                await writer.wait_closed()
+    await close_probe_stream(writer)
 
 
 async def turn_tcp_sample(node: Node, settings: Settings, row: dict[str, Any], server: tuple[str, int],
@@ -462,6 +467,8 @@ async def turn_tcp_sample(node: Node, settings: Settings, row: dict[str, Any], s
             row["error"] = "tcp_relay_probe_timeout"
         elif isinstance(error, ssl.SSLCertVerificationError):
             row["error"] = "tcp_relay_peer_tls_certificate"
+        elif local_error := local_probe_error(error):
+            row["error"] = local_error
         else:
             row["error"] = "tcp_relay_probe_invalid"
         return False
@@ -470,11 +477,12 @@ async def turn_tcp_sample(node: Node, settings: Settings, row: dict[str, Any], s
         try:
             if data is not None:
                 data.close()
-            if control is not None and row.get("tcp_allocate_ok") and not asyncio.current_task().cancelling():
+            current_task = asyncio.current_task()
+            if (control is not None and row.get("tcp_allocate_ok") and current_task is not None
+                    and not current_task.cancelling()):
                 with suppress(OSError, TimeoutError, TurnTcpRejected, TurnTcpProtocolError):
                     await credentials.request(control_reader, control, 0.3, stun.Method.REFRESH, {"LIFETIME": 0})
         finally:
             if control is not None:
                 control.close()
-            await close(data)
-            await close(control)
+            await asyncio.gather(close(data), close(control))

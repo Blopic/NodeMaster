@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from collections.abc import Iterable
 from ipaddress import IPv6Address, ip_address
 from typing import Any, Awaitable, Callable
@@ -13,6 +14,29 @@ Probe = Callable[[Node, Settings, str], Awaitable[dict[str, Any]]]
 GROUP_PROTOCOLS = {
     "cdn": ["cdn"], "turn": sorted(TURN_TYPES), "turn_server": sorted(TURN_TYPES), "turn_relay": ["turn", "turns"],
 }
+NODE_LOAD_BATCH_SIZE = 32
+
+
+async def complete_before_cancel(awaitable):
+    """Finish a short result-and-progress commit before propagating cancellation."""
+    commit = asyncio.create_task(awaitable)
+    try:
+        return await asyncio.shield(commit)
+    except asyncio.CancelledError:
+        while not commit.done():
+            try:
+                await asyncio.shield(commit)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if commit.done() and not commit.cancelled():
+            try:
+                commit.result()
+            except Exception:
+                logging.getLogger(__name__).exception(
+                    "Result and progress commit failed while cancellation was pending")
+        raise
 
 
 def fast_settings(settings: Settings) -> Settings:
@@ -508,29 +532,33 @@ class TaskManager:
         async def persist_results(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
             if not results:
                 return results
-            result_ids = await self.store.run_async(
-                self.store.save_results_batch,
-                [(result["node_id"], ident, result) for result in results],
-            )
-            events = []
-            for result, result_id in zip(results, result_ids, strict=True):
-                if result_id is None:
+
+            async def persist() -> list[dict[str, Any]]:
+                result_ids = await self.store.run_async(
+                    self.store.save_results_batch,
+                    [(result["node_id"], ident, result) for result in results],
+                )
+                events = []
+                for result, result_id in zip(results, result_ids, strict=True):
+                    if result_id is None:
+                        progress["done"] += 1
+                        progress["failed"] += 1
+                        continue
+                    result["result_id"] = result_id
+                    passed = result["status"] == "passed"
                     progress["done"] += 1
-                    progress["failed"] += 1
-                    continue
-                result["result_id"] = result_id
-                passed = result["status"] == "passed"
-                progress["done"] += 1
-                progress["succeeded" if passed else "failed"] += 1
-                events.append(("progress", {"node_id": result["node_id"], "node": result["node_name"],
-                    "status": result["status"], "latency": result.get("latency"),
-                    "score": result.get("score"), "level": result.get("level"),
-                    "done": progress["done"], "total": progress["total"]}))
-            async with self._progress_lock:
-                await self.store.run_async(self.store.task_update, ident, **dict(progress))
-                if events:
-                    await self.store.run_async(self.store.task_events_batch, ident, events)
-            return results
+                    progress["succeeded" if passed else "failed"] += 1
+                    events.append(("progress", {"node_id": result["node_id"], "node": result["node_name"],
+                        "status": result["status"], "latency": result.get("latency"),
+                        "score": result.get("score"), "level": result.get("level"),
+                        "done": progress["done"], "total": progress["total"]}))
+                async with self._progress_lock:
+                    await self.store.run_async(self.store.task_update, ident, **dict(progress))
+                    if events:
+                        await self.store.run_async(self.store.task_events_batch, ident, events)
+                return results
+
+            return await complete_before_cancel(persist())
 
         pending_results: list[dict[str, Any]] = []
         persist_lock = asyncio.Lock()
@@ -546,9 +574,8 @@ class TaskManager:
                 await asyncio.sleep(0.5)
                 await flush_results()
 
-        async def inspect(entry: dict[str, Any], probe_settings: Settings = settings, *,
+        async def inspect(entry: dict[str, Any], node: Node | None, probe_settings: Settings = settings, *,
                           persist: bool = True) -> dict[str, Any] | None:
-            node = await self.store.run_async(self.store.get_node, entry["id"])
             if not node:
                 if persist:
                     await self.advance(ident, progress, False, "progress", {"node_id": entry["id"], "status": "skipped"})
@@ -603,25 +630,32 @@ class TaskManager:
         async def run_category(entries, probe_settings: Settings, concurrency: int, *, persist: bool = True,
                                persist_failures_live: bool = False):
             collected = []
-            remaining = iter(entries)
-
-            async def worker():
-                for entry in remaining:
-                    if cancel.is_set():
-                        raise asyncio.CancelledError
-                    if (result := await inspect(entry, probe_settings, persist=persist or persist_failures_live)) is not None:
-                        collected.append(result)
-                        if persist or (persist_failures_live and result["status"] != "passed"):
-                            pending_results.append(result)
-                            if len(pending_results) >= 8:
-                                await flush_results()
-
             should_flush = persist or persist_failures_live
             flush_task = asyncio.create_task(flush_periodically()) if should_flush else None
+            batch_size = min(NODE_LOAD_BATCH_SIZE, max(1, concurrency))
             try:
-                async with asyncio.TaskGroup() as workers:
-                    for _ in range(min(len(entries), concurrency)):
-                        workers.create_task(worker())
+                for offset in range(0, len(entries), batch_size):
+                    if cancel.is_set():
+                        raise asyncio.CancelledError
+                    batch_entries = entries[offset:offset + batch_size]
+                    nodes = await self.store.run_async(self.store.get_nodes, [entry["id"] for entry in batch_entries])
+                    remaining = iter(batch_entries)
+
+                    async def worker():
+                        for entry in remaining:
+                            if cancel.is_set():
+                                raise asyncio.CancelledError
+                            if (result := await inspect(entry, nodes.get(entry["id"]), probe_settings,
+                                                        persist=persist or persist_failures_live)) is not None:
+                                collected.append(result)
+                                if persist or (persist_failures_live and result["status"] != "passed"):
+                                    pending_results.append(result)
+                                    if len(pending_results) >= 8:
+                                        await flush_results()
+
+                    async with asyncio.TaskGroup() as workers:
+                        for _ in range(min(len(batch_entries), concurrency)):
+                            workers.create_task(worker())
             finally:
                 if flush_task:
                     flush_task.cancel()

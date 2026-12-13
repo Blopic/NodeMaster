@@ -199,43 +199,63 @@ class ScheduleBody(Body):
 
 async def read_limited_body(request: Request, max_bytes: int = 3 * 1024 * 1024, *, message: str = "请求体过大") -> bytes:
     length = request.headers.get("content-length")
-    if length and (not length.isdigit() or int(length) > max_bytes):
-        raise error(413, message)
-    chunks: list[bytes] = []
-    total = 0
-    async for chunk in request.stream():
-        total += len(chunk)
-        if total > max_bytes:
+    if length is not None:
+        digits = length.lstrip("0") or "0"
+        if (not length.isascii() or not length.isdecimal()
+                or len(digits) > len(str(max_bytes)) or int(digits) > max_bytes):
             raise error(413, message)
-        if chunk:
-            chunks.append(chunk)
-    return b"".join(chunks)
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > max_bytes:
+            raise error(413, message)
+        body.extend(chunk)
+    return bytes(body)
+
+
+async def _decode_body(body: bytes, decode):
+    if len(body) >= 64 * 1024:
+        return await asyncio.to_thread(decode, body)
+    return decode(body)
 
 
 async def read_json_body(request: Request, *, max_bytes: int = 3 * 1024 * 1024, invalid_message: str = "请求体格式无效") -> Any:
     body = await read_limited_body(request, max_bytes)
     try:
-        return json.loads(body)
-    except (ValueError, TypeError) as exc:
+        return await _decode_body(body, json.loads)
+    except (ValueError, TypeError, RecursionError) as exc:
         raise error(422, invalid_message) from exc
 
 
 async def get_model(request: Request, model):
     body = await read_limited_body(request)
     try:
-        return model.model_validate_json(body)
-    except ValidationError as exc:
+        return await _decode_body(body, model.model_validate_json)
+    except (ValidationError, RecursionError) as exc:
         raise error(422, "请求参数无效") from exc
 
 
 def check_filters(query: dict[str, Any]) -> dict[str, Any]:
     values = dict(query)
+    max_id = 2**63 - 1  # SQLite INTEGER PRIMARY KEY
     try:
-        for key in FILTER_NUMBERS | {"port", "source", "family"}:
+        for key in FILTER_NUMBERS:
             if values.get(key) is not None:
-                values[key] = float(values[key]) if key in FILTER_NUMBERS else int(values[key])
-                if not isfinite(values[key]) or values[key] < 0:
+                if isinstance(values[key], bool):
                     raise ValueError
+                number = float(values[key])
+                if not isfinite(number) or number < 0:
+                    raise ValueError
+                if key in {"min_score", "min_quality_score", "min_success"} and number > 100:
+                    raise ValueError
+                values[key] = number
+        for key, maximum in (("port", 65535), ("source", max_id), ("family", 6)):
+            if values.get(key) is not None:
+                value = values[key]
+                if isinstance(value, str):
+                    value = int(value)
+                if type(value) is not int or not 1 <= value <= maximum:
+                    raise ValueError
+                values[key] = value
         for key in ("q", "transport", "tag", "scope", "sort", "group", "workspace", "region_latency_limits"):
             if values.get(key) is not None and not isinstance(values[key], str):
                 raise ValueError
@@ -245,7 +265,7 @@ def check_filters(query: dict[str, Any]) -> dict[str, Any]:
             limit = values["per_region_limit"]
             if isinstance(limit, str):
                 limit = int(limit.strip() or 0)
-            if type(limit) is not int or limit < 0:
+            if type(limit) is not int or not 0 <= limit <= 5000:
                 raise ValueError
             values["per_region_limit"] = limit
         for key, choices in FILTER_CHOICES.items():
@@ -265,12 +285,21 @@ def check_filters(query: dict[str, Any]) -> dict[str, Any]:
                     values[key] = bool(values[key])
                 else:
                     raise ValueError
-        if values.get("ids") is not None and isinstance(values["ids"], str):
-            values["ids"] = json.loads(values["ids"])
-    except (TypeError, ValueError, OverflowError) as exc:
+        for key in ("ids", "source_ids"):
+            ids = values.get(key)
+            if ids is None:
+                continue
+            if isinstance(ids, str):
+                ids = json.loads(ids)
+            if not isinstance(ids, list):
+                raise ValueError
+            if len(ids) > 5000:
+                raise error(422, "节点筛选上限为 5000 条" if key == "ids" else "来源筛选上限为 5000 条")
+            if any(type(ident) is not int or not 1 <= ident <= max_id for ident in ids):
+                raise ValueError
+            values[key] = ids
+    except (TypeError, ValueError, OverflowError, RecursionError) as exc:
         raise error(422, "筛选参数格式无效") from exc
-    if values.get("ids") is not None and (not isinstance(values["ids"], list) or len(values["ids"]) > 5000):
-        raise error(422, "节点筛选上限为 5000 条")
     if values.get("sort") not in {None, "name", "latency", "speed", "score", "success", "jitter", "quality", "recent", "region"}:
         raise error(422, "排序字段无效")
     if values.get("family") not in {None, 4, 6} or values.get("group") not in {None, "turn"}:
@@ -291,7 +320,7 @@ def check_suggestion_filters(filters: dict[str, Any]) -> dict[str, Any]:
                 limit = int(limit.strip()) if limit.strip() else 0
             except ValueError:
                 limit = None
-        if type(limit) is not int or limit < 0:
+        if type(limit) is not int or not 0 <= limit <= 5000:
             raise error(422, "每地区择优数量须为非负整数")
         values["per_region_limit"] = limit
     return values
@@ -716,29 +745,35 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
         except ValueError as exc:
             raise error(422, str(exc)) from exc
 
+    def prepare_import(body: ImportBody, app_settings: Settings):
+        if body.format == "cidr":
+            from .sources import sample_cidrs
+            addresses = sample_cidrs(body.content, app_settings.max_candidates)
+            nodes = [parse_one(ip, "cdn", app_settings.cdn_port) for ip in addresses]
+            rows = []
+        else:
+            nodes, rows = parse_payload(body.content, body.format, body.kind, app_settings.cdn_port)
+        tags = {tag.strip()[:60] for tag in body.tags if tag.strip()}
+        if tags:
+            for item in nodes:
+                item.tags = sorted(set(item.tags) | tags)[:30]
+        # A pasted list is never a subscription, even when it contains a single HTTPS proxy URI.
+        content = json.dumps([node.original for node in nodes], ensure_ascii=False) if body.name and nodes else None
+        return nodes, rows[:30], content
+
     @app.post("/api/import")
     async def import_nodes(request: Request):
         body = await get_model(request, ImportBody)
         try:
-            app_settings = await async_settings()
-            if body.format == "cidr":
-                from .sources import sample_cidrs
-                nodes = [parse_one(ip, "cdn", app_settings.cdn_port) for ip in sample_cidrs(body.content, app_settings.max_candidates)]
-                rows = []
-            else:
-                nodes, rows = parse_payload(body.content, body.format, body.kind, app_settings.cdn_port)
-            for item in nodes:
-                item.tags = sorted(set(item.tags) | set(body.tags))
+            nodes, rows, content = await asyncio.to_thread(prepare_import, body, await async_settings())
             ident = None
-            if body.name and nodes:
-                # A pasted list is never a subscription, even when it contains a single HTTPS proxy URI.
-                content = json.dumps([node.original for node in nodes], ensure_ascii=False)
+            if content is not None:
                 ident = await db(store.add_source, body.name, "cdn" if body.format == "cidr" else body.kind,
                                  "json", content, body.max_candidates)
             result = await db(store.import_nodes, nodes, ident, restore_deleted=True)
             if ident is not None:
                 result["source_id"] = ident
-            return {**result, "errors": rows[:30], "truncated": 0}
+            return {**result, "errors": rows, "truncated": 0}
         except NodeInputError as exc:
             raise error(422, str(exc)) from exc
 

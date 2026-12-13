@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import errno
 import ipaddress
 import re
 import socket
@@ -15,6 +16,73 @@ class ProbeProxyError(OSError):
     def __init__(self, code: str):
         self.code = code
         super().__init__(code)
+
+
+_LOCAL_NETWORK_ERRNOS = frozenset(
+    code for code in (
+        getattr(errno, "ENETDOWN", None),
+        getattr(errno, "ENETUNREACH", None),
+        getattr(errno, "ENOLINK", None),
+        getattr(errno, "ENONET", None),
+    ) if code is not None
+)
+_LOCAL_RESOURCE_ERRNOS = frozenset(
+    code for code in (
+        getattr(errno, "EMFILE", None),
+        getattr(errno, "ENFILE", None),
+        getattr(errno, "ENOBUFS", None),
+        getattr(errno, "ENOMEM", None),
+        getattr(errno, "ENOSR", None),
+        getattr(errno, "EADDRNOTAVAIL", None),
+    ) if code is not None
+)
+_LOCAL_NETWORK_WINERRORS = {10050, 10051}  # WSAENETDOWN, WSAENETUNREACH
+_LOCAL_RESOURCE_WINERRORS = {10024, 10049, 10055}  # WSAEMFILE, WSAEADDRNOTAVAIL, WSAENOBUFS
+
+
+def local_probe_error(exc: BaseException) -> str | None:
+    """Classify only explicit local interface/host resource failures."""
+    if isinstance(exc, ProbeProxyError):
+        return None
+    current: BaseException | None = exc
+    while current is not None:
+        if isinstance(current, OSError):
+            if getattr(current, "winerror", None) in _LOCAL_RESOURCE_WINERRORS or current.errno in _LOCAL_RESOURCE_ERRNOS:
+                return "local_resource_exhausted"
+            if getattr(current, "winerror", None) in _LOCAL_NETWORK_WINERRORS or current.errno in _LOCAL_NETWORK_ERRNOS:
+                return "local_network_unavailable"
+        current = current.__cause__ or current.__context__
+    return None
+
+
+async def close_probe_stream(writer: asyncio.StreamWriter | None) -> None:
+    if writer is None:
+        return
+    writer.close()
+    try:
+        async with asyncio.timeout(0.3):
+            await writer.wait_closed()
+    except TimeoutError:
+        _abort_probe_stream(writer)
+    except asyncio.CancelledError:
+        _abort_probe_stream(writer)
+        raise
+    except OSError:
+        pass
+
+
+def _abort_probe_stream(writer: asyncio.StreamWriter) -> None:
+    transport = getattr(writer, "transport", None)
+    abort = getattr(transport, "abort", None)
+    if callable(abort):
+        with suppress(OSError):
+            abort()
+
+
+async def settle_task(task: asyncio.Task | None) -> None:
+    if task is not None:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 def direct_probe(host: str, port: int, proxies: dict[str, str]) -> bool:
@@ -80,11 +148,11 @@ async def open_probe_stream(host: str, port: int, *, force_direct: bool = False)
         return reader, writer
     except ProbeProxyError:
         raise
-    except (OSError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
-        raise ProbeProxyError("proxy_connect_failed") from None
+    except (OSError, asyncio.IncompleteReadError, asyncio.LimitOverrunError) as exc:
+        raise ProbeProxyError(local_probe_error(exc) or "proxy_connect_failed") from None
     finally:
         if writer and not accepted:
-            writer.close()
+            await close_probe_stream(writer)
 
 
 def socks_address(address: str) -> bytes:
@@ -202,8 +270,8 @@ async def open_udp_probe(
         return adapter.transport, adapter.protocol
     except ProbeProxyError:
         raise
-    except (OSError, ValueError, asyncio.IncompleteReadError):
-        raise ProbeProxyError("udp_proxy_failed") from None
+    except (OSError, ValueError, asyncio.IncompleteReadError) as exc:
+        raise ProbeProxyError(local_probe_error(exc) or "udp_proxy_failed") from None
     finally:
         if writer and not connected:
-            writer.close()
+            await close_probe_stream(writer)

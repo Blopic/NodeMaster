@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nodemaster-local"
-version = "0.3.5"
+version = "0.3.6"
 description = "A local network node manager and diagnostics application"
 readme = "README.md"
 license = { text = "MIT" }

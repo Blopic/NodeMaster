@@ -178,12 +178,30 @@ async def test_udp_echo_timeout_diagnoses_tcp_listener_on_same_port():
         writer.close()
         await writer.wait_closed()
 
-    async with await asyncio.start_server(tcp_handler, "127.0.0.1", 0) as server:
+    loop = asyncio.get_running_loop()
+    server = None
+    transport = None
+    last_bind_error = None
+    for _ in range(32):
+        server = await asyncio.start_server(tcp_handler, "127.0.0.1", 0)
         port = server.sockets[0].getsockname()[1]
-        transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(
-            asyncio.DatagramProtocol, local_addr=("127.0.0.1", port))
         try:
-            result = await check_relay_target(Settings(relay_mode="echo", relay_host="127.0.0.1", relay_port=port, relay_echo_timeout=0.1))
-            assert result == {"status": "echo_timeout", "tcp_reachable": True}
-        finally:
-            transport.close()
+            transport, _ = await loop.create_datagram_endpoint(
+                asyncio.DatagramProtocol, local_addr=("127.0.0.1", port))
+            break
+        except OSError as exc:
+            last_bind_error = exc
+            server.close()
+            await server.wait_closed()
+            server = None
+
+    if server is None or transport is None:
+        pytest.skip(f"could not allocate matching TCP/UDP port: {last_bind_error}")
+
+    try:
+        result = await check_relay_target(Settings(relay_mode="echo", relay_host="127.0.0.1", relay_port=port, relay_echo_timeout=0.1))
+        assert result == {"status": "echo_timeout", "tcp_reachable": True}
+    finally:
+        transport.close()
+        server.close()
+        await server.wait_closed()

@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, shallowRef } from 'vue'
+import { useDesktop } from '../useDesktop'
 import { ArrowDownToLine, Check, ChevronLeft, ChevronRight, Copy, ListFilter, Play, Upload, X, Search } from 'lucide-vue-next'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
 import Modal from '../components/Modal.vue'
@@ -21,7 +22,8 @@ const workspaces: Record<NodeWorkspace, string> = {
 }
 const presetPath = '/api/nodes/filter-preset?workspace=' + props.workspace
 const pageSize = 25
-const rows = ref<NetworkNode[]>([])
+const desktop = useDesktop()
+const rows = shallowRef<NetworkNode[]>([])
 const sources = ref<Source[]>([])
 type RegionCount = { country: string | null; count: number }
 const regions = ref<RegionCount[]>([])
@@ -30,8 +32,8 @@ const filterDiagnostics = ref<RegionFilterDiagnostics>()
 const total = ref(0)
 const page = ref(1)
 const pages = computed(() => Math.max(1, Math.ceil(total.value / pageSize)))
-const picked = ref<number[]>([])
-const allPicked = computed(() => rows.value.length > 0 && rows.value.every(row => picked.value.includes(row.id)))
+const picked = reactive(new Set<number>())
+const allPicked = computed(() => rows.value.length > 0 && rows.value.every(row => picked.has(row.id)))
 const detail = ref<number>()
 const busy = ref(false)
 const loading = ref(true)
@@ -134,16 +136,17 @@ const deliveryScopes = computed(() => {
   const ascending = applied.value.ascending === true
   const current = { workspace: props.workspace, sort, ascending }
   return [
-    ...(picked.value.length ? [{
-      label: '已勾选的 ' + picked.value.length + ' 个节点',
-      selection: { filters: { ...current, ids: picked.value } },
+    ...(picked.size ? [{
+      label: '已勾选的 ' + picked.size + ' 个节点',
+      selection: { filters: { ...current, ids: [...picked] } },
     }] : []),
     { label: '全部筛选结果（' + total.value + ' 个，含其他页）', selection: { filters: applied.value } },
     { label: '当前分类的所有节点', selection: { filters: current } },
   ]
 })
 const metadata = reactive({ tags: '', notes: '' })
-let version = 0
+const view = new AbortController()
+let listRequest: AbortController | undefined
 
 function makeFilters(): Filters {
   const { recommended, ascending, sort, enabled, ...fields } = form
@@ -160,29 +163,38 @@ function makeFilters(): Filters {
   return filters
 }
 
-async function load() {
-  const requestId = ++version
+async function load(nextPage = page.value, filters = applied.value): Promise<void> {
+  if (view.signal.aborted) return
+  listRequest?.abort()
+  const controller = new AbortController()
+  listRequest = controller
   loading.value = true
-  const params = filterParams({ ...applied.value, limit: pageSize, offset: (page.value - 1) * pageSize })
+  error.value = ''
+  const params = filterParams({ ...filters, limit: pageSize, offset: (nextPage - 1) * pageSize })
   try {
-    const data = await request<{ items: NetworkNode[]; total: number; regions?: RegionCount[]; filter_diagnostics?: RegionFilterDiagnostics }>('/api/nodes?' + params)
-    if (requestId !== version) return
+    const data = await request<{ items: NetworkNode[]; total: number; regions?: RegionCount[]; filter_diagnostics?: RegionFilterDiagnostics }>('/api/nodes?' + params, { signal: controller.signal })
+    if (controller.signal.aborted) return
+    const lastPage = Math.max(1, Math.ceil(data.total / pageSize))
+    if (nextPage > lastPage) return load(lastPage, filters)
+    // Commit the page and batch-action scope only with their matching rows.
+    if (filters !== applied.value) {
+      picked.clear()
+      applied.value = filters
+      void persistPreset(filters)
+    }
+    page.value = nextPage
     rows.value = data.items
     total.value = data.total
     filteredRegions.value = data.regions
     filterDiagnostics.value = data.filter_diagnostics
-    if (page.value > pages.value) page.value = pages.value
-  } catch (e) { if (requestId === version) error.value = errorMessage(e) }
-  finally { if (requestId === version) loading.value = false }
+  } catch (e) { if (!controller.signal.aborted) error.value = errorMessage(e) }
+  finally { if (!controller.signal.aborted) loading.value = false }
 }
 
 function apply() {
   if (filterForm.value && !filterForm.value.reportValidity()) return
-  error.value = ''; message.value = ''; picked.value = []
-  applied.value = makeFilters()
-  void persistPreset()
-  if (page.value === 1) void load()
-  else page.value = 1
+  message.value = ''
+  void load(1, makeFilters())
 }
 
 function clearSearch() {
@@ -220,16 +232,14 @@ async function restoreFilters() {
   applied.value = makeFilters()
 }
 
-function presetFilters() {
-  const current = makeFilters()
+function presetFilters(current: Filters) {
   return Object.fromEntries([...presetKeys, ...choiceKeys].filter(key => !(props.workspace === 'cdn' && key === 'ip_type') && current[key] != null &&
     (key !== 'ascending' || current[key]) && (key !== 'sort' || current[key] !== 'recent')).map(key => [key, current[key]!]))
 }
 
-async function persistPreset() {
-  if (restoringPreset.value || !filterForm.value?.checkValidity()) return
+async function persistPreset(filters: Filters) {
   presetError.value = ''
-  try { await writeFilterPreset(presetPath, { filters: presetFilters() }) }
+  try { await writeFilterPreset(presetPath, { filters: presetFilters(filters) }) }
   catch (e) { presetError.value = errorMessage(e) }
 }
 
@@ -253,7 +263,7 @@ function updateRetain(token?: string) {
       retainPreview.value = result
       return
     }
-    picked.value = []
+    picked.clear()
     modal.value = undefined
     message.value = mode === 'disable'
       ? `已保留 ${result.kept} 个启用节点，停用其余 ${result.removed} 个（可随时重新启用，不阻塞订阅刷新）。`
@@ -262,17 +272,20 @@ function updateRetain(token?: string) {
   }, true)
 }
 
-watch(page, () => { error.value = ''; void load() })
-
 function togglePage() {
-  const here = rows.value.map(row => row.id)
-  picked.value = allPicked.value ? picked.value.filter(id => !here.includes(id)) : [...new Set([...picked.value, ...here])]
+  const select = !allPicked.value
+  for (const row of rows.value) setPicked(row.id, select)
+}
+
+function setPicked(id: number, select: boolean) {
+  if (select) picked.add(id)
+  else picked.delete(id)
 }
 
 function open(kind: NonNullable<typeof modal.value>, target?: NetworkNode) {
   modalError.value = ''
   singleTarget.value = target
-  detection.scope = picked.value.length ? 'picked' : 'filtered'
+  detection.scope = picked.size ? 'picked' : 'filtered'
   detection.onlyExpired = true
   detection.onlyPassed = kind === 'quality' && props.workspace === 'turn' && !target
   const activeProtocols = applied.value.protocol
@@ -293,7 +306,7 @@ async function run(work: () => Promise<void>, isModal = false) {
 function start() {
   const kind = modal.value === 'quality' ? 'quality' : 'detect'
   const target = singleTarget.value
-  if (!target && detection.scope === 'picked' && !picked.value.length) {
+  if (!target && detection.scope === 'picked' && !picked.size) {
     modalError.value = '请先勾选至少一个节点。'
     return
   }
@@ -313,7 +326,7 @@ function start() {
 }
 
 function requestDeletePicked() {
-  if (!picked.value.length) return
+  if (!picked.size) return
   showDeleteConfirm.value = true
 }
 
@@ -323,7 +336,7 @@ function confirmDeletePicked() {
 }
 
 function mutate(action: 'enable' | 'disable' | 'delete' | 'metadata') {
-  if (!picked.value.length) return
+  if (!picked.size) return
   if (action === 'delete') {
     requestDeletePicked()
     return
@@ -332,15 +345,15 @@ function mutate(action: 'enable' | 'disable' | 'delete' | 'metadata') {
 }
 
 function executeMutate(action: 'enable' | 'disable' | 'delete' | 'metadata') {
-  if (!picked.value.length) return
+  if (!picked.size) return
   return run(async () => {
     const result = await send<{ changed: number }>('/api/nodes/actions', {
-      ids: picked.value,
+      ids: [...picked],
       action,
       confirm: action === 'delete',
       ...(action === 'metadata' ? { tags: metadata.tags.split(/[,，]/).map(tag => tag.trim()).filter(Boolean), notes: metadata.notes || null } : {}),
     })
-    if (action === 'delete') picked.value = []
+    if (action === 'delete') picked.clear()
     modal.value = undefined
     message.value = '已更新 ' + result.changed + ' 个节点。'
     await Promise.all([load(), refreshRegions()])
@@ -348,7 +361,7 @@ function executeMutate(action: 'enable' | 'disable' | 'delete' | 'metadata') {
 }
 
 function selectedFilters(scope: string) {
-  if (scope === 'picked') return { ids: [...picked.value], filters: { workspace: props.workspace } }
+  if (scope === 'picked') return { ids: [...picked], filters: { workspace: props.workspace } }
   return { filters: scope === 'all' ? { workspace: props.workspace } : applied.value }
 }
 
@@ -370,7 +383,7 @@ function deliveryDone(text: string) {
 }
 
 function refreshRegions() {
-  return request<typeof regions.value>('/api/nodes/regions?workspace=' + props.workspace).then(result => { regions.value = result }).catch(e => { error.value = errorMessage(e) })
+  return request<typeof regions.value>('/api/nodes/regions?workspace=' + props.workspace, { signal: view.signal }).then(result => { regions.value = result }).catch(e => { error.value = errorMessage(e) })
 }
 
 function qualityChecked() {
@@ -381,15 +394,20 @@ function qualityChecked() {
 onMounted(async () => {
   try { await restoreFilters() } catch (e) { presetError.value = errorMessage(e) }
   finally { await nextTick(); restoringPreset.value = false }
+  if (view.signal.aborted) return
   void load()
   void refreshRegions()
-  void request<Source[]>('/api/sources').then(result => { sources.value = result }).catch(e => { error.value = errorMessage(e) })
+  void request<Source[]>('/api/sources', { signal: view.signal }).then(result => { sources.value = result }).catch(e => { error.value = errorMessage(e) })
   if (props.workspace !== 'turn') {
-    void request<Summary>('/api/summary').then(result => { networkStatus.value = result.network_status }).catch(() => {})
+    void request<Summary>('/api/summary', { signal: view.signal }).then(result => { networkStatus.value = result.network_status }).catch(() => {})
   }
 })
 
-onUnmounted(() => window.clearTimeout(copyResetTimer))
+onUnmounted(() => {
+  view.abort()
+  listRequest?.abort()
+  window.clearTimeout(copyResetTimer)
+})
 </script>
 
 <template>
@@ -397,7 +415,7 @@ onUnmounted(() => window.clearTimeout(copyResetTimer))
     <header class="panel-heading">
       <div>
         <h2>节点列表</h2>
-        <p class="muted tabular">共 {{ total }} 个节点<span v-if="picked.length"> · 已选 {{ picked.length }} 个</span></p>
+        <p class="muted tabular">共 {{ total }} 个节点<span v-if="picked.size"> · 已选 {{ picked.size }} 个</span></p>
       </div>
       <div class="segmented" role="group" aria-label="节点分类">
         <button
@@ -495,22 +513,22 @@ onUnmounted(() => window.clearTimeout(copyResetTimer))
     <p v-if="message" class="notice" role="status">{{ message }}</p>
 
     <div class="toolbar table-actions">
-      <button type="button" class="button primary" :disabled="busy || !total" @click="open('detect')"><Play :size="15" aria-hidden="true" /> {{ workspace === 'turn' ? '批量 TURN 测试' : picked.length ? '测速所选节点' : '批量测速' }}</button>
-      <button type="button" class="button" :disabled="busy || !total" @click="open('quality')">查询 IP 质量</button>
+      <button type="button" class="button primary" :disabled="busy || loading || !total" @click="open('detect')"><Play :size="15" aria-hidden="true" /> {{ workspace === 'turn' ? '批量 TURN 测试' : picked.size ? '测速所选节点' : '批量测速' }}</button>
+      <button type="button" class="button" :disabled="busy || loading || !total" @click="open('quality')">查询 IP 质量</button>
       <button type="button" class="button" :disabled="busy || loading || !total" @click="delivery = 'copy'"><Copy :size="15" aria-hidden="true" /> 批量复制</button>
       <button type="button" class="button" :disabled="busy || loading || !total" @click="delivery = 'download'"><ArrowDownToLine :size="16" aria-hidden="true" /> 批量导出</button>
       <button v-if="hasFilter" type="button" class="button danger" :disabled="busy || loading || !total" @click="previewRetain">用筛选结果覆盖节点</button>
-      <template v-if="picked.length">
+      <template v-if="picked.size">
         <button type="button" class="button compact-btn desktop-only" :disabled="busy" @click="mutate('enable')">启用</button>
         <button type="button" class="button compact-btn desktop-only" :disabled="busy" @click="mutate('disable')">停用</button>
         <button type="button" class="button compact-btn desktop-only" :disabled="busy" @click="open('metadata')">加标签</button>
         <button type="button" class="button danger compact-btn desktop-only" :disabled="busy" @click="mutate('delete')">删除</button>
-        <button type="button" class="button quiet compact-btn desktop-only" @click="picked = []">取消勾选</button>
+        <button type="button" class="button quiet compact-btn desktop-only" @click="picked.clear()">取消勾选</button>
       </template>
     </div>
 
     <template v-if="rows.length">
-      <div class="table-wrap desktop-only">
+      <div v-if="desktop" class="table-wrap desktop-only">
         <table class="data-table">
           <thead>
             <tr>
@@ -528,7 +546,7 @@ onUnmounted(() => window.clearTimeout(copyResetTimer))
           <tbody v-for="group in rowGroups" :key="group.country ?? 'unknown'">
             <tr v-if="applied.sort === 'region'"><th class="region-heading" scope="rowgroup" :colspan="workspace === 'cdn' || workspace === 'all' ? 9 : 8">{{ countryLabel(group.country) }}</th></tr>
             <tr v-for="row in group.rows" :key="row.id">
-              <td><input v-model="picked" type="checkbox" :value="row.id" :aria-label="'选择 ' + row.name" /></td>
+              <td><input type="checkbox" :checked="picked.has(row.id)" :aria-label="'选择 ' + row.name" @change="setPicked(row.id, ($event.target as HTMLInputElement).checked)" /></td>
               <td>
                 <div class="node-cell-stack">
                   <button type="button" class="text-button" @click="detail = row.id">{{ row.name }}</button>
@@ -568,22 +586,22 @@ onUnmounted(() => window.clearTimeout(copyResetTimer))
         </table>
       </div>
 
-      <div class="mobile-select-all mobile-only">
+      <div v-if="!desktop" class="mobile-select-all mobile-only">
         <label class="check">
           <input type="checkbox" :checked="allPicked" aria-label="全选本页" @change="togglePage" />
           <span>全选本页（{{ rows.length }}）</span>
         </label>
-        <button v-if="picked.length" type="button" class="button quiet compact-btn" @click="picked = []">清空已选（{{ picked.length }}）</button>
+        <button v-if="picked.size" type="button" class="button quiet compact-btn" @click="picked.clear()">清空已选（{{ picked.size }}）</button>
       </div>
 
-      <div class="mobile-card-list mobile-only">
+      <div v-if="!desktop" class="mobile-card-list mobile-only">
         <template v-for="group in rowGroups" :key="group.country ?? 'unknown'">
           <div v-if="applied.sort === 'region'" class="mobile-region-header">{{ countryLabel(group.country) }}</div>
-          <article v-for="row in group.rows" :key="row.id" class="mobile-card" :class="{ selected: picked.includes(row.id) }">
+          <article v-for="row in group.rows" :key="row.id" class="mobile-card" :class="{ selected: picked.has(row.id) }">
             <div class="mobile-card-head">
               <div class="mobile-card-title-group">
                 <label class="checkbox-hit">
-                  <input v-model="picked" type="checkbox" :value="row.id" :aria-label="'选择 ' + row.name" />
+                  <input type="checkbox" :checked="picked.has(row.id)" :aria-label="'选择 ' + row.name" @change="setPicked(row.id, ($event.target as HTMLInputElement).checked)" />
                 </label>
                 <button type="button" class="text-button mobile-card-title" @click="detail = row.id">{{ row.name }}</button>
               </div>
@@ -633,13 +651,13 @@ onUnmounted(() => window.clearTimeout(copyResetTimer))
     <footer class="table-footer">
       <span>第 {{ page }} / {{ pages }} 页 · 每页 {{ pageSize }} 条</span>
       <div class="toolbar">
-        <button type="button" class="button icon-button" aria-label="上一页" :disabled="page <= 1 || loading" @click="page--"><ChevronLeft :size="18" aria-hidden="true" /></button>
-        <button type="button" class="button icon-button" aria-label="下一页" :disabled="page >= pages || loading" @click="page++"><ChevronRight :size="18" aria-hidden="true" /></button>
+        <button type="button" class="button icon-button" aria-label="上一页" :disabled="page <= 1 || loading" @click="load(page - 1)"><ChevronLeft :size="18" aria-hidden="true" /></button>
+        <button type="button" class="button icon-button" aria-label="下一页" :disabled="page >= pages || loading" @click="load(page + 1)"><ChevronRight :size="18" aria-hidden="true" /></button>
       </div>
     </footer>
 
-    <div v-if="picked.length" class="sticky-bottom-bar mobile-only" role="region" aria-label="批量节点操作">
-      <span class="sticky-bar-title">已选 {{ picked.length }} 项</span>
+    <div v-if="picked.size" class="sticky-bottom-bar mobile-only" role="region" aria-label="批量节点操作">
+      <span class="sticky-bar-title">已选 {{ picked.size }} 项</span>
       <div class="toolbar">
         <button type="button" class="button compact-btn" :disabled="busy" @click="mutate('enable')">启用</button>
         <button type="button" class="button compact-btn" :disabled="busy" @click="mutate('disable')">停用</button>
@@ -657,7 +675,7 @@ onUnmounted(() => window.clearTimeout(copyResetTimer))
     <form v-if="modal === 'detect' || modal === 'quality'" class="stack" @submit.prevent="start">
       <p v-if="singleTarget"><strong>{{ singleTarget.name }}</strong></p>
       <label v-else class="field">选择范围<select v-model="detection.scope">
-        <option v-if="picked.length" value="picked">已勾选的 {{ picked.length }} 个节点</option>
+        <option v-if="picked.size" value="picked">已勾选的 {{ picked.size }} 个节点</option>
         <option value="filtered">全部筛选结果（{{ total }} 个，包含其他页）</option>
         <option value="all">当前分类的所有节点</option>
       </select></label>
@@ -673,7 +691,7 @@ onUnmounted(() => window.clearTimeout(copyResetTimer))
       <p v-if="modal === 'quality'" class="muted">相同公网 IP 只查一次；网络用途分类取自已启用的查询服务。</p>
       <div class="dialog-actions">
         <button type="button" class="button" @click="modal = undefined">取消</button>
-        <button type="submit" class="button primary" :disabled="busy || (!singleTarget && detection.scope === 'picked' && !picked.length)">加入队列</button>
+        <button type="submit" class="button primary" :disabled="busy || (!singleTarget && detection.scope === 'picked' && !picked.size)">加入队列</button>
       </div>
     </form>
     <div v-else-if="modal === 'retain'" class="stack">
@@ -705,7 +723,7 @@ onUnmounted(() => window.clearTimeout(copyResetTimer))
 
   <ConfirmDialog
     v-if="showDeleteConfirm"
-    :title="'删除选中的 ' + picked.length + ' 个节点？'"
+    :title="'删除选中的 ' + picked.size + ' 个节点？'"
     message="所选节点将从列表中软删除移出，历史测速记录会保留，操作前会自动备份数据库。"
     detail="后续可在「设置 → 任务与限制」中恢复或彻底物理清除。"
     confirm-label="确认删除"
