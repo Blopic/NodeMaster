@@ -1,16 +1,34 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
+import ConfirmDialog from '../components/ConfirmDialog.vue'
 import { dateLabel, diagnosticLabel, request, send, sourceFileLinks, stateLabel, type Source, type SourceBatchReport } from '../api'
 
 const emit = defineEmits<{ task: [id: number]; batch: [] }>()
 const rows = ref<Source[]>([])
-const form = reactive({ name: '', kind: 'nodes', format: 'auto', content: '' })
+const form = reactive({ name: '', kind: 'cdn', format: 'auto', content: '' })
 const family = ref('both')
 const showForm = ref(false)
 const busy = ref(false)
 const error = ref('')
-const sourceKinds: Record<string, string> = { official: 'Cloudflare 官方网段', cdn: '优选 IP 来源', nodes: '节点与订阅' }
-const contentLabel = computed(() => form.kind === 'nodes' ? 'HTTPS 订阅、GitHub 文件链接或节点列表' : 'HTTPS 文件直链、IP、域名或 CIDR 网段')
+const pendingConfirm = ref<{
+  title: string
+  message: string
+  detail?: string
+  confirmLabel: string
+  danger?: boolean
+  run: () => Promise<void>
+} | null>(null)
+
+const sourceKinds: Record<string, string> = {
+  cdn: '优选 IP 来源',
+  nodes: '节点与订阅',
+  official: 'Cloudflare 官方网段',
+}
+const contentLabel = computed(() =>
+  form.kind === 'nodes'
+    ? 'HTTPS 订阅链接、GitHub 文件链接或节点清单（支持每行一个直链批量添加）'
+    : 'HTTPS 文件直链、IP、域名或 CIDR 网段（支持每行一个直链批量添加）',
+)
 
 async function action(work: () => Promise<void>) {
   busy.value = true
@@ -18,38 +36,58 @@ async function action(work: () => Promise<void>) {
   try { await work() } catch (e) { error.value = e instanceof Error ? e.message : '操作失败' }
   finally { busy.value = false }
 }
+
 async function load() { rows.value = await request<Source[]>('/api/sources') }
+
 function add() {
   return action(async () => {
     const official = form.kind === 'official'
     const content = form.content.trim()
     if (!official && content.includes('\n') && sourceFileLinks(content)) {
       const batch = await send<SourceBatchReport>('/api/sources/batch', {
-        name: form.name.trim().slice(0, 80), kind: form.kind, format: form.format, urls: content,
+        name: form.name.trim().slice(0, 80),
+        kind: form.kind,
+        format: form.format,
+        urls: content,
       })
-      if (!batch.task_id) throw new Error('没有可读取的直链。请检查链接或启用已有来源。')
+      if (!batch.task_id) throw new Error('没有可读取的新直链，请检查链接格式或启用已有来源。')
       form.name = ''; form.content = ''; showForm.value = false
       emit('task', batch.task_id)
       return
     }
-    const source = await send<{ id: number }>('/api/sources', { ...form, name: form.name.trim(), format: official ? 'cidr' : form.format,
-      content: official ? family.value : content })
+    const source = await send<{ id: number }>('/api/sources', {
+      ...form,
+      name: form.name.trim(),
+      format: official ? 'cidr' : form.format,
+      content: official ? family.value : content,
+    })
     form.name = ''; form.content = ''; showForm.value = false
     const result = await send<{ task_id: number }>('/api/sources/' + source.id + '/refresh')
     emit('task', result.task_id)
   })
 }
-function toggle(row: Source) { return action(async () => {
-  await send('/api/sources/' + row.id, { enabled: !row.enabled }, 'PATCH')
-  await load()
-}) }
-function remove(row: Source) { if (window.confirm('删除此来源及其关联？已导入的节点和历史检测结果会保留。')) return action(async () => {
-  await request('/api/sources/' + row.id, { method: 'DELETE' }); await load()
-}) }
-function refresh(row?: Source, restoreDeleted = false) {
-  if (restoreDeleted && !window.confirm(row
-    ? `重新导入「${row.name}」并恢复其中曾移出/淘汰的节点？`
-    : '刷新全部启用来源，并重新激活其中曾移出/淘汰的节点？')) return
+
+function toggle(row: Source) {
+  return action(async () => {
+    await send('/api/sources/' + row.id, { enabled: !row.enabled }, 'PATCH')
+    await load()
+  })
+}
+
+function requestRemove(row: Source) {
+  pendingConfirm.value = {
+    title: `删除来源「${row.name}」？`,
+    message: '此操作仅移除该订阅来源及其归属关联，已导入的节点和历史测速记录会继续保留。',
+    confirmLabel: '删除来源',
+    danger: true,
+    run: async () => {
+      await request('/api/sources/' + row.id, { method: 'DELETE' })
+      await load()
+    },
+  }
+}
+
+function executeRefresh(row?: Source, restoreDeleted = false) {
   return action(async () => {
     const result = row
       ? await send<{ task_id: number }>('/api/sources/' + row.id + '/refresh' + (restoreDeleted ? '?restore_deleted=true' : ''))
@@ -57,6 +95,31 @@ function refresh(row?: Source, restoreDeleted = false) {
     emit('task', result.task_id)
   })
 }
+
+function refresh(row?: Source, restoreDeleted = false) {
+  if (!restoreDeleted) return executeRefresh(row, false)
+  pendingConfirm.value = {
+    title: row ? `重导来源「${row.name}」并恢复旧节点？` : '重导全部启用来源并恢复旧节点？',
+    message: row
+      ? `将重新读取「${row.name}」，并重新激活该来源中曾移出（软删除）或被计划淘汰的节点。`
+      : '将刷新所有已启用来源，并重新激活其中曾移出（软删除）或被计划淘汰的节点。',
+    confirmLabel: '确认重导并恢复',
+    run: async () => {
+      const result = row
+        ? await send<{ task_id: number }>('/api/sources/' + row.id + '/refresh?restore_deleted=true')
+        : await send<{ task_id: number }>('/api/tasks', { kind: 'refresh', restore_deleted: true })
+      emit('task', result.task_id)
+    },
+  }
+}
+
+async function confirmPending() {
+  const current = pendingConfirm.value
+  if (!current) return
+  pendingConfirm.value = null
+  await action(current.run)
+}
+
 function sourceReportHint(row: Source) {
   const rep = row.report
   if (!rep) return ''
@@ -69,47 +132,108 @@ function sourceReportHint(row: Source) {
   if (rep.unchanged) parts.push('内容未变化')
   return parts.join(' · ')
 }
+
 onMounted(() => action(load))
 </script>
 
 <template>
-  <section class="panel">
+  <section class="panel stack">
     <div class="toolbar">
-      <button class="button primary" type="button" @click="showForm = !showForm">{{ showForm ? '关闭表单' : '添加来源' }}</button>
-      <button class="button" type="button" @click="emit('batch')">批量导入直链</button>
+      <button class="button primary" type="button" @click="showForm = !showForm">{{ showForm ? '收起添加表单' : '添加来源 / 直链' }}</button>
       <button class="button" type="button" :disabled="busy || !rows.some(row => row.enabled)" @click="refresh()">刷新启用来源</button>
-      <button class="button quiet" type="button" :disabled="busy || !rows.some(row => row.enabled)" @click="refresh(undefined, true)">重导启用来源（含已移出）</button>
+      <button class="button" type="button" :disabled="busy || !rows.some(row => row.enabled)" @click="refresh(undefined, true)">重导启用来源（含已移出）</button>
     </div>
-    <p v-if="error" role="alert">{{ error }}</p>
-    <form v-if="showForm" class="form-grid" @submit.prevent="add">
-      <label class="field">来源名称<input v-model="form.name" required maxlength="100" /></label>
-      <label class="field">来源类型<select v-model="form.kind" @change="form.format = 'auto'">
-        <option v-for="(label, kind) of sourceKinds" :key="kind" :value="kind">{{ label }}</option>
-      </select></label>
-      <label v-if="form.kind === 'official'" class="field">地址类型<select v-model="family">
-        <option value="both">IPv4 和 IPv6</option><option value="ipv4">仅 IPv4</option><option value="ipv6">仅 IPv6</option>
-      </select></label>
-      <label v-else class="field">文件格式<select v-model="form.format">
-        <option value="auto">自动识别</option><option value="txt">TXT</option><option value="csv">CSV</option>
-        <option value="json">JSON</option><option value="yaml">YAML</option><option v-if="form.kind === 'cdn'" value="cidr">本地 CIDR</option>
-      </select></label>
-      <label v-if="form.kind !== 'official'" class="field">{{ contentLabel }}<textarea v-model="form.content" required rows="4" maxlength="2048" spellcheck="false" autocomplete="off" /></label>
-      <div class="toolbar"><button class="button primary" :disabled="busy || !form.name.trim()">保存并读取节点</button></div>
+    <p v-if="error" class="error-text" role="alert">{{ error }}</p>
+
+    <form v-if="showForm" class="stack filter-group" @submit.prevent="add">
+      <div class="form-grid">
+        <label class="field">来源名称<input v-model="form.name" required maxlength="100" placeholder="例如：Cloudflare 官方优选源…" /></label>
+        <label class="field">来源类型<select v-model="form.kind" @change="form.format = 'auto'">
+          <option v-for="(label, kind) of sourceKinds" :key="kind" :value="kind">{{ label }}</option>
+        </select></label>
+        <label v-if="form.kind === 'official'" class="field span-2">地址类型<select v-model="family">
+          <option value="both">IPv4 和 IPv6</option><option value="ipv4">仅 IPv4</option><option value="ipv6">仅 IPv6</option>
+        </select></label>
+        <label v-else class="field span-2">文件格式<select v-model="form.format">
+          <option value="auto">自动识别</option><option value="txt">TXT</option><option value="csv">CSV</option>
+          <option value="json">JSON</option><option value="yaml">YAML</option><option v-if="form.kind === 'cdn'" value="cidr">本地 CIDR</option>
+        </select></label>
+        <label v-if="form.kind !== 'official'" class="field span-2">{{ contentLabel }}
+          <textarea v-model="form.content" required rows="4" maxlength="2048" spellcheck="false" autocomplete="off" placeholder="粘贴 HTTPS 链接（支持多行批量直链）或直接填入节点 / 网段文本…" />
+        </label>
+      </div>
+      <div class="toolbar">
+        <button type="submit" class="button primary" :disabled="busy || !form.name.trim()">保存并读取节点</button>
+        <button type="button" class="button" @click="emit('batch')">从文件批量上传直链…</button>
+        <button type="button" class="button quiet" @click="showForm = false">取消</button>
+      </div>
     </form>
-    <div v-if="rows.length" class="table-wrap"><table class="data-table">
-      <thead><tr><th>来源</th><th>类型</th><th>节点数</th><th>刷新结果</th><th>最近刷新</th><th>操作</th></tr></thead>
-      <tbody><tr v-for="row in rows" :key="row.id">
-        <td><strong>{{ row.name }}</strong><br/><small class="muted">{{ row.enabled ? '已启用' : '已暂停' }}</small></td>
-        <td>{{ sourceKinds[row.kind] ?? row.kind }}<small v-if="row.remote" class="muted block">HTTPS 直链</small></td><td>{{ row.node_count }}</td>
-        <td>{{ stateLabel(row.status) }}<small v-if="sourceReportHint(row)" class="muted block">{{ sourceReportHint(row) }}</small></td><td>{{ dateLabel(row.refreshed) }}</td>
-        <td><div class="toolbar">
-          <button class="button quiet" :disabled="busy || !row.enabled" @click="refresh(row)">刷新</button>
-          <button v-if="row.remote" class="button quiet" :disabled="busy || !row.enabled" title="重新激活该来源中曾移出或淘汰的节点" @click="refresh(row, true)">含已移出重导</button>
-          <button class="button quiet" :disabled="busy" @click="toggle(row)">{{ row.enabled ? '暂停' : '启用' }}</button>
-          <button class="button danger" :disabled="busy" @click="remove(row)">删除</button>
-        </div></td>
-      </tr></tbody>
-    </table></div>
-    <p v-else-if="!busy" class="empty-state">暂无来源。可添加 Cloudflare 官方网段，或导入自己维护的节点列表。</p>
+
+    <template v-if="rows.length">
+      <div class="table-wrap desktop-only">
+        <table class="data-table">
+          <thead><tr><th>来源</th><th>类型</th><th>节点数</th><th>刷新结果</th><th>最近刷新</th><th>操作</th></tr></thead>
+          <tbody>
+            <tr v-for="row in rows" :key="row.id">
+              <td>
+                <strong>{{ row.name }}</strong>
+                <small class="muted block">{{ row.enabled ? '已启用' : '已暂停' }}</small>
+              </td>
+              <td>{{ sourceKinds[row.kind] ?? row.kind }}<small v-if="row.remote" class="muted block">HTTPS 直链</small></td>
+              <td>{{ row.node_count }}</td>
+              <td>
+                <span class="state-chip" :data-state="row.status">{{ stateLabel(row.status) }}</span>
+                <small v-if="sourceReportHint(row)" class="muted block">{{ sourceReportHint(row) }}</small>
+              </td>
+              <td>{{ dateLabel(row.refreshed) }}</td>
+              <td>
+                <div class="toolbar">
+                  <button type="button" class="button quiet" :disabled="busy || !row.enabled" @click="refresh(row)">刷新</button>
+                  <button v-if="row.remote" type="button" class="button quiet" :disabled="busy || !row.enabled" title="重新激活该来源中曾移出或淘汰的节点" @click="refresh(row, true)">含已移出重导</button>
+                  <button type="button" class="button quiet" :disabled="busy" @click="toggle(row)">{{ row.enabled ? '暂停' : '启用' }}</button>
+                  <button type="button" class="button danger" :disabled="busy" @click="requestRemove(row)">删除</button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="mobile-card-list mobile-only">
+        <article v-for="row in rows" :key="row.id" class="mobile-card">
+          <div class="mobile-card-head">
+            <strong class="mobile-card-title">{{ row.name }}</strong>
+            <span class="state-chip" :data-state="row.enabled ? row.status : 'untested'">{{ row.enabled ? stateLabel(row.status) : '已暂停' }}</span>
+          </div>
+          <div class="mobile-card-metrics">
+            <span>{{ sourceKinds[row.kind] ?? row.kind }}<template v-if="row.remote"> · 直链</template></span>
+            <span>节点 <strong>{{ row.node_count }}</strong></span>
+          </div>
+          <small v-if="sourceReportHint(row)" class="muted">{{ sourceReportHint(row) }}</small>
+          <div class="mobile-card-foot">
+            <small class="muted">{{ dateLabel(row.refreshed) }}</small>
+            <div class="toolbar">
+              <button type="button" class="button compact-btn" :disabled="busy || !row.enabled" @click="refresh(row)">刷新</button>
+              <button v-if="row.remote" type="button" class="button compact-btn" :disabled="busy || !row.enabled" @click="refresh(row, true)">重导</button>
+              <button type="button" class="button compact-btn" :disabled="busy" @click="toggle(row)">{{ row.enabled ? '暂停' : '启用' }}</button>
+              <button type="button" class="button danger compact-btn" :disabled="busy" @click="requestRemove(row)">删除</button>
+            </div>
+          </div>
+        </article>
+      </div>
+    </template>
+    <p v-else-if="!busy" class="empty-state">暂无来源。可添加 Cloudflare 官方网段，或导入自己维护的节点订阅直链。</p>
   </section>
+
+  <ConfirmDialog
+    v-if="pendingConfirm"
+    :title="pendingConfirm.title"
+    :message="pendingConfirm.message"
+    :detail="pendingConfirm.detail"
+    :confirm-label="pendingConfirm.confirmLabel"
+    :danger="pendingConfirm.danger"
+    :busy="busy"
+    @confirm="confirmPending"
+    @cancel="pendingConfirm = null"
+  />
 </template>
