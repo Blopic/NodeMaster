@@ -28,7 +28,7 @@ ENV_FAILURE_ERRORS = frozenset({
     "udp_proxy_required", "proxy_connect_failed", "proxy_connect_rejected", "proxy_config_invalid",
     "relay_peer_dns_failed", "echo_unconfigured", "echo_family_mismatch",
     "relay_peer_unresolved", "relay_peer_non_public", "invalid_config",
-    "tcp_port_closed",
+    "tcp_port_closed", "local_network_unavailable", "local_resource_exhausted",
 })
 HARD_FAILURE_ERRORS = frozenset({
     "authentication", "tls_certificate", "tcp_relay_unsupported",
@@ -240,8 +240,21 @@ class Store:
             geo.close()
 
     async def run_async(self, operation: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-        """Run a synchronous Store operation outside the asyncio event loop."""
-        return await asyncio.to_thread(operation, *args, **kwargs)
+        """Run a Store operation off-loop and let any in-flight thread call finish on cancellation."""
+        worker = asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs))
+        try:
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            # asyncio.to_thread cannot stop a running thread. Wait before the caller
+            # records a terminal task state or closes its event loop around a DB write.
+            while not worker.done():
+                try:
+                    await asyncio.shield(worker)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            raise
 
     @staticmethod
     def _normalize_app_settings(values: Any) -> Any:
@@ -347,6 +360,8 @@ class Store:
                         if isinstance(opts, dict) and (opts.get("username") or opts.get("password")):
                             db.execute("UPDATE nodes SET has_auth=1 WHERE id=?", (row["id"],))
                 db.execute(f"PRAGMA user_version={number}")
+            # The primary key starts with scope, but node lists look up ranks across scopes.
+            db.execute("CREATE INDEX IF NOT EXISTS recommendations_node_result ON recommendations(node_id,result_id)")
             self._backfill_edge_locations(db)
 
     @staticmethod
@@ -697,10 +712,12 @@ class Store:
                            connection: sqlite3.Connection | None = None) -> dict[int, dict[str, dict[str, Any]]]:
         if not node_ids:
             return {}
-        sql = """SELECT r.id,r.node_id,r.level,r.status,r.data,r.tested
-                 FROM results r JOIN tasks t ON t.id=r.task_id
-                 WHERE t.state='completed' AND r.level='full' AND r.node_id IN (SELECT value FROM json_each(?))
-                 ORDER BY r.id DESC"""
+        # Keep only the latest TCP and UDP payloads per node. Legacy full results default to echo.
+        sql = """SELECT id,node_id,status,data,tested FROM results WHERE id IN (
+                     SELECT MAX(r.id) FROM results r JOIN tasks t ON t.id=r.task_id
+                     WHERE t.state='completed' AND r.level='full' AND r.node_id IN (SELECT value FROM json_each(?))
+                     GROUP BY r.node_id, CASE json_extract(r.data,'$.target.relay_mode') WHEN 'tcp' THEN 1 ELSE 0 END
+                 ) ORDER BY id DESC"""
         values = (canonical_json(node_ids),)
         if connection is None:
             with self.connect() as db:
@@ -712,14 +729,10 @@ class Store:
             data = json.loads(row["data"])
             target = data.get("target") or {}
             mode = target.get("relay_mode")
-            if row["level"] == "full" and mode not in {"echo", "stun", "tcp"}:
-                mode = "echo"
             if mode not in {"echo", "stun", "tcp"}:
-                continue
+                mode = "echo"
             key = "tcp" if mode == "tcp" else "udp"
             capabilities = result.setdefault(row["node_id"], {})
-            if key in capabilities:
-                continue
             samples = data.get("samples") or []
             error = next((sample.get("error") or sample.get("binding_error") for sample in samples
                           if sample.get("error") or sample.get("binding_error")), None)
@@ -733,10 +746,33 @@ class Store:
     def list_nodes(self, filters: dict[str, Any], limit: int = 50, offset: int = 0, *,
                    result_levels: tuple[str, ...] = (), result_task: int | None = None,
                    connection: sqlite3.Connection | None = None) -> dict[str, Any]:
-        settings = self._settings(connection)
-        location_priority = settings.location_priority
+        offset = max(0, offset)
+        post_filter = bool(filters.get("region_latency_limits") or filters.get("per_region_limit")
+                           or filters.get("relay_mode"))
+        connection_context = nullcontext(connection) if connection is not None else self.connect()
+        with connection_context as db:
+            # Pin settings, count, page and capabilities to one WAL snapshot. Retain already owns its transaction.
+            if connection is None:
+                db.execute("BEGIN")
+            query_limit, query_offset = (-1, 0) if post_filter else (limit, max(0, offset))
+            count, items = self._node_page(db, filters, query_limit, query_offset, result_levels, result_task)
+            turn_ids = [row["id"] for row in items if row["protocol"] in {"turn", "turns"}]
+            capabilities = self.relay_capabilities(turn_ids, connection=db) if turn_ids else {}
+        for item in items:
+            item["has_auth"] = bool(item.get("has_auth"))
+            item["relay_capabilities"] = capabilities.get(item["id"], {})
+            if not item.get("relay_mode") and item["relay_capabilities"]:
+                latest = next(iter(item["relay_capabilities"].values()))
+                item["relay_mode"] = latest.get("mode")
+        if not post_filter:
+            return {"total": count, "items": items}
+        return self._filter_node_page(items, filters, limit, offset)
+
+    def _node_page(self, db: sqlite3.Connection, filters: dict[str, Any], limit: int, offset: int,
+                   result_levels: tuple[str, ...], result_task: int | None) -> tuple[int, list[dict[str, Any]]]:
+        location_priority = self._settings(db).location_priority
         location_sql, _, alternate_location_sql = location_expressions(location_priority)
-        where, params = self.filters(filters, location_priority=location_priority, connection=connection)
+        where, params = self.filters(filters, location_priority=location_priority, connection=db)
         sort = {"name": "n.name COLLATE NOCASE", "latency": "r.latency", "speed": "r.speed", "score": "r.score",
                 "success": "r.success_rate", "jitter": "r.jitter", "quality": "q.score", "recent": "n.id"}.get(filters.get("sort"), "n.id")
         direction = "ASC" if filters.get("ascending") else "DESC"
@@ -755,13 +791,7 @@ class Store:
                 ORDER BY sample.id DESC LIMIT 1)""")
             params[:0] = [canonical_json(result_levels), result_task, result_task]
         base = f"{joins} WHERE {where}"
-        post_filter = bool(filters.get("region_latency_limits") or filters.get("per_region_limit")
-                           or filters.get("relay_mode"))
-        connection_context = nullcontext(connection) if connection is not None else self.connect()
-        with connection_context as db:
-            query_limit, query_offset = (-1, 0) if post_filter else (limit, offset)
-            count = db.execute("SELECT count(*) " + base, params).fetchone()[0]
-            rows = db.execute(f"""SELECT n.id,n.name,n.protocol,n.host,n.port,n.transport,n.notes,n.tags,n.created,n.enabled,
+        rows = db.execute(f"""SELECT n.id,n.name,n.protocol,n.host,n.port,n.transport,n.notes,n.tags,n.created,n.enabled,
                       n.fail_streak,n.cooldown_until,n.lifecycle,n.has_auth,
                       {NODE_STATUS} AS status,
                       r.level,r.scope,r.score,r.latency,r.speed,r.success_rate,r.jitter,r.tested,q.score AS quality_score,
@@ -777,17 +807,17 @@ class Store:
                       (SELECT MAX(a.tested) FROM results a JOIN tasks t ON t.id=a.task_id
                        WHERE a.node_id=n.id AND a.status='passed' AND t.state='completed') AS last_available,
                       (SELECT p.ranking FROM recommendations p WHERE p.node_id=n.id AND p.result_id=r.id) AS rank
-                    {base} ORDER BY {order} LIMIT ? OFFSET ?""", (*params, query_limit, query_offset))
-            items = [unpack(row, "tags", "source_names", "location", "database_location",
-                             "alternate_location") for row in rows]
-            turn_ids = [row["id"] for row in items if row["protocol"] in {"turn", "turns"}]
-            capabilities = self.relay_capabilities(turn_ids, connection=db) if turn_ids else {}
-        for item in items:
-            item["has_auth"] = bool(item.get("has_auth"))
-            item["relay_capabilities"] = capabilities.get(item["id"], {})
-            if not item.get("relay_mode") and item["relay_capabilities"]:
-                latest = next(iter(item["relay_capabilities"].values()))
-                item["relay_mode"] = latest.get("mode")
+                    {base} ORDER BY {order} LIMIT ? OFFSET ?""", (*params, limit, offset))
+        items = [unpack(row, "tags", "source_names", "location", "database_location",
+                        "alternate_location") for row in rows]
+        # A short page gives the total unless the requested offset is past the end.
+        if limit != 0 and (limit < 0 or len(items) < limit) and (items or offset == 0):
+            return offset + len(items), items
+        return db.execute("SELECT count(*) " + base, params).fetchone()[0], items
+
+    @staticmethod
+    def _filter_node_page(items: list[dict[str, Any]], filters: dict[str, Any], limit: int,
+                          offset: int) -> dict[str, Any]:
         if filters.get("relay_mode"):
             mode = filters["relay_mode"]
             requested_status = filters.get("status")
@@ -801,16 +831,10 @@ class Store:
                 capability = values.get(key, {})
                 return capability.get("status") in statuses and capability.get("mode") == mode
             items = [item for item in items if mode_passes(item)]
-        all_items = items
-        if post_filter:
-            before_region = items
-            items = filter_region_rows(before_region, filters)
-            all_items = items
-            total = len(items)
-            if limit >= 0:
-                items = items[offset:offset + limit]
-        else:
-            total = count
+        before_region = items
+        all_items = filter_region_rows(before_region, filters)
+        total = len(all_items)
+        items = all_items[offset:offset + limit] if limit >= 0 else all_items
         result = {"total": total, "items": items}
         if filters.get("region_latency_limits") or filters.get("per_region_limit"):
             counts: dict[str, int] = {}
@@ -829,9 +853,11 @@ class Store:
         return result
 
     def node_regions(self, workspace: str | None = None) -> list[dict[str, Any]]:
-        _, node_country, _ = location_expressions(self._settings().location_priority)
-        where, params = self.filters({"workspace": workspace}, location_priority=self._settings().location_priority)
         with self.connect() as db:
+            db.execute("BEGIN")
+            priority = self._settings(db).location_priority
+            _, node_country, _ = location_expressions(priority)
+            where, params = self.filters({"workspace": workspace}, location_priority=priority)
             rows = db.execute(f"""SELECT {node_country} AS country, count(*) AS count
                                {NODE_JOINS} WHERE {where} GROUP BY country COLLATE NOCASE
                                ORDER BY country IS NULL, country COLLATE NOCASE""", params)
@@ -1049,6 +1075,27 @@ class Store:
         options, original = self.decrypt(row["secret"])
         return Node(row["name"], row["protocol"], row["host"], row["port"], row["transport"],
                     options, original, row["notes"], json.loads(row["tags"]), row["id"])
+
+    def get_nodes(self, node_ids: list[int], include_deleted: bool = False) -> dict[int, Node]:
+        """Load multiple nodes and decrypt their configurations with one SQLite connection."""
+        if not node_ids:
+            return {}
+        if any(type(node_id) is not int or not 1 <= node_id <= 2**63 - 1 for node_id in node_ids):
+            raise ValueError("节点 ID 无效")
+        selected = canonical_json(list(dict.fromkeys(node_ids)))
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT * FROM nodes
+                   WHERE id IN (SELECT value FROM json_each(?)) AND (deleted IS NULL OR ?)
+                   ORDER BY id""",
+                (selected, include_deleted),
+            ).fetchall()
+        nodes = {}
+        for row in rows:
+            options, original = self.decrypt(row["secret"])
+            nodes[row["id"]] = Node(row["name"], row["protocol"], row["host"], row["port"], row["transport"],
+                                     options, original, row["notes"], json.loads(row["tags"]), row["id"])
+        return nodes
 
     def export_nodes(self, rows: list[dict[str, Any]], sensitive: bool) -> list[Node]:
         secrets = {}

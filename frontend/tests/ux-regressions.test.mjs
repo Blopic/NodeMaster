@@ -39,6 +39,33 @@ test('three-state theme engine supports system, light, and dark with theme-color
   assert.match(styleCss, /@media \(max-width: 859px\)\s*\{\s*\.desktop-only\s*\{\s*display:\s*none\s*!important;/)
 })
 
+test('large responsive lists mount one representation and cancel page-scoped requests', async () => {
+  const [nodes, overview, tasks, responsive] = await Promise.all([
+    readFile(new URL('../src/views/NodesView.vue', import.meta.url), 'utf8'),
+    readFile(new URL('../src/views/OverviewView.vue', import.meta.url), 'utf8'),
+    readFile(new URL('../src/views/TasksView.vue', import.meta.url), 'utf8'),
+    readFile(new URL('../src/useDesktop.ts', import.meta.url), 'utf8'),
+  ])
+
+  assert.match(responsive, /matchMedia\('\(min-width: 860px\)'\)/)
+  assert.match(responsive, /addEventListener\('change'/)
+  assert.match(responsive, /removeEventListener\('change'/)
+  for (const [name, source] of [['NodesView', nodes], ['OverviewView', overview], ['TasksView', tasks]]) {
+    assert.match(source, /v-if="desktop" class="table-wrap desktop-only"/, name + ' should mount its table only on desktop')
+    assert.match(source, /mobile-card-list mobile-only/, name + ' should retain its mobile card layout')
+    assert.match(source, /new AbortController\(\)/, name + ' should own and cancel page-scoped requests')
+    assert.match(source, /view\.abort\(\)/, name + ' should abort requests when unmounted')
+  }
+  assert.match(nodes, /shallowRef<NetworkNode\[]>\(\[\]\)/)
+  assert.match(nodes, /controller\.signal\.aborted/)
+  assert.match(nodes, /const lastPage = Math\.max\(1, Math\.ceil\(data\.total \/ pageSize\)\)/)
+  assert.match(nodes, /if \(filters !== applied\.value\)\s*\{\s*picked\.clear\(\)/)
+  assert.match(overview, /shallowRef<Suggestion\[]>\(\[\]\)/)
+  assert.match(tasks, /shallowRef<Task\[]>\(\[\]\)/)
+  assert.match(tasks, /shallowRef<Task>\(\)/)
+  assert.match(tasks, /return onlyProblems\.value \? rows\.filter/)
+})
+
 test('UX bug fixes: ImportDialog workspace alignment & GB18030 fallback, RegionLatencyInput empty select guard, NodesView 3-tab loop', async () => {
   const importDialog = await readFile(new URL('../src/components/ImportDialog.vue', import.meta.url), 'utf8')
   const regionInput = await readFile(new URL('../src/components/RegionLatencyInput.vue', import.meta.url), 'utf8')

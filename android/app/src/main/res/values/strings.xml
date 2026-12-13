@@ -10,6 +10,7 @@
     <string name="vpn_banner_text">检测到已开启 VPN：建议在代理软件中将 NodeMaster 设为分应用绕过/直连以保证测速准确；如需拉取境外订阅或查询 IP 质量，可在 NodeMaster 设置中填写本地代理地址（如 http://127.0.0.1:7890）。</string>
     <string name="vpn_banner_dismiss">关闭</string>
     <string name="loading_starting">正在启动 NodeMaster 本地后端…</string>
+    <string name="renderer_failed">页面渲染进程已退出，请点击重新启动以恢复页面。</string>
     <string name="btn_retry">重新启动</string>
     <string name="btn_export_log">导出排错日志</string>
     <string name="toast_copied">已复制到剪贴板</string>

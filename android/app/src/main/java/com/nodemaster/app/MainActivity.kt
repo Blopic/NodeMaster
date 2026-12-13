@@ -18,9 +18,11 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Message
 import android.view.View
+import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.JsResult
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -87,6 +89,8 @@ class MainActivity : AppCompatActivity() {
     private var vpnNetworkCallback: ConnectivityManager.NetworkCallback? = null
     private var backCheckInFlight = false
     private var activeJsDialog: AlertDialog? = null
+    private var rendererRetryRequired = false
+    private var pageLoadDeferred = false
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -182,6 +186,7 @@ class MainActivity : AppCompatActivity() {
             vpnBanner.visibility = View.GONE
         }
         retryButton.setOnClickListener {
+            rendererRetryRequired = false
             startBackendService()
         }
         exportLogButton.setOnClickListener {
@@ -194,6 +199,14 @@ class MainActivity : AppCompatActivity() {
         startBackendService()
     }
 
+    override fun onStart() {
+        super.onStart()
+        if (pageLoadDeferred) {
+            pageLoadDeferred = false
+            renderServerState(NodeMasterService.currentState)
+        }
+    }
+
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         applyThemeAppearance(newConfig)
@@ -202,16 +215,20 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         NodeMasterService.removeListener(serverStateListener)
         unregisterVpnMonitor()
-        activeJsDialog?.dismiss()
-        activeJsDialog = null
         pendingSaveContent = null
-        filePathCallback?.onReceiveValue(null)
-        filePathCallback = null
-        webView.removeJavascriptInterface("AndroidBridge")
-        webView.stopLoading()
-        webView.destroy()
+        disposeWebView(webView)
         ioExecutor.shutdown()
         super.onDestroy()
+    }
+
+    private fun disposeWebView(view: WebView) {
+        activeJsDialog?.dismiss()
+        activeJsDialog = null
+        filePathCallback?.onReceiveValue(null)
+        filePathCallback = null
+        backCheckInFlight = false
+        (view.parent as? ViewGroup)?.removeView(view)
+        view.destroy()
     }
 
     private fun applyThemeAppearance(config: Configuration) {
@@ -276,6 +293,11 @@ class MainActivity : AppCompatActivity() {
                 showLoading(getString(R.string.loading_starting))
             }
             is NodeMasterService.ServerState.Running -> {
+                if (pageLoadDeferred) return
+                if (rendererRetryRequired) {
+                    showError(getString(R.string.renderer_failed))
+                    return
+                }
                 activePort = state.port
                 activeToken = state.authToken
                 val sessionKey = "${state.sessionId}:${state.port}:${state.authToken}"
@@ -283,8 +305,7 @@ class MainActivity : AppCompatActivity() {
                     loadedSessionKey = sessionKey
                     val url = "http://127.0.0.1:${state.port}/?token=${Uri.encode(state.authToken)}"
                     webView.loadUrl(url)
-                } else if (webView.visibility != View.VISIBLE) {
-                    webView.visibility = View.VISIBLE
+                } else if (webView.visibility == View.VISIBLE) {
                     loadingOverlay.visibility = View.GONE
                 }
             }
@@ -366,6 +387,28 @@ class MainActivity : AppCompatActivity() {
         webView.addJavascriptInterface(AndroidBridge(), "AndroidBridge")
 
         webView.webViewClient = object : WebViewClient() {
+            override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                if (view !== webView || isDestroyed) return true
+                val parent = view.parent as? ViewGroup ?: return true
+                val index = parent.indexOfChild(view)
+                val params = view.layoutParams
+                // A crash can repeat on loading the same page. Only auto-reload after OS eviction.
+                rendererRetryRequired = detail.didCrash() || view.visibility != View.VISIBLE
+                pageLoadDeferred = !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
+                loadedSessionKey = ""
+                disposeWebView(view)
+                webView = WebView(this@MainActivity).apply {
+                    id = R.id.webView
+                    visibility = View.INVISIBLE
+                }
+                parent.addView(webView, index, params)
+                applyThemeAppearance(resources.configuration)
+                setupWebView()
+                showLoading(getString(R.string.loading_starting))
+                renderServerState(NodeMasterService.currentState)
+                return true
+            }
+
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val uri = request?.url ?: return true
                 if (isAllowedLocalUrl(uri)) {
@@ -400,6 +443,7 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
+                if (view !== webView || isDestroyed) return
                 CookieManager.getInstance().flush()
                 if (activePort > 0 && isAllowedLocalUrl(url?.let(Uri::parse))) {
                     webView.visibility = View.VISIBLE
@@ -484,6 +528,11 @@ class MainActivity : AppCompatActivity() {
                 val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
                 val tempWebView = WebView(this@MainActivity)
                 tempWebView.webViewClient = object : WebViewClient() {
+                    override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                        view.destroy()
+                        return true
+                    }
+
                     override fun shouldOverrideUrlLoading(v: WebView?, request: WebResourceRequest?): Boolean {
                         val target = request?.url
                         if (target != null) {
@@ -532,7 +581,9 @@ class MainActivity : AppCompatActivity() {
                 if (backCheckInFlight) return
                 backCheckInFlight = true
                 val js = "(function(){var ds=document.querySelectorAll('dialog[open]');if(!ds.length)return false;var top=ds[ds.length-1];top.dispatchEvent(new Event('cancel',{cancelable:true}));return true;})()"
-                webView.evaluateJavascript(js) { raw ->
+                val currentView = webView
+                currentView.evaluateJavascript(js) { raw ->
+                    if (currentView !== webView) return@evaluateJavascript
                     backCheckInFlight = false
                     if (isFinishing || isDestroyed) return@evaluateJavascript
                     if (raw == "true") return@evaluateJavascript

@@ -272,6 +272,35 @@ def test_dns_injection_and_fallback():
     assert list(dns.resolver.default_resolver.nameservers) == ["223.5.5.5", "1.1.1.1"]
 
 
+def test_duplicate_network_event_preserves_resolver(monkeypatch):
+    import dns.resolver
+
+    monkeypatch.setattr(dns.resolver, "default_resolver", None)
+    android_entry.update_dns(["2001:db8::1", "192.0.2.1"])
+    first = dns.resolver.default_resolver
+    assert first is not None
+    android_entry.update_dns(["2001:db8:0::1", "192.0.2.1", "192.0.2.1"])
+    assert dns.resolver.default_resolver is first
+    android_entry.update_dns(["192.0.2.1", "2001:db8::1"])
+    assert dns.resolver.default_resolver is not first
+    assert list(dns.resolver.default_resolver.nameservers) == ["192.0.2.1", "2001:db8::1"]
+
+
+def test_listen_failure_releases_local_socket(monkeypatch):
+    class FailingSocket(socket.socket):
+        def listen(self, backlog):
+            raise OSError("listen failed")
+
+    sock = FailingSocket()
+    monkeypatch.setattr(socket, "socket", lambda *args: sock)
+    try:
+        with pytest.raises(OSError, match="listen failed"):
+            android_entry._bind_local_socket(0)
+        assert sock.fileno() == -1
+    finally:
+        sock.close()
+
+
 def test_ifaddr_selinux_guard(monkeypatch):
     import ifaddr
 

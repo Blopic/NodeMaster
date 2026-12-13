@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, shallowRef, watch } from 'vue'
+import { useDesktop } from '../useDesktop'
 import { Activity, ArrowDownToLine, ArrowRight, Check, ChevronLeft, ChevronRight, CircleCheck, Cloud, Copy, ListFilter, Network, Radio, Upload } from 'lucide-vue-next'
 import FilterChoices from '../components/FilterChoices.vue'
 import ExportDialog from '../components/ExportDialog.vue'
@@ -13,7 +14,8 @@ const stats = ref<Summary>()
 const tasks = ref<Task[]>([])
 const error = ref('')
 type Suggestion = NetworkNode & { combined_score?: number; recommendation_parts?: Partial<RecommendationWeights> }
-const suggestions = ref<Suggestion[]>([])
+const desktop = useDesktop()
+const suggestions = shallowRef<Suggestion[]>([])
 const suggestionTotal = ref(0)
 const suggestionError = ref('')
 const filterDiagnostics = ref<RegionFilterDiagnostics>()
@@ -96,7 +98,8 @@ const deliveryScopes = computed(() => [
   }] : []),
 ])
 
-let suggestionRequest = 0
+const view = new AbortController()
+let suggestionRequest: AbortController | undefined
 let timer = 0
 let polling = false
 
@@ -143,7 +146,7 @@ const distributionRects = computed(() => {
 
 function scheduleNextPoll() {
   window.clearTimeout(timer)
-  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+  if (view.signal.aborted || document.visibilityState === 'hidden') return
   const delay = active.value > 0 ? 4000 : 15000
   timer = window.setTimeout(async () => {
     await reload()
@@ -160,10 +163,13 @@ function onVisibilityChange() {
 }
 
 async function reload() {
-  if (polling) return
+  if (polling || view.signal.aborted) return
   polling = true
   try {
-    [stats.value, tasks.value] = await Promise.all([request<Summary>('/api/summary'), request<Task[]>('/api/tasks?summary=true')])
+    const options = { signal: view.signal }
+    const [summary, recent] = await Promise.all([request<Summary>('/api/summary', options), request<Task[]>('/api/tasks?summary=true', options)])
+    stats.value = summary
+    tasks.value = recent
     error.value = ''
   } catch (e) { error.value = errorMessage(e) }
   finally { polling = false }
@@ -177,14 +183,16 @@ async function persistCurrentPreset(query: ReturnType<typeof makeQuery>) {
 }
 
 async function recommend(query: typeof applied.value, nextPage: number) {
-  const latestRequest = ++suggestionRequest
+  suggestionRequest?.abort()
+  const controller = new AbortController()
+  suggestionRequest = controller
   suggestionBusy.value = true
   suggestionError.value = ''
   deliveryMessage.value = ''
   try {
     const params = filterParams({ group: query.group, mode: query.mode, offset: query.offset, ...query.filters })
-    const data = await request<{ total: number; items: Suggestion[]; page_size: number; weights?: RecommendationWeights; filter_diagnostics?: RegionFilterDiagnostics }>('/api/suggestions?' + params)
-    if (latestRequest === suggestionRequest) {
+    const data = await request<{ total: number; items: Suggestion[]; page_size: number; weights?: RecommendationWeights; filter_diagnostics?: RegionFilterDiagnostics }>('/api/suggestions?' + params, { signal: controller.signal })
+    if (!controller.signal.aborted) {
       const lastPage = Math.max(1, Math.ceil(data.total / data.page_size))
       if (nextPage > lastPage) {
         void recommend({ ...query, offset: (lastPage - 1) * data.page_size }, lastPage)
@@ -198,8 +206,8 @@ async function recommend(query: typeof applied.value, nextPage: number) {
       filterDiagnostics.value = data.filter_diagnostics
       applied.value = query
     }
-  } catch (e) { if (latestRequest === suggestionRequest) { suggestionError.value = errorMessage(e); suggestions.value = [] } }
-  finally { if (latestRequest === suggestionRequest) suggestionBusy.value = false }
+  } catch (e) { if (!controller.signal.aborted) { suggestionError.value = errorMessage(e); suggestions.value = [] } }
+  finally { if (!controller.signal.aborted) suggestionBusy.value = false }
 }
 
 function applyRecommendations() {
@@ -237,7 +245,7 @@ async function copyAddress(row: NetworkNode) {
 async function loadRegions(current: SuggestionGroup) {
   regionOptions.value = []
   try {
-    const regions = await request<{ country: string | null; count: number }[]>('/api/nodes/regions?workspace=' + (current === 'cdn' ? 'cdn' : 'turn'))
+    const regions = await request<{ country: string | null; count: number }[]>('/api/nodes/regions?workspace=' + (current === 'cdn' ? 'cdn' : 'turn'), { signal: view.signal })
     if (current === group.value) regionOptions.value = regions.map(row => ({ value: row.country ?? 'unknown', label: countryLabel(row.country) }))
   } catch (e) { if (current === group.value) suggestionError.value = errorMessage(e) }
 }
@@ -265,17 +273,21 @@ async function restorePreset(current: SuggestionGroup) {
 onMounted(async () => {
   document.addEventListener('visibilitychange', onVisibilityChange)
   await reload()
+  if (view.signal.aborted) return
   scheduleNextPoll()
   const restored = await Promise.allSettled(groups.map(restorePreset))
   const failure = restored.find(result => result.status === 'rejected')
   if (failure?.status === 'rejected') presetError.value = errorMessage(failure.reason)
   await nextTick()
+  if (view.signal.aborted) return
   restoringPresets.value = false
   void recommend({ ...makeQuery(), offset: 0 }, 1)
   void loadRegions(group.value)
 })
 
 onUnmounted(() => {
+  view.abort()
+  suggestionRequest?.abort()
   document.removeEventListener('visibilitychange', onVisibilityChange)
   window.clearTimeout(timer)
   window.clearTimeout(copyResetTimer)
@@ -434,7 +446,7 @@ onUnmounted(() => {
     <template v-else-if="suggestions.length">
       <p class="muted" role="status">已显示 {{ suggestions.length }} 个，共 {{ suggestionTotal }} 个符合条件</p>
 
-      <div class="table-wrap desktop-only">
+      <div v-if="desktop" class="table-wrap desktop-only">
         <table class="data-table">
           <thead>
             <tr>
@@ -483,7 +495,7 @@ onUnmounted(() => {
         </table>
       </div>
 
-      <div class="mobile-card-list mobile-only">
+      <div v-else class="mobile-card-list mobile-only">
         <article v-for="(row, index) in suggestions" :key="row.id" class="mobile-card">
           <div class="mobile-card-head">
             <button type="button" class="text-button mobile-card-title" @click="detail = row.id">#{{ applied.offset + index + 1 }} · {{ row.name }}</button>

@@ -19,7 +19,8 @@ from aioice import stun, turn
 
 from .config import Settings
 from .nodes import TURN_TYPES, Node, canonical_json, clean_host
-from .probe_proxy import ProbeProxyError, direct_probe, open_probe_stream, open_udp_probe
+from .probe_proxy import (ProbeProxyError, close_probe_stream, direct_probe, local_probe_error,
+                          open_probe_stream, open_udp_probe, settle_task)
 from .sources import fake_address
 from .turn_tcp import probe_tcp_peer, resolve_tcp_target, turn_tcp_sample
 
@@ -67,6 +68,8 @@ def classify(exc: BaseException) -> str:
         return "tls_failed"
     if isinstance(exc, (h11.ProtocolError, stun.TransactionError)):
         return "protocol_error"
+    if local_error := local_probe_error(exc):
+        return local_error
     if isinstance(exc, OSError):
         return "network_error"
     return "invalid_config"
@@ -176,11 +179,7 @@ async def cdn_sample(node: Node, settings: Settings, row: dict[str, Any], contex
             row["speed_mbps"] = round(count * 8 / max(1, download_ms) / 1_000, 3)
         return True
     finally:
-        if writer is not None:
-            writer.close()
-            with suppress(OSError, TimeoutError):
-                async with asyncio.timeout(0.3):
-                    await writer.wait_closed()
+        await close_probe_stream(writer)
 
 
 class ObservedTurn:
@@ -224,6 +223,10 @@ class ObservedTurn:
         await self.request_with_retry(request)
         self.permission_peer = peer
 
+    def error_received(self, exc: OSError) -> None:
+        if local_error := local_probe_error(exc):
+            self.observed["local_transport_error"] = local_error
+
     def send_indication(self, data: bytes, peer: tuple[str, int]) -> None:
         message = stun.Message(stun.Method.SEND, stun.Class.INDICATION)
         message.attributes.update({"XOR-PEER-ADDRESS": peer, "DATA": data})
@@ -261,6 +264,7 @@ class RelayReceiver(asyncio.DatagramProtocol):
         self.binding = stun.Message(stun.Method.BINDING, stun.Class.REQUEST) if mode == "stun" else None
         self.payload = bytes(self.binding) if self.binding else secrets.token_bytes(24)
         self.received = asyncio.get_running_loop().create_future()
+        self.error: str | None = None
 
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
         if self.received.done() or self.peer != addr[:2]:
@@ -285,12 +289,15 @@ class RelayReceiver(asyncio.DatagramProtocol):
             self.received.set_result(False)
 
     def error_received(self, exc: Exception) -> None:
+        self.error = local_probe_error(exc)
         self.connection_lost(exc)
 
 
 async def relay_peer(host: str, port: int, timeout: float, family: int = socket.AF_UNSPEC) -> tuple[str, int]:
     async with asyncio.timeout(timeout):
         addresses = await asyncio.get_running_loop().getaddrinfo(host, port, family=family, type=socket.SOCK_DGRAM)
+    if not addresses:
+        raise socket.gaierror(socket.EAI_NONAME, "No UDP peer addresses resolved")
     address = addresses[0][4]
     peer_ip = ipaddress.ip_address(address[0])
     if peer_ip.is_multicast or peer_ip.is_unspecified or peer_ip.is_link_local:
@@ -313,7 +320,7 @@ async def check_udp_echo(host: str, port: int, timeout: float, mode: str = "echo
                 if mode == "stun":
                     result["mapped_address"] = list(response)
                 return result
-            return {"status": "network_error"}
+            return {"status": receiver.error or "network_error"}
     except TimeoutError:
         return {"status": "stun_peer_timeout" if mode == "stun" else "echo_timeout"}
     except (OSError, ValueError) as exc:
@@ -348,8 +355,9 @@ async def check_relay_target(settings: Settings) -> dict[str, Any]:
             return {**observed, "status": "tls_failed"}
         except h11.ProtocolError as exc:
             return {**observed, "status": "protocol_error", "protocol_detail": str(exc)}
-        except (OSError, ValueError):
-            return {**observed, "status": observed.get("peer_dns_error", "network_error")}
+        except (OSError, ValueError) as exc:
+            fallback = classify(exc) if isinstance(exc, OSError) else "network_error"
+            return {**observed, "status": observed.get("peer_dns_error", fallback)}
         finally:
             if writer is not None:
                 await close_stream(writer)
@@ -372,10 +380,7 @@ async def check_relay_target(settings: Settings) -> dict[str, Any]:
 
 
 async def close_stream(writer: asyncio.StreamWriter) -> None:
-    writer.close()
-    with suppress(OSError, TimeoutError):
-        async with asyncio.timeout(0.3):
-            await writer.wait_closed()
+    await close_probe_stream(writer)
 
 
 async def wait_relay_response(protocol: ObservedTurn, receiver: RelayReceiver, timeout: float,
@@ -411,6 +416,8 @@ async def turn_sample(node: Node, settings: Settings, level: str, row: dict[str,
             type=socket.SOCK_STREAM if (not udp or use_tcp_relay) else socket.SOCK_DGRAM,
         )
     choices = list(dict.fromkeys((item[0], item[4]) for item in addresses))
+    if not choices:
+        raise socket.gaierror(socket.EAI_NONAME, "No node addresses resolved")
     family, address = choices[attempt % len(choices)]
     ip = address[0]
     is_fake = fake_address(ip)
@@ -489,7 +496,10 @@ async def turn_sample(node: Node, settings: Settings, level: str, row: dict[str,
             if address := response.attributes.get("XOR-MAPPED-ADDRESS") or response.attributes.get("MAPPED-ADDRESS"):
                 row["mapped_address"] = list(address)
         except (TimeoutError, stun.TransactionError) as exc:
-            row["binding_error"] = classify(exc)
+            row["binding_error"] = row.get("local_transport_error") or classify(exc)
+            if row.get("local_transport_error"):
+                row["error"] = row["local_transport_error"]
+                return False
             if row.get("protocol_response"):
                 row["endpoint_reachable"] = True
         if level == "quick" or node.protocol == "stun":
@@ -545,7 +555,7 @@ async def turn_sample(node: Node, settings: Settings, level: str, row: dict[str,
             row["error"] = "stun_peer_timeout" if settings.relay_mode == "stun" else "echo_timeout"
             return False
         if not response:
-            row["error"] = "network_error"
+            row["error"] = row.pop("local_transport_error", "network_error")
             return False
         if settings.relay_mode == "stun":
             row["relay_mapped_address"] = list(response)
@@ -555,15 +565,20 @@ async def turn_sample(node: Node, settings: Settings, level: str, row: dict[str,
         if sock is not None:
             sock.close()
         if transport is not None:
+            refresh_task = protocol.refresh_task
             try:
-                if protocol.relayed_address and not asyncio.current_task().cancelling():
+                current_task = asyncio.current_task()
+                if (protocol.relayed_address and current_task is not None
+                        and not current_task.cancelling()):
                     with suppress(TimeoutError, OSError, stun.TransactionError):
                         async with asyncio.timeout(0.35):
                             await protocol.delete()
             finally:
-                if protocol.refresh_task:
-                    protocol.refresh_task.cancel()
+                protocol.refresh_task = None
+                if refresh_task is not None:
+                    refresh_task.cancel()
                 transport.close()
+                await settle_task(refresh_task)
 
 
 def score_result(settings: Settings, latency: float | None, speed: float | None, rate: float,
@@ -613,7 +628,8 @@ async def detect(node: Node, settings: Settings, level: str = "standard", *, ssl
                                                "stun_peer_timeout", "relay_peer_unresolved",
                                                "relay_peer_dns_failed", "udp_proxy_required",
                                                "proxy_config_invalid", "proxy_connect_rejected",
-                                               "tcp_port_closed"}:
+                                               "tcp_port_closed", "local_network_unavailable",
+                                               "local_resource_exhausted"}:
                 break
             if retry < settings.retries:
                 await asyncio.sleep(settings.retry_delay)

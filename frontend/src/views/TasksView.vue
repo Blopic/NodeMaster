@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, shallowRef, watch } from 'vue'
+import { useDesktop } from '../useDesktop'
 import ExportDialog from '../components/ExportDialog.vue'
 import { dateLabel, detectionGroups, detectionLevelLabel, detectionLevels, diagnosticLabel, endpoint, isActive, locationLabel, metric, protocolLabel,
   qualityProviderLabel, request, send, stateLabel, taskKinds, tcpStepLabel,
@@ -7,10 +8,12 @@ import { dateLabel, detectionGroups, detectionLevelLabel, detectionLevels, diagn
 
 const props = defineProps<{ focusId?: number; revealTask?: boolean }>()
 const emit = defineEmits<{ focusTask: [id: number]; clearFocus: [] }>()
-const tasks = ref<Task[]>([])
+const desktop = useDesktop()
+const view = new AbortController()
+const tasks = shallowRef<Task[]>([])
 const selected = ref<number>()
 const scrollToDetail = ref(false)
-const detail = ref<Task>()
+const detail = shallowRef<Task>()
 const error = ref('')
 const busy = ref(false)
 const delivery = ref<'copy' | 'download'>()
@@ -27,7 +30,10 @@ const primaryDetectionGroups: Record<'all' | 'cdn' | 'turn', string> = {
 const pageSize = 25
 const resultsPage = ref(1)
 const onlyProblems = ref(false)
-const results = computed(() => (detail.value?.report?.results ?? []).filter(row => !onlyProblems.value || row.status !== 'passed'))
+const results = computed(() => {
+  const rows = detail.value?.report?.results ?? []
+  return onlyProblems.value ? rows.filter(row => row.status !== 'passed') : rows
+})
 const pages = computed(() => Math.max(1, Math.ceil(results.value.length / pageSize)))
 const visibleResults = computed(() => results.value.slice((resultsPage.value - 1) * pageSize, resultsPage.value * pageSize))
 const relayPassed = computed(() => detail.value?.state === 'completed' ? detail.value.report?.results?.filter(row =>
@@ -112,7 +118,7 @@ function comparisonLabel(scope: string) {
 
 function scheduleNextPoll() {
   window.clearTimeout(timer)
-  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+  if (view.signal.aborted || document.visibilityState === 'hidden') return
   const delay = hasActiveWork.value ? 1500 : 10000
   timer = window.setTimeout(async () => {
     await poll()
@@ -129,13 +135,13 @@ function onVisibilityChange() {
 }
 
 async function poll() {
-  if (polling) return
+  if (polling || view.signal.aborted) return
   polling = true
   try {
-    tasks.value = await request<Task[]>('/api/tasks?summary=true')
+    tasks.value = await request<Task[]>('/api/tasks?summary=true', { signal: view.signal })
     const id = selected.value
     if (id !== undefined && (detail.value?.id !== id || isActive(detail.value))) {
-      const next = await request<Task>('/api/tasks/' + id)
+      const next = await request<Task>('/api/tasks/' + id, { signal: view.signal })
       if (id === selected.value) detail.value = next
     }
     error.value = ''
@@ -212,6 +218,7 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  view.abort()
   document.removeEventListener('visibilitychange', onVisibilityChange)
   window.clearTimeout(timer)
 })
@@ -354,7 +361,7 @@ onUnmounted(() => {
   <section class="panel">
     <h2>任务记录</h2>
     <template v-if="tasks.length">
-      <div class="table-wrap desktop-only">
+      <div v-if="desktop" class="table-wrap desktop-only">
         <table class="data-table">
           <thead><tr><th>任务</th><th>状态</th><th>进度</th><th>成功 / 失败</th><th>创建时间</th><th>操作</th></tr></thead>
           <tbody>
@@ -375,7 +382,7 @@ onUnmounted(() => {
         </table>
       </div>
 
-      <div class="mobile-card-list mobile-only">
+      <div v-else class="mobile-card-list mobile-only">
         <article v-for="task in tasks" :key="task.id" class="mobile-card">
           <div class="mobile-card-head">
             <button type="button" class="text-button mobile-card-title" @click="openHistory(task.id)">#{{ task.id }} · {{ kinds[task.kind] ?? task.kind }}</button>

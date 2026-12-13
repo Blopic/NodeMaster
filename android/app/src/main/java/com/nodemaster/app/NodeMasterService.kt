@@ -16,6 +16,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Base64
 import android.util.Log
 import androidx.core.app.NotificationCompat
@@ -31,6 +32,7 @@ import java.security.SecureRandom
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 class NodeMasterService : Service() {
 
@@ -72,8 +74,7 @@ class NodeMasterService : Service() {
 
         fun addListener(listener: (ServerState) -> Unit) {
             listeners.add(listener)
-            val snapshot = currentState
-            mainHandler.post { listener(snapshot) }
+            mainHandler.post { if (listener in listeners) listener(currentState) }
         }
 
         fun removeListener(listener: (ServerState) -> Unit) {
@@ -83,6 +84,7 @@ class NodeMasterService : Service() {
         private fun publishState(state: ServerState) {
             currentState = state
             mainHandler.post {
+                if (currentState !== state) return@post
                 for (listener in listeners) {
                     listener(state)
                 }
@@ -259,16 +261,25 @@ class NodeMasterService : Service() {
         if (networkCallback != null) return
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
         val cb = object : ConnectivityManager.NetworkCallback() {
+            // Keep only the latest link snapshot while Chaquopy is busy.
+            private val pending = AtomicReference<List<String>?>(null)
+
+            override fun onLost(network: Network) = enqueueDns(emptyList())
+
             override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-                val dns = extractDnsServers(linkProperties)
-                if (dns.isNotEmpty() && activeSessionId.get() == sessionId && currentState is ServerState.Running) {
-                    lifecycleExecutor.execute {
-                        if (activeSessionId.get() == sessionId && Python.isStarted()) {
-                            runCatching {
-                                val entry = Python.getInstance().getModule("nodemaster.android_entry")
-                                entry.callAttr("update_dns", dns.toTypedArray())
-                            }
-                        }
+                enqueueDns(extractDnsServers(linkProperties))
+            }
+
+            private fun enqueueDns(dns: List<String>) {
+                if (activeSessionId.get() != sessionId || pending.getAndSet(dns) != null) return
+                lifecycleExecutor.execute {
+                    val latest = pending.getAndSet(null) ?: return@execute
+                    if (activeSessionId.get() != sessionId || !Python.isStarted()) return@execute
+                    runCatching {
+                        val entry = Python.getInstance().getModule("nodemaster.android_entry")
+                        entry.callAttr("update_dns", latest.toTypedArray())
+                    }.onFailure {
+                        Log.w(TAG, "Failed to refresh DNS", it)
                     }
                 }
             }
@@ -296,6 +307,9 @@ class NodeMasterService : Service() {
 
     private fun startPythonServerSerialized() {
         val existing = currentState
+        if (existing is ServerState.Starting && instanceSessionId != 0L && instanceSessionId == activeSessionId.get()) {
+            return
+        }
         if (existing is ServerState.Running && existing.sessionId == activeSessionId.get() && instanceSessionId == existing.sessionId) {
             updateNotification(getString(R.string.notif_running, existing.port))
             publishState(existing)
@@ -357,31 +371,32 @@ class NodeMasterService : Service() {
                     return@execute
                 }
 
-                registerDnsCallback(sessionId)
                 val logPath = logFile(applicationContext).absolutePath
-                updateNotification(getString(R.string.notif_running, actualPort))
-                publishState(ServerState.Running(actualPort, token, logPath, sessionId))
-            } catch (t: Throwable) {
-                if (activeSessionId.get() != sessionId) {
-                    return@execute
-                }
-                Log.e(TAG, "Failed to start NodeMaster backend", t)
-                releaseWakeLock()
-                publishState(ServerState.Error(t.message ?: t.javaClass.simpleName))
+                // Serialize the ownership check and registration with onDestroy / ACTION_STOP.
                 mainHandler.post {
-                    if (instanceSessionId == sessionId) {
-                        ServiceCompat.stopForeground(this@NodeMasterService, ServiceCompat.STOP_FOREGROUND_REMOVE)
-                        stopSelf()
-                    }
+                    if (activeSessionId.get() != sessionId) return@post
+                    registerDnsCallback(sessionId)
+                    runCatching { updateNotification(getString(R.string.notif_running, actualPort)) }
+                        .onFailure { Log.w(TAG, "Failed to update foreground notification", it) }
+                    publishState(ServerState.Running(actualPort, token, logPath, sessionId))
+                }
+            } catch (t: Throwable) {
+                Log.e(TAG, "Failed to start NodeMaster backend", t)
+                mainHandler.post {
+                    if (!activeSessionId.compareAndSet(sessionId, 0L)) return@post
+                    releaseWakeLock()
+                    publishState(ServerState.Error(t.message ?: t.javaClass.simpleName))
+                    ServiceCompat.stopForeground(this@NodeMasterService, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                    stopSelf()
                 }
             }
         }
     }
 
     private fun pollHealthReady(port: Int, sessionId: Long): Boolean {
-        val deadline = System.currentTimeMillis() + HEALTH_TIMEOUT_MS
+        val deadline = SystemClock.elapsedRealtime() + HEALTH_TIMEOUT_MS
         val url = URL("http://127.0.0.1:$port/api/health")
-        while (System.currentTimeMillis() < deadline && activeSessionId.get() == sessionId) {
+        while (SystemClock.elapsedRealtime() < deadline && activeSessionId.get() == sessionId) {
             var conn: HttpURLConnection? = null
             try {
                 // Bypass system VPN/HTTP proxy explicitly for loopback health probe.
@@ -414,7 +429,8 @@ class NodeMasterService : Service() {
         if (targetSessionId == 0L || !activeSessionId.compareAndSet(targetSessionId, 0L)) {
             return
         }
-        publishState(ServerState.Stopping(reason))
+        val stopping = ServerState.Stopping(reason)
+        publishState(stopping)
         lifecycleExecutor.execute {
             // If a newer Service instance already started a new session, NEVER stop it.
             if (activeSessionId.get() != 0L) {
@@ -433,7 +449,8 @@ class NodeMasterService : Service() {
                 Log.w(TAG, "Error stopping Python server", it)
             }.getOrDefault(false)
 
-            if (activeSessionId.get() == 0L) {
+            mainHandler.post {
+                if (activeSessionId.get() != 0L || currentState !== stopping) return@post
                 if (stoppedCleanly) {
                     publishState(ServerState.Stopped(reason))
                 } else {

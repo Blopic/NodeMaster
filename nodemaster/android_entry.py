@@ -185,6 +185,9 @@ def update_dns(dns_servers: Iterable[str] | None = None) -> list[str]:
     try:
         import dns.resolver  # type: ignore[import-untyped]
 
+        current = dns.resolver.default_resolver
+        if current is not None and list(current.nameservers) == servers:
+            return servers
         resolver = dns.resolver.Resolver(configure=False)
         resolver.nameservers = list(servers)
         dns.resolver.default_resolver = resolver
@@ -222,21 +225,22 @@ def _install_ifaddr_guard() -> None:
 
 def _bind_local_socket(preferred_port: int) -> tuple[socket.socket, int]:
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
-        sock.bind(("127.0.0.1", preferred_port))
-    except OSError:
-        sock.close()
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
-            sock.bind(("127.0.0.1", 0))
-        except Exception:
+            sock.bind(("127.0.0.1", preferred_port))
+        except OSError:
+            if preferred_port == 0:
+                raise
             sock.close()
-            raise
-    sock.listen(128)
-    actual_port = int(sock.getsockname()[1])
-    return sock, actual_port
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("127.0.0.1", 0))
+        sock.listen(128)
+        return sock, int(sock.getsockname()[1])
+    except BaseException:
+        sock.close()
+        raise
 
 
 def _clear_dead_state_locked() -> None:
