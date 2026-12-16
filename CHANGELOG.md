@@ -1,5 +1,11 @@
 # 更新日志
 
+## 0.3.7 · 2026-12-16
+
+- **修复 PyManager 负退出码穿透**：移除 `run.bat` 与 `stop.bat` 中的 `if [not] errorlevel 1`，改用严格判断退出码 `== 0` / `!= 0` 的 `&&` / `||` 及块外 `if %errorlevel% neq 0`，修复新版 Windows Python Install Manager（PyManager）在未安装 Python 3.11 时返回负退出码被误判为成功、未回退到 `py -3` / `python` 的问题，并在创建虚拟环境后额外校验 `.venv\Scripts\python.exe` 存在性。
+- **修复批处理 LF 换行导致标签丢失**：修复发布包中 `run.bat` / `stop.bat` 为纯 LF 换行导致 `cmd.exe` 执行 `goto :check_deps` 报批处理标签缺失的问题。
+- **CRLF 约束与打包防回归**：新增 `.gitattributes` 与标准 Windows ZIP 打包脚本 `scripts/package_windows_zip.py`，强制 `.bat` / `.cmd` 始终保持纯 CRLF 换行，并补充静态与打包防回归测试 `tests/test_windows_scripts.py`。
+
 ## 0.3.6 · 2026-12-13
 
 - **SQLite 快照一致性与批量读取**：让组合统计查询共享一致的只读事务快照，并以分批节点读取替代逐项数据库往返，降低大任务的连接开销与结果视图不一致风险。无需 SQLite 表结构迁移，兼容现有数据目录。
