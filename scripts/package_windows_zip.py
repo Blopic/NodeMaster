@@ -5,6 +5,9 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import hashlib
+import json
+import re
+import tomllib
 import zipfile
 from pathlib import Path, PurePosixPath
 
@@ -62,7 +65,88 @@ def _is_forbidden(arcname: str) -> bool:
     )
 
 
-def collect_release_files(repo_root: Path) -> list[Path]:
+VERSION_RE = re.compile(r'__version__\s*=\s*["\']([^"\']+)["\']')
+FILENAME_VERSION_RE = re.compile(r"v(\d+\.\d+\.\d+(?:[-+._a-zA-Z0-9]*)?)")
+
+
+def check_version_consistency(repo_root: Path, output_path: Path | None = None) -> str:
+    """Verify pyproject.toml, nodemaster/__init__.py, frontend/package.json, and optional zip filename share one version."""
+    root = repo_root.resolve()
+    versions: dict[str, str] = {}
+
+    pyproject_path = root / "pyproject.toml"
+    if not pyproject_path.is_file():
+        raise FileNotFoundError(f"Missing pyproject.toml: {pyproject_path}")
+    pyproject = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    proj_ver = str(pyproject.get("project", {}).get("version", "")).strip()
+    if not proj_ver:
+        raise ValueError("pyproject.toml missing [project].version")
+    versions["pyproject.toml"] = proj_ver
+
+    init_path = root / "nodemaster" / "__init__.py"
+    if not init_path.is_file():
+        raise FileNotFoundError(f"Missing nodemaster/__init__.py: {init_path}")
+    init_match = VERSION_RE.search(init_path.read_text(encoding="utf-8"))
+    if not init_match:
+        raise ValueError("nodemaster/__init__.py missing __version__")
+    versions["nodemaster/__init__.py"] = init_match.group(1).strip()
+
+    pkg_json_path = root / "frontend" / "package.json"
+    if pkg_json_path.is_file():
+        pkg_data = json.loads(pkg_json_path.read_text(encoding="utf-8"))
+        pkg_ver = str(pkg_data.get("version", "")).strip()
+        if not pkg_ver:
+            raise ValueError("frontend/package.json missing version")
+        versions["frontend/package.json"] = pkg_ver
+
+    if output_path is not None:
+        m = FILENAME_VERSION_RE.search(output_path.name)
+        if m:
+            # Strip trailing suffixes such as "-windows" if captured in pre-release segment
+            raw_ver = re.sub(r"-(?:windows|android).*$", "", m.group(1), flags=re.IGNORECASE)
+            versions[f"output({output_path.name})"] = raw_ver
+
+    unique = set(versions.values())
+    if len(unique) != 1:
+        detail = ", ".join(f"{k}={v}" for k, v in versions.items())
+        raise ValueError(f"Version mismatch detected: {detail}")
+    return proj_ver
+
+
+def check_static_freshness(repo_root: Path, *, allow_stale_static: bool = False) -> None:
+    """Ensure nodemaster/static/index.html exists and is not older than frontend/src."""
+    root = repo_root.resolve()
+    index_html = root / "nodemaster" / "static" / "index.html"
+    if not index_html.is_file():
+        raise FileNotFoundError(
+            f"Built frontend entry missing: {index_html}. Run `npm --prefix frontend run build` first."
+        )
+    if allow_stale_static:
+        return
+    frontend_src = root / "frontend" / "src"
+    if not frontend_src.is_dir():
+        return
+    index_mtime = index_html.stat().st_mtime
+    newest_src: Path | None = None
+    newest_mtime = 0.0
+    candidates = [p for p in frontend_src.rglob("*") if p.is_file()]
+    for extra in (root / "frontend" / "index.html", root / "frontend" / "vite.config.ts"):
+        if extra.is_file():
+            candidates.append(extra)
+    for src_file in candidates:
+        mtime = src_file.stat().st_mtime
+        if mtime > newest_mtime:
+            newest_mtime = mtime
+            newest_src = src_file
+    if newest_src is not None and newest_mtime > index_mtime:
+        rel_src = newest_src.relative_to(root).as_posix()
+        raise RuntimeError(
+            f"Static frontend bundle ({index_html.relative_to(root).as_posix()}) is older than {rel_src}. "
+            "Rebuild with `npm --prefix frontend run build` or pass --allow-stale-static to override."
+        )
+
+
+def collect_release_files(repo_root: Path, *, allow_stale_static: bool = False) -> list[Path]:
     root = repo_root.resolve()
     files: list[Path] = []
     for rel in (*ROOT_FILES, *DOC_FILES):
@@ -71,21 +155,39 @@ def collect_release_files(repo_root: Path) -> list[Path]:
             raise FileNotFoundError(f"Required release file missing: {candidate}")
         files.append(candidate)
 
-    files.extend(sorted((root / "nodemaster").glob("*.py")))
+    check_static_freshness(root, allow_stale_static=allow_stale_static)
 
-    static_dir = root / "nodemaster" / "static"
+    pkg_dir = root / "nodemaster"
+    for py_file in sorted(pkg_dir.rglob("*.py")):
+        if not py_file.is_file():
+            continue
+        rel_parts = py_file.relative_to(root).parts
+        if any(part.lower() in FORBIDDEN_PARTS for part in rel_parts):
+            continue
+        files.append(py_file)
+
+    static_dir = pkg_dir / "static"
     if static_dir.is_dir():
         files.extend(sorted(p for p in static_dir.rglob("*") if p.is_file()))
 
     return files
 
 
-def build_windows_zip(repo_root: Path, output_path: Path, prefix: str = "NodeMaster") -> list[str]:
+def build_windows_zip(
+    repo_root: Path,
+    output_path: Path,
+    prefix: str = "NodeMaster",
+    *,
+    allow_stale_static: bool = False,
+    check_version: bool = False,
+) -> list[str]:
     root = repo_root.resolve()
     output = output_path.resolve()
+    if check_version:
+        check_version_consistency(root, output)
     output.parent.mkdir(parents=True, exist_ok=True)
 
-    files = collect_release_files(root)
+    files = collect_release_files(root, allow_stale_static=allow_stale_static)
     entries: list[tuple[Path, str]] = []
     for path in files:
         if path.is_symlink() or not path.resolve().is_relative_to(root):
@@ -141,9 +243,24 @@ def main() -> int:
         action="store_true",
         help="Also write a <output>.sha256 checksum file.",
     )
+    parser.add_argument(
+        "--allow-stale-static",
+        action="store_true",
+        help="Skip frontend/src vs nodemaster/static/index.html mtime freshness check.",
+    )
+    parser.add_argument(
+        "--check-version",
+        action="store_true",
+        help="Enforce version consistency across pyproject.toml, nodemaster/__init__.py, frontend/package.json, and output filename.",
+    )
     args = parser.parse_args()
 
-    members = build_windows_zip(args.repo_root, args.output)
+    members = build_windows_zip(
+        args.repo_root,
+        args.output,
+        allow_stale_static=args.allow_stale_static,
+        check_version=args.check_version,
+    )
     digest = hashlib.sha256(args.output.read_bytes()).hexdigest()
     if args.sha256:
         checksum_path = args.output.with_name(args.output.name + ".sha256")

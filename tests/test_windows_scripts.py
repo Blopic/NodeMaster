@@ -1,9 +1,17 @@
+import os
 import re
 import shutil
 import zipfile
 from pathlib import Path
 
-from scripts.package_windows_zip import build_windows_zip, has_pure_crlf
+import pytest
+
+from scripts.package_windows_zip import (
+    build_windows_zip,
+    check_version_consistency,
+    has_pure_crlf,
+)
+from scripts.verify_release import verify_release
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 IGNORED_DIRS = {".git", ".venv", "node_modules", "__pycache__", ".pytest_cache", "runtime", ".mcp-trash"}
@@ -101,3 +109,90 @@ def test_windows_zip_packager_converts_lf_batch_inputs_to_crlf(tmp_path: Path) -
     with zipfile.ZipFile(out_zip) as zf:
         for name in ("NodeMaster/run.bat", "NodeMaster/stop.bat"):
             _assert_batch_hardened(name, zf.read(name))
+
+
+def _stage_minimal_repo(root: Path, *, version: str = "0.3.7", frontend_version: str = "0.3.7") -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    for rel in (
+        ".env.example",
+        "CHANGELOG.md",
+        "LICENSE",
+        "README.md",
+        "requirements.txt",
+        "run.bat",
+        "stop.bat",
+        "docs/architecture.md",
+        "docs/troubleshooting.md",
+    ):
+        dst = root / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(REPO_ROOT / rel, dst)
+    (root / ".gitattributes").write_text("*.bat text eol=crlf\n*.cmd text eol=crlf\n", encoding="utf-8")
+    (root / "pyproject.toml").write_text(f'[project]\nname = "nodemaster-local"\nversion = "{version}"\n', encoding="utf-8")
+    (root / "nodemaster").mkdir()
+    (root / "nodemaster" / "__init__.py").write_text(f'__version__ = "{version}"\n', encoding="utf-8")
+    (root / "nodemaster" / "static").mkdir()
+    (root / "nodemaster" / "static" / "index.html").write_text("<html></html>\n", encoding="utf-8")
+    (root / "frontend" / "src").mkdir(parents=True)
+    (root / "frontend" / "package.json").write_text(f'{{"name":"nodemaster-ui","version":"{frontend_version}"}}\n', encoding="utf-8")
+    (root / "frontend" / "src" / "main.ts").write_text("console.log('ok')\n", encoding="utf-8")
+    # Ensure static/index.html is strictly newer than frontend/src/main.ts
+    os.utime(root / "frontend" / "src" / "main.ts", (1_700_000_000, 1_700_000_000))
+    os.utime(root / "nodemaster" / "static" / "index.html", (1_700_000_100, 1_700_000_100))
+    return root
+
+
+def test_windows_zip_packager_collects_subpackages_and_excludes_pycache(tmp_path: Path) -> None:
+    staged = _stage_minimal_repo(tmp_path / "repo")
+    subpkg = staged / "nodemaster" / "routes"
+    subpkg.mkdir()
+    (subpkg / "__init__.py").write_text("", encoding="utf-8")
+    (subpkg / "nodes.py").write_text("VALUE = 1\n", encoding="utf-8")
+    pycache = subpkg / "__pycache__"
+    pycache.mkdir()
+    (pycache / "nodes.cpython-313.pyc").write_bytes(b"\x00\x00")
+    (pycache / "ignored.py").write_text("BAD = 1\n", encoding="utf-8")
+
+    out_zip = tmp_path / "NodeMaster-v0.3.7-windows.zip"
+    members = build_windows_zip(staged, out_zip, check_version=True)
+    assert "NodeMaster/nodemaster/routes/__init__.py" in members
+    assert "NodeMaster/nodemaster/routes/nodes.py" in members
+    assert not any("__pycache__" in m or m.endswith(".pyc") for m in members)
+
+
+def test_windows_zip_packager_guards_missing_and_stale_static_frontend(tmp_path: Path) -> None:
+    staged = _stage_minimal_repo(tmp_path / "repo")
+    index_html = staged / "nodemaster" / "static" / "index.html"
+    src_file = staged / "frontend" / "src" / "main.ts"
+
+    # Stale static bundle (frontend/src newer than index.html) must fail unless --allow-stale-static
+    os.utime(index_html, (1_700_000_000, 1_700_000_000))
+    os.utime(src_file, (1_700_000_200, 1_700_000_200))
+    with pytest.raises(RuntimeError, match="older than"):
+        build_windows_zip(staged, tmp_path / "stale.zip")
+
+    # Escape hatch allows packaging
+    members = build_windows_zip(staged, tmp_path / "stale_ok.zip", allow_stale_static=True)
+    assert "NodeMaster/nodemaster/static/index.html" in members
+
+    # Missing index.html must fail even with allow_stale_static=True
+    index_html.unlink()
+    with pytest.raises(FileNotFoundError, match="index.html"):
+        build_windows_zip(staged, tmp_path / "missing.zip", allow_stale_static=True)
+
+
+def test_version_consistency_check_and_verify_release(tmp_path: Path) -> None:
+    # Real repo must pass all read-only release checks
+    assert check_version_consistency(REPO_ROOT) == "0.3.7"
+    real_results = verify_release(REPO_ROOT)
+    assert all(r.ok for r in real_results), [r for r in real_results if not r.ok]
+
+    # Version drift in frontend/package.json or output zip filename must fail
+    drifted = _stage_minimal_repo(tmp_path / "drifted", version="0.3.7", frontend_version="0.3.6")
+    with pytest.raises(ValueError, match="Version mismatch"):
+        check_version_consistency(drifted)
+
+    aligned = _stage_minimal_repo(tmp_path / "aligned", version="0.3.7", frontend_version="0.3.7")
+    with pytest.raises(ValueError, match="Version mismatch"):
+        check_version_consistency(aligned, tmp_path / "NodeMaster-v0.3.9-windows.zip")
+    assert check_version_consistency(aligned, tmp_path / "NodeMaster-v0.3.7-windows.zip") == "0.3.7"
