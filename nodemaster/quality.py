@@ -1,5 +1,6 @@
 import asyncio
 import ipaddress
+import json
 import ssl
 from collections.abc import Callable
 from contextlib import asynccontextmanager
@@ -15,6 +16,9 @@ from .network_info import classify_ip
 from .offline_geo import OfflineGeoDatabase
 from .sources import public_address
 from .store import Store
+
+_ORIG_HTTPX_GET = httpx.AsyncClient.get
+_ORIG_HTTPX_POST = httpx.AsyncClient.post
 
 PROVIDERS = ("ipinfo", "abuseipdb")
 KEY_PROVIDERS = (*PROVIDERS, "ipapi")
@@ -157,7 +161,7 @@ class QualityService:
             return {"status": "non_public_ip", "calls": 0}
         ip = ipaddress.ip_address(ip).compressed
         settings = self.settings
-        offline = self.offline_geo.lookup(ip)
+        offline = await asyncio.to_thread(self.offline_geo.lookup, ip)
         if offline and any(key in offline for key in ("country", "asn")):
             cached_offline = next((row for row in await self.store.run_async(self.store.quality_profile_rows, ip)
                                    if row["provider"] == "offline"), None)
@@ -204,8 +208,14 @@ class QualityService:
                 return ("cached" if state in {"passed", "cached"} else state), 0
             task = asyncio.create_task(self.query(ip, name, key, settings))
             self.inflight[token] = task
-            task.add_done_callback(lambda done, token=token, task=task:
-                                   self.inflight.pop(token, None) if self.inflight.get(token) is task else None)
+
+            def _cleanup_inflight(done: asyncio.Task[tuple[str, int]], tok=token, t=task) -> None:
+                if self.inflight.get(tok) is t:
+                    self.inflight.pop(tok, None)
+                if not done.cancelled():
+                    done.exception()
+
+            task.add_done_callback(_cleanup_inflight)
             return await asyncio.shield(task)
 
         results = await asyncio.gather(*(check_provider(name, key, for_location=name in PUBLIC_PROVIDERS)
@@ -273,23 +283,56 @@ class QualityService:
             else:
                 url = f"https://ipwho.is/{ip}"
             timeout_sec = settings.quality_timeout
+            max_bytes = 1024 * 1024
             async with self.provider_semaphores[name]:
                 if self.cooldown[name] > monotonic():
                     return self.cooldown_status[name], 0
                 async with self._use_client() as client:
-                    method = client.post if use_post else client.get
+                    method_name = "POST" if use_post else "GET"
+                    attr_name = "post" if use_post else "get"
+                    default_method = _ORIG_HTTPX_POST if use_post else _ORIG_HTTPX_GET
+                    use_stream = (
+                        isinstance(client, httpx.AsyncClient)
+                        and getattr(type(client), attr_name, None) is default_method
+                        and attr_name not in getattr(client, "__dict__", {})
+                    )
                     async with asyncio.timeout(timeout_sec):
-                        response = await method(url, **spec, follow_redirects=False,
-                                                timeout=httpx.Timeout(timeout_sec))
-            if response.status_code == 429:
-                delay = response.headers.get("Retry-After", "")[:9]
+                        if use_stream:
+                            async with client.stream(method_name, url, **spec, follow_redirects=False,
+                                                     timeout=httpx.Timeout(timeout_sec)) as response:
+                                status_code = response.status_code
+                                retry_after = response.headers.get("Retry-After", "")
+                                if status_code != 429:
+                                    response.raise_for_status()
+                                    chunks = bytearray()
+                                    async for chunk in response.aiter_bytes(chunk_size=16384):
+                                        chunks.extend(chunk)
+                                        if len(chunks) > max_bytes:
+                                            raise ValueError("quality response too large")
+                                    body_bytes = bytes(chunks)
+                                else:
+                                    body_bytes = b""
+                        else:
+                            method = client.post if use_post else client.get
+                            response = await method(url, **spec, follow_redirects=False,
+                                                    timeout=httpx.Timeout(timeout_sec))
+                            status_code = response.status_code
+                            retry_after = response.headers.get("Retry-After", "")
+                            if status_code != 429:
+                                response.raise_for_status()
+                                body_bytes = response.content
+                                if len(body_bytes) > max_bytes:
+                                    raise ValueError("quality response too large")
+                            else:
+                                body_bytes = b""
+            if status_code == 429:
+                delay = retry_after[:9]
                 self.consecutive_timeouts[name] = 0
                 self.cooldown[name] = monotonic() + max(60, int(delay) if delay.isascii() and delay.isdigit() else 60)
                 self.cooldown_status[name] = "rate_limited"
                 status = "rate_limited"
             else:
-                response.raise_for_status()
-                candidate = response.json()
+                candidate = json.loads(body_bytes.decode("utf-8"))
                 if not isinstance(candidate, dict):
                     raise ValueError
                 if name == "dbip" and candidate.get("errorCode") == "OVER_QUERY_LIMIT":

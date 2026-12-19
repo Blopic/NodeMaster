@@ -142,8 +142,14 @@ async def resolve_tcp_target(host: str, port: int, timeout: float, row: dict[str
                 if task is None or task.done():
                     task = asyncio.create_task(_do_doh())
                     loop_inflight[flight_key] = task
-                    task.add_done_callback(lambda done, m=loop_inflight, k=flight_key, t=task:
-                                           m.pop(k, None) if m.get(k) is t else None)
+
+                    def _cleanup_doh(done: asyncio.Task[list[str]], m=loop_inflight, k=flight_key, t=task) -> None:
+                        if m.get(k) is t:
+                            m.pop(k, None)
+                        if not done.cancelled():
+                            done.exception()
+
+                    task.add_done_callback(_cleanup_doh)
                 try:
                     addresses = list(await asyncio.shield(task))
                 except (OSError, TimeoutError, ValueError, httpx.HTTPError) as exc:

@@ -1,9 +1,12 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { useDesktop } from '../useDesktop'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
-import { detectionGroups, detectionLevels, request, send, taskKinds, type DetectionGroup, type DetectionLevel, type JobOptions, type Schedule, type Source } from '../api'
+import { detectionGroups, detectionLevels, isAbortError, request, send, taskKinds, type DetectionGroup, type DetectionLevel, type JobOptions, type Schedule, type Source } from '../api'
 
 const emit = defineEmits<{ task: [id: number]; focusTask: [id: number] }>()
+const desktop = useDesktop()
+const view = new AbortController()
 const plans = ref<Schedule[]>([])
 const error = ref('')
 const busy = ref(false)
@@ -31,11 +34,14 @@ const includesQuality = computed(() => form.kind === 'quality' || form.kind === 
 
 async function run(work: () => Promise<unknown>) {
   busy.value = true; error.value = ''
-  try { await work() } catch (e) { error.value = e instanceof Error ? e.message : '操作失败' }
-  finally { busy.value = false }
+  try { await work() } catch (e) { if (!view.signal.aborted && !isAbortError(e)) error.value = e instanceof Error ? e.message : '操作失败' }
+  finally { if (!view.signal.aborted) busy.value = false }
 }
 
-async function load() { plans.value = await request<Schedule[]>('/api/schedules') }
+async function load() {
+  const next = await request<Schedule[]>('/api/schedules', { signal: view.signal })
+  if (!view.signal.aborted) plans.value = next
+}
 
 function create() {
   return run(async () => {
@@ -109,8 +115,10 @@ function start(plan: Schedule) {
 
 onMounted(() => run(async () => {
   await load()
-  sources.value = (await request<Source[]>('/api/sources')).filter(source => source.remote)
+  const loaded = await request<Source[]>('/api/sources', { signal: view.signal })
+  if (!view.signal.aborted) sources.value = loaded.filter(source => source.remote)
 }))
+onUnmounted(() => view.abort())
 </script>
 
 <template>
@@ -179,7 +187,7 @@ onMounted(() => run(async () => {
     </form>
 
     <template v-if="plans.length">
-      <div class="table-wrap desktop-only">
+      <div v-if="desktop" class="table-wrap desktop-only">
         <table class="data-table">
           <thead><tr><th>计划</th><th>任务类型</th><th>周期</th><th>状态</th><th>操作</th></tr></thead>
           <tbody>
@@ -205,7 +213,7 @@ onMounted(() => run(async () => {
         </table>
       </div>
 
-      <div class="mobile-card-list mobile-only">
+      <div v-else class="mobile-card-list mobile-only">
         <article v-for="plan in plans" :key="plan.id" class="mobile-card">
           <div class="mobile-card-head">
             <strong class="mobile-card-title">{{ plan.name }}</strong>

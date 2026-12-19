@@ -452,12 +452,17 @@ class Store:
         dest = self.directory / "backups"
         dest.mkdir(exist_ok=True)
         path = dest / (datetime.now(UTC).strftime("%Y%m%dT%H%M%S%f") + ".sqlite3")
-        with self.connect() as db:
-            backup = sqlite3.connect(path)
-            try:
-                db.backup(backup)
-            finally:
-                backup.close()
+        tmp_path = path.with_suffix(".sqlite3.tmp")
+        try:
+            with self.connect() as db:
+                backup = sqlite3.connect(tmp_path)
+                try:
+                    db.backup(backup)
+                finally:
+                    backup.close()
+            tmp_path.replace(path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
         self.prune_backups(keep)
         return path
 
@@ -574,11 +579,22 @@ class Store:
         }
 
     def import_nodes(self, nodes: list[Node], source: int | None = None, replace: bool = False,
-                     *, restore_deleted: bool = False, snapshot: str | None = None, staged: bool = False) -> dict[str, Any]:
+                     *, restore_deleted: bool = False, snapshot: str | None = None, staged: bool = False,
+                     source_spec: tuple[str, str, str, str, int] | None = None) -> dict[str, Any]:
         report: dict[str, Any] = {"added": 0, "duplicates": 0, "restored": 0, "excluded": 0, "ids": [], "new_ids": []}
         checked = now()
         with self.connect(write=True) as db:
-            if source is not None and not db.execute("SELECT 1 FROM sources WHERE id=? AND enabled=1", (source,)).fetchone():
+            if source is None and source_spec is not None:
+                s_name, s_kind, s_fmt, s_content, s_cap = source_spec
+                stripped = s_content.strip()
+                is_remote = s_kind != "official" and stripped.startswith(("https://", "http://")) and "\n" not in stripped
+                stored_content = stripped if is_remote else s_content
+                source = db.execute(
+                    "INSERT INTO sources(name,kind,format,input,max_candidates,enabled,remote) VALUES(?,?,?,?,?,?,?)",
+                    (s_name, s_kind, s_fmt, self.encrypt(stored_content), s_cap, True, is_remote),
+                ).lastrowid
+                report["source_id"] = source
+            elif source is not None and not db.execute("SELECT 1 FROM sources WHERE id=? AND enabled=1", (source,)).fetchone():
                 raise LookupError("来源不存在或已暂停")
             prior = {row[0] for row in db.execute("SELECT node_id FROM node_sources WHERE source_id=? AND present=1", (source,))} if replace else set()
             excluded = {row[0] for row in db.execute(
@@ -1112,6 +1128,12 @@ class Store:
         selector = "id IN (SELECT value FROM json_each(?)) AND deleted IS NULL"
         selected = canonical_json(ids)
         if action == "delete":
+            with self.connect() as db:
+                has_targets = bool(db.execute(f"SELECT 1 FROM nodes WHERE {selector} LIMIT 1", (selected,)).fetchone())
+            if not has_targets:
+                with self.connect(write=True) as db:
+                    self.audit(db, action, {"changed": 0, "ids": ids})
+                return 0
             self.backup()
         with self.connect(write=True) as db:
             if action == "delete":

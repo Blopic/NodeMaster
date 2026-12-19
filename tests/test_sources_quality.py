@@ -420,3 +420,59 @@ async def test_ipapi_key_exposes_network_type_after_location_only_response(tmp_p
         assert updated['profile']['ip_type'] == 'education'
     assert looked_up == [None, 'fixture-key']
     assert 'fixture-key' not in json.dumps(store.quality('8.8.8.8'))
+
+
+async def test_limited_get_falls_back_to_gb18030_decoding():
+    from nodemaster import sources
+
+    payload = "192.0.2.1:443#中文节点\n".encode("gb18030")
+
+    def respond(request):
+        return httpx.Response(200, content=payload)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        text = await sources.limited_get(client, httpx.URL("https://example.test/list.txt"), 5.0, 65536)
+    assert "中文节点" in text
+
+
+async def test_public_get_guards_against_non_positive_remaining_timeout(monkeypatch):
+    from nodemaster import sources
+
+    monkeypatch.setattr(sources, "resolve_public", lambda host: asyncio.sleep(0, result=["93.184.216.34", "93.184.216.35"]))
+
+    async def slow_then_check(client, url, timeout, limit, **kwargs):
+        assert timeout > 0
+        assert kwargs.get("connect_timeout", 1) > 0
+        await asyncio.sleep(0.06)
+        raise TimeoutError("first address timed out")
+
+    monkeypatch.setattr(sources, "limited_get", slow_then_check)
+    async with httpx.AsyncClient() as client:
+        with pytest.raises(TimeoutError):
+            await sources.public_get(client, "https://example.test/nodes.txt", 0.05)
+
+
+async def test_quality_service_rejects_oversized_response_and_offloads_offline_geo(tmp_path):
+    import threading
+
+    store = Store(tmp_path)
+    store.initialize()
+    event_loop_tid = threading.get_ident()
+    geo_tids = []
+
+    def respond(request):
+        return httpx.Response(200, content=b"{" + b" " * (1024 * 1024 + 32) + b"}")
+
+    settings = Settings(quality_ipapi_enabled=True, quality_dbip_enabled=False, quality_location_fallback=False)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        service = QualityService(store, settings, client)
+        orig_lookup = service.offline_geo.lookup
+
+        def tracked_lookup(ip):
+            geo_tids.append(threading.get_ident())
+            return orig_lookup(ip)
+
+        service.offline_geo.lookup = tracked_lookup
+        res = await service.check("8.8.8.8")
+        assert geo_tids and geo_tids[0] != event_loop_tid
+        assert res["providers"]["ipapi"] == "invalid_data"

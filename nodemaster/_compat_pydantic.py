@@ -6,7 +6,7 @@ Android Chaquopy builds run Pydantic v1 (<2) where pydantic-core has no Android 
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any
 
 import pydantic
 from pydantic import BaseModel as _BaseModel
@@ -29,6 +29,9 @@ if PYDANTIC_V2:
         if max_length is not None:
             kwargs["max_length"] = max_length
         return Field(**kwargs)
+
+    def strict_int_type(*, ge: int | None = None, le: int | None = None) -> Any:
+        return Annotated[int, Field(strict=True, ge=ge, le=le)]
 
 else:
     from pydantic import root_validator, validator
@@ -75,6 +78,11 @@ else:
             extra["compat_max_length"] = max_length
         kwargs.update(extra)
         return Field(**kwargs)
+
+    def strict_int_type(*, ge: int | None = None, le: int | None = None) -> Any:
+        from pydantic import conint
+
+        return conint(strict=True, ge=ge, le=le)
 
     class _AttrView:
         """Lightweight attribute view over validated field dict for v2-style after model validators."""
@@ -170,4 +178,5 @@ __all__ = [
     "field_validator",
     "model_validator",
     "pattern_field",
+    "strict_int_type",
 ]
