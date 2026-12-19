@@ -444,11 +444,33 @@ export function sourceFileLinks(content: string) {
   )
 }
 
+export function isAbortError(error: unknown): boolean {
+  return error instanceof Error && error.name === 'AbortError'
+}
+
+export function lifecycleLabel(lifecycle?: string | null): string {
+  if (lifecycle === 'cooldown') return '冷却中'
+  if (lifecycle === 'quarantined') return '软隔离'
+  return ''
+}
+
+export function recommendationBadge(
+  row: { combined_score?: number | null; quality_score?: number | null; score?: number | null; level?: string | null; relay_mode?: string | null },
+  mode: SuggestionMode,
+): string {
+  if (mode === 'combined') return '综合 ' + metric(row.combined_score)
+  if (mode === 'quality') return '风险 ' + metric(row.quality_score)
+  if (mode === 'stability') return '稳定 ' + metric(row.combined_score)
+  if (mode === 'latency') return detectionLevelLabel(row.level ?? null, row.relay_mode ?? null)
+  return metric(row.score)
+}
+
 async function response(path: string, options?: RequestInit) {
   let result: Response
   try {
     result = await fetch(path, options)
-  } catch {
+  } catch (err) {
+    if (options?.signal?.aborted || isAbortError(err)) throw err
     throw new Error('无法连接本机服务，请检查 NodeMaster 是否正在运行。')
   }
   if (!result.ok) {
@@ -540,5 +562,5 @@ export async function exportAppLogs() {
     bridge.exportAppLog()
     return
   }
-  await downloadExport(await response('/api/maintenance/logs?download=true'))
+  throw new Error('当前桌面端暂不支持一键导出应用日志，请直接在数据目录查看日志。')
 }

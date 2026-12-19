@@ -17,6 +17,7 @@ from .network_info import IP_TYPE_LABELS
 PROTOCOLS = ("cdn", "turn", "turns", "stun")
 TURN_TYPES = ("turn", "turns", "stun")
 MAX_INPUT = 2 * 1024 * 1024
+MAX_IMPORT_RECORDS = 20_000
 DOMAIN = re.compile(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 TEXT_ENDPOINT = re.compile(r"(?:[\w.-]+:\d+|\[[\da-fA-F:.]+\]:\d+)")
 TEXT_NODE_PART = re.compile(rf"(?:{'|'.join(PROTOCOLS)}):[^\s]+|[^\s,]+", re.IGNORECASE)
@@ -217,7 +218,7 @@ def guess_format(text: str) -> str:
     if re.search(r"(?m)^\s*(proxies|nodes):|^\s*-\s*(?:\{|name:|type:)", text):
         return "yaml"
     header = next((line for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")), "")
-    fields = [name.strip().lower() for name in next(csv.reader([header]))]
+    fields = [name.strip().lower() for name in next(csv.reader([header[:8192]]), [])]
     if len(fields) > 1 and set(fields).intersection((*CDN_COLUMNS, *RELAY_COLUMNS, "protocol", "type")):
         return "csv"
     return "txt"
@@ -291,10 +292,10 @@ def parse_payload(text: str, fmt: str, kind: str, cdn_port: int = 443) -> tuple[
     text = text.strip().removeprefix("\ufeff").strip()
     if not text:
         raise NodeInputError("导入内容为空")
-    if fmt == "auto":
-        fmt = guess_format(text)
     row_numbers: list[int] = []
     try:
+        if fmt == "auto":
+            fmt = guess_format(text)
         if fmt == "csv":
             records = []
             lines = text.splitlines(keepends=True)
@@ -349,6 +350,8 @@ def parse_payload(text: str, fmt: str, kind: str, cdn_port: int = 443) -> tuple[
         raise NodeInputError("无法读取文件，请检查声明的格式") from exc
     if not records:
         raise NodeInputError("没有可导入的节点记录")
+    if len(records) > MAX_IMPORT_RECORDS:
+        raise NodeInputError(f"单次最多导入 {MAX_IMPORT_RECORDS} 条节点记录")
     nodes, errors = [], []
     for i, record in enumerate(records, 1):
         try:

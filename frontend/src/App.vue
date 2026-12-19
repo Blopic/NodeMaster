@@ -41,7 +41,7 @@ const taskFromHash = () => {
 const fromHash = (): Page => {
   if (workspaceFromHash()) return 'nodes'
   if (taskFromHash() !== undefined) return 'tasks'
-  if (location.hash === '#settings-ranking') return 'settings'
+  if (location.hash === '#settings' || location.hash.startsWith('#settings-')) return 'settings'
   return nav.find(item => item.id === location.hash.slice(1))?.id ?? 'overview'
 }
 

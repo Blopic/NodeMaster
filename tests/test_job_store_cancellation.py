@@ -90,3 +90,73 @@ async def test_cancelled_detection_finishes_inflight_result_and_progress_write(t
     assert task["state"] == "cancelled"
     assert task["done"] == 1
     assert store.history(node_id)[0]["task_state"] == "cancelled"
+
+
+async def test_close_marks_running_task_as_interrupted(tmp_path):
+    store = Store(tmp_path)
+    store.initialize()
+    store.set_settings({"app": Settings(two_stage_speedtest=False).model_dump()})
+    node_id = store.import_nodes([parse_one("192.0.2.77", "cdn")])["ids"][0]
+    started = asyncio.Event()
+
+    async def hanging_probe(node, settings, level):
+        started.set()
+        await asyncio.sleep(30)
+        return {}
+
+    manager = await TaskManager(store, probe=hanging_probe).start()
+    ident = await manager.enqueue("detect", {"ids": [node_id], "group": "cdn"})
+    await asyncio.wait_for(started.wait(), timeout=2)
+    await manager.close()
+
+    task = store.task(ident)
+    assert task["state"] == "interrupted"
+
+
+async def test_category_error_cancels_sibling_category_without_orphan_writes(tmp_path):
+    store = Store(tmp_path)
+    store.initialize()
+    store.set_settings({"app": Settings(two_stage_speedtest=False).model_dump()})
+    cdn_id = store.import_nodes([parse_one("192.0.2.78", "cdn")])["ids"][0]
+    turn_id = store.import_nodes([parse_one("turn:192.0.2.79:3478", "nodes")])["ids"][0]
+
+    sibling_cancelled = asyncio.Event()
+    turn_started = asyncio.Event()
+
+    async def probe(node, settings, level):
+        if node.protocol == "cdn":
+            await asyncio.wait_for(turn_started.wait(), timeout=2)
+            # Trigger an unexpected non-probe failure via store hook or CancelledError-free path
+            return {
+                "scope": "cdn:err", "level": "http", "status": "passed",
+                "latency": 10.0, "speed": 5.0, "success_rate": 100.0, "jitter": None, "score": 80.0,
+                "data": {"samples": [{"success": True, "resolved_ip": node.host}]},
+            }
+        turn_started.set()
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            sibling_cancelled.set()
+            raise
+        return {}
+
+    orig_save = store.save_results_batch
+
+    def failing_save(rows):
+        if any(nid == cdn_id for nid, _, _ in rows):
+            raise RuntimeError("disk full during cdn flush")
+        return orig_save(rows)
+
+    store.save_results_batch = failing_save
+    manager = await TaskManager(store, probe=probe).start()
+    try:
+        ident = await manager.enqueue("detect", {"ids": [cdn_id, turn_id], "group": "all"})
+        for _ in range(100):
+            row = store.task(ident)
+            if row["state"] in {"completed", "failed", "cancelled", "interrupted"}:
+                break
+            await asyncio.sleep(0.02)
+        assert row["state"] == "failed"
+        assert sibling_cancelled.is_set()
+    finally:
+        await manager.close()

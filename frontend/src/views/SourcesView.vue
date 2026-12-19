@@ -1,9 +1,12 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { useDesktop } from '../useDesktop'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
-import { dateLabel, diagnosticLabel, request, send, sourceFileLinks, stateLabel, type Source, type SourceBatchReport } from '../api'
+import { dateLabel, diagnosticLabel, isAbortError, request, send, sourceFileLinks, stateLabel, type Source, type SourceBatchReport } from '../api'
 
 const emit = defineEmits<{ task: [id: number]; batch: [] }>()
+const desktop = useDesktop()
+const view = new AbortController()
 const rows = ref<Source[]>([])
 const form = reactive({ name: '', kind: 'cdn', format: 'auto', content: '' })
 const family = ref('both')
@@ -33,11 +36,14 @@ const contentLabel = computed(() =>
 async function action(work: () => Promise<void>) {
   busy.value = true
   error.value = ''
-  try { await work() } catch (e) { error.value = e instanceof Error ? e.message : '操作失败' }
-  finally { busy.value = false }
+  try { await work() } catch (e) { if (!view.signal.aborted && !isAbortError(e)) error.value = e instanceof Error ? e.message : '操作失败' }
+  finally { if (!view.signal.aborted) busy.value = false }
 }
 
-async function load() { rows.value = await request<Source[]>('/api/sources') }
+async function load() {
+  const next = await request<Source[]>('/api/sources', { signal: view.signal })
+  if (!view.signal.aborted) rows.value = next
+}
 
 function add() {
   return action(async () => {
@@ -134,6 +140,7 @@ function sourceReportHint(row: Source) {
 }
 
 onMounted(() => action(load))
+onUnmounted(() => view.abort())
 </script>
 
 <template>
@@ -170,7 +177,7 @@ onMounted(() => action(load))
     </form>
 
     <template v-if="rows.length">
-      <div class="table-wrap desktop-only">
+      <div v-if="desktop" class="table-wrap desktop-only">
         <table class="data-table">
           <thead><tr><th>来源</th><th>类型</th><th>节点数</th><th>刷新结果</th><th>最近刷新</th><th>操作</th></tr></thead>
           <tbody>
@@ -199,7 +206,7 @@ onMounted(() => action(load))
         </table>
       </div>
 
-      <div class="mobile-card-list mobile-only">
+      <div v-else class="mobile-card-list mobile-only">
         <article v-for="row in rows" :key="row.id" class="mobile-card">
           <div class="mobile-card-head">
             <strong class="mobile-card-title">{{ row.name }}</strong>

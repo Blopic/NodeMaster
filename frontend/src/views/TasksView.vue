@@ -2,7 +2,7 @@
 import { computed, onMounted, onUnmounted, reactive, ref, shallowRef, watch } from 'vue'
 import { useDesktop } from '../useDesktop'
 import ExportDialog from '../components/ExportDialog.vue'
-import { dateLabel, detectionGroups, detectionLevelLabel, detectionLevels, diagnosticLabel, endpoint, isActive, locationLabel, metric, protocolLabel,
+import { dateLabel, detectionGroups, detectionLevelLabel, detectionLevels, diagnosticLabel, endpoint, isAbortError, isActive, locationLabel, metric, protocolLabel,
   qualityProviderLabel, request, send, stateLabel, taskKinds, tcpStepLabel,
   type DetectionGroup, type DetectionLevel, type Location, type Task, type TaskEvent, type TaskKind } from '../api'
 
@@ -20,6 +20,7 @@ const delivery = ref<'copy' | 'download'>()
 const deliveryMessage = ref('')
 let timer = 0
 let polling = false
+let detailRequest: AbortController | null = null
 const kinds = taskKinds
 const taskTypes: TaskKind[] = ['detect', 'refresh', 'quality', 'workflow']
 const primaryDetectionGroups: Record<'all' | 'cdn' | 'turn', string> = {
@@ -134,29 +135,55 @@ function onVisibilityChange() {
   }
 }
 
+async function loadDetail(id: number) {
+  detailRequest?.abort()
+  const controller = new AbortController()
+  detailRequest = controller
+  try {
+    const next = await request<Task>('/api/tasks/' + id, { signal: controller.signal })
+    if (!controller.signal.aborted && !view.signal.aborted && id === selected.value) {
+      detail.value = next
+      error.value = ''
+    }
+  } catch (e) {
+    if (!controller.signal.aborted && !view.signal.aborted && !isAbortError(e)) {
+      error.value = e instanceof Error ? e.message : '无法加载任务详情'
+    }
+  } finally {
+    if (detailRequest === controller) detailRequest = null
+  }
+}
+
 async function poll() {
   if (polling || view.signal.aborted) return
   polling = true
   try {
     tasks.value = await request<Task[]>('/api/tasks?summary=true', { signal: view.signal })
     const id = selected.value
-    if (id !== undefined && (detail.value?.id !== id || isActive(detail.value))) {
-      const next = await request<Task>('/api/tasks/' + id, { signal: view.signal })
-      if (id === selected.value) detail.value = next
+    if (id !== undefined && detailRequest === null && (detail.value?.id !== id || isActive(detail.value))) {
+      await loadDetail(id)
     }
-    error.value = ''
-  } catch (e) { error.value = e instanceof Error ? e.message : '无法加载任务' }
-  finally { polling = false }
+    if (!view.signal.aborted) error.value = ''
+  } catch (e) {
+    if (!view.signal.aborted && !isAbortError(e)) {
+      error.value = e instanceof Error ? e.message : '无法加载任务'
+    }
+  } finally { polling = false }
 }
 
 function select(id?: number, reveal = false) {
+  detailRequest?.abort()
   selected.value = id
   scrollToDetail.value = reveal
   detail.value = undefined
   resultsPage.value = 1
   onlyProblems.value = false
   deliveryMessage.value = ''
-  void poll().finally(scheduleNextPoll)
+  if (id !== undefined) {
+    void loadDetail(id).finally(scheduleNextPoll)
+  } else {
+    void poll().finally(scheduleNextPoll)
+  }
 }
 
 function deliveryDone(text: string) { delivery.value = undefined; deliveryMessage.value = text }
@@ -219,6 +246,7 @@ onMounted(async () => {
 
 onUnmounted(() => {
   view.abort()
+  detailRequest?.abort()
   document.removeEventListener('visibilitychange', onVisibilityChange)
   window.clearTimeout(timer)
 })

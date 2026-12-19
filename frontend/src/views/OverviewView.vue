@@ -7,7 +7,7 @@ import ExportDialog from '../components/ExportDialog.vue'
 import NodeDetail from '../components/NodeDetail.vue'
 import RegionLatencyInput from '../components/RegionLatencyInput.vue'
 import RelayCapabilities from '../components/RelayCapabilities.vue'
-import { copyText, copyableAddress, countryFilterKey, countryLabel, dateLabel, detectionLevelLabel, distinctAlternateLocation, errorMessage, filterParams, ipTypeLabel, ipTypes, isActive, locationLabel, locationSourceLabel, metric, networkWarningMessage, readFilterPreset, recommendationLabels, suggestionEmptyMessage, relayModeFilters, request, stateLabel, taskKinds, writeFilterPreset, type Filters, type NetworkNode, type RecommendationWeights, type RegionFilterDiagnostics, type SuggestionGroup, type SuggestionMode, type Summary, type Task } from '../api'
+import { copyText, copyableAddress, countryFilterKey, countryLabel, dateLabel, detectionLevelLabel, distinctAlternateLocation, errorMessage, filterParams, ipTypeLabel, ipTypes, isAbortError, isActive, locationLabel, locationSourceLabel, metric, networkWarningMessage, readFilterPreset, recommendationBadge, recommendationLabels, suggestionEmptyMessage, relayModeFilters, request, stateLabel, taskKinds, writeFilterPreset, type Filters, type NetworkNode, type RecommendationWeights, type RegionFilterDiagnostics, type SuggestionGroup, type SuggestionMode, type Summary, type Task } from '../api'
 
 const emit = defineEmits<{ nodes: [filters?: Record<string, string | boolean>]; task: [id: number]; import: [] }>()
 const stats = ref<Summary>()
@@ -171,7 +171,7 @@ async function reload() {
     stats.value = summary
     tasks.value = recent
     error.value = ''
-  } catch (e) { error.value = errorMessage(e) }
+  } catch (e) { if (!view.signal.aborted && !isAbortError(e)) error.value = errorMessage(e) }
   finally { polling = false }
 }
 
@@ -206,7 +206,7 @@ async function recommend(query: typeof applied.value, nextPage: number) {
       filterDiagnostics.value = data.filter_diagnostics
       applied.value = query
     }
-  } catch (e) { if (!controller.signal.aborted) { suggestionError.value = errorMessage(e); suggestions.value = [] } }
+  } catch (e) { if (!controller.signal.aborted && !isAbortError(e)) { suggestionError.value = errorMessage(e); suggestions.value = [] } }
   finally { if (!controller.signal.aborted) suggestionBusy.value = false }
 }
 
@@ -242,12 +242,25 @@ async function copyAddress(row: NetworkNode) {
   } catch (e) { deliveryMessage.value = errorMessage(e) }
 }
 
+let regionRequest: AbortController | null = null
+
 async function loadRegions(current: SuggestionGroup) {
+  regionRequest?.abort()
+  const controller = new AbortController()
+  regionRequest = controller
   regionOptions.value = []
   try {
-    const regions = await request<{ country: string | null; count: number }[]>('/api/nodes/regions?workspace=' + (current === 'cdn' ? 'cdn' : 'turn'), { signal: view.signal })
-    if (current === group.value) regionOptions.value = regions.map(row => ({ value: row.country ?? 'unknown', label: countryLabel(row.country) }))
-  } catch (e) { if (current === group.value) suggestionError.value = errorMessage(e) }
+    const regions = await request<{ country: string | null; count: number }[]>('/api/nodes/regions?workspace=' + (current === 'cdn' ? 'cdn' : 'turn'), { signal: controller.signal })
+    if (!controller.signal.aborted && !view.signal.aborted && current === group.value) {
+      regionOptions.value = regions.map(row => ({ value: row.country ?? 'unknown', label: countryLabel(row.country) }))
+    }
+  } catch (e) {
+    if (!controller.signal.aborted && !view.signal.aborted && !isAbortError(e) && current === group.value) {
+      suggestionError.value = errorMessage(e)
+    }
+  } finally {
+    if (regionRequest === controller) regionRequest = null
+  }
 }
 
 watch(group, current => {
@@ -288,6 +301,7 @@ onMounted(async () => {
 onUnmounted(() => {
   view.abort()
   suggestionRequest?.abort()
+  regionRequest?.abort()
   document.removeEventListener('visibilitychange', onVisibilityChange)
   window.clearTimeout(timer)
   window.clearTimeout(copyResetTimer)
@@ -500,7 +514,7 @@ onUnmounted(() => {
           <div class="mobile-card-head">
             <button type="button" class="text-button mobile-card-title" @click="detail = row.id">#{{ applied.offset + index + 1 }} · {{ row.name }}</button>
             <span class="state-chip" data-state="passed">
-              {{ applied.mode === 'combined' ? '综合 ' + metric(row.combined_score) : metric(row.score) }}
+              {{ recommendationBadge(row, applied.mode) }}
             </span>
           </div>
           <div class="mobile-card-address mono">

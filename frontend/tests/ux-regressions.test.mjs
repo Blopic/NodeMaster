@@ -36,7 +36,8 @@ test('three-state theme engine supports system, light, and dark with theme-color
   assert.match(appVue, /themeOptions/)
   assert.match(styleCss, /:root\[data-theme="dark"\]/)
   assert.match(styleCss, /@media \(min-width: 860px\)\s*\{\s*\.mobile-only\s*\{\s*display:\s*none\s*!important;/)
-  assert.match(styleCss, /@media \(max-width: 859px\)\s*\{\s*\.desktop-only\s*\{\s*display:\s*none\s*!important;/)
+  assert.match(styleCss, /@media \(max-width: 859\.98px\)\s*\{\s*\.desktop-only\s*\{\s*display:\s*none\s*!important;/)
+  assert.doesNotMatch(styleCss, /max-width:\s*859px\b/, 'integer 859px breakpoint creates fractional-DPI gap')
 })
 
 test('large responsive lists mount one representation and cancel page-scoped requests', async () => {
@@ -84,4 +85,34 @@ test('UX bug fixes: ImportDialog workspace alignment & GB18030 fallback, RegionL
   assert.match(nodeDetail, /resetDateRange/)
   assert.match(settingsView, /revertChanges/)
   assert.match(settingsView, /data-tab="execution"/)
+  assert.match(settingsView, /role="tab"/)
+  assert.match(settingsView, /:aria-selected="tab === item\.id"/)
+  assert.match(settingsView, /hashchange/)
+})
+
+test('P1-1 / P1-2 / P2-2: independent cancellation, fractional-DPI safety, single-DOM lists, and lifecycle badges', async () => {
+  const [tasksView, overviewView, nodeDetail, sourcesView, schedulesView, filterChoices, nodesView] = await Promise.all([
+    readFile(new URL('../src/views/TasksView.vue', import.meta.url), 'utf8'),
+    readFile(new URL('../src/views/OverviewView.vue', import.meta.url), 'utf8'),
+    readFile(new URL('../src/components/NodeDetail.vue', import.meta.url), 'utf8'),
+    readFile(new URL('../src/views/SourcesView.vue', import.meta.url), 'utf8'),
+    readFile(new URL('../src/views/SchedulesView.vue', import.meta.url), 'utf8'),
+    readFile(new URL('../src/components/FilterChoices.vue', import.meta.url), 'utf8'),
+    readFile(new URL('../src/views/NodesView.vue', import.meta.url), 'utf8'),
+  ])
+
+  assert.match(tasksView, /let detailRequest:\s*AbortController\s*\|\s*null/)
+  assert.match(tasksView, /async function loadDetail\(/)
+  assert.match(overviewView, /let regionRequest:\s*AbortController\s*\|\s*null/)
+  assert.match(overviewView, /recommendationBadge\(row, applied\.mode\)/)
+  assert.match(nodeDetail, /let detailRequest:\s*AbortController\s*\|\s*null/)
+  assert.match(nodeDetail, /onUnmounted/)
+  assert.match(sourcesView, /useDesktop\(\)/)
+  assert.match(sourcesView, /v-if="desktop" class="table-wrap desktop-only"/)
+  assert.match(sourcesView, /new AbortController\(\)/)
+  assert.match(schedulesView, /useDesktop\(\)/)
+  assert.match(schedulesView, /v-if="desktop" class="table-wrap desktop-only"/)
+  assert.match(schedulesView, /new AbortController\(\)/)
+  assert.doesNotMatch(filterChoices, /max-width:\s*859px\b/)
+  assert.match(nodesView, /lifecycleLabel\(row\.lifecycle\)/)
 })

@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { Copy, Check } from 'lucide-vue-next'
 import ConfirmDialog from './ConfirmDialog.vue'
 import Modal from './Modal.vue'
 import RelayCapabilities from './RelayCapabilities.vue'
-import { copyText, dateLabel, detectionLevelLabel, diagnosticLabel, endpoint, errorMessage, ipTypeLabel, locationLabel, metric, protocolLabel, qualityProviderLabel, request, send, stateLabel, tcpStepLabel,
+import { copyText, dateLabel, detectionLevelLabel, diagnosticLabel, endpoint, errorMessage, ipTypeLabel, isAbortError, locationLabel, metric, protocolLabel, qualityProviderLabel, request, send, stateLabel, tcpStepLabel,
   type NodeDetail, type QualityCheck, type QualityProfile } from '../api'
 
 const props = defineProps<{ id: number }>()
@@ -86,7 +86,12 @@ const chart = computed(() => {
   return { points, line: points.map(point => point.x + ',' + point.y).join(' '), max }
 })
 
+let detailRequest: AbortController | null = null
+
 async function load(filter = false) {
+  detailRequest?.abort()
+  const controller = new AbortController()
+  detailRequest = controller
   error.value = ''
   const params = new URLSearchParams()
   if (filter && range.start) params.set('start', new Date(range.start + 'T00:00:00+08:00').toISOString().replace('Z', '+00:00'))
@@ -96,11 +101,18 @@ async function load(filter = false) {
     params.set('end', nextDay.toISOString().replace('Z', '+00:00'))
   }
   try {
-    node.value = await request<NodeDetail>('/api/nodes/' + props.id + '?' + params)
-    history.value = node.value.history
-    if (!scopes.value.includes(activeScope.value)) activeScope.value = scopes.value[0] ?? ''
-  } catch (e) { error.value = errorMessage(e) }
-  finally { loading.value = false }
+    const next = await request<NodeDetail>('/api/nodes/' + props.id + '?' + params, { signal: controller.signal })
+    if (!controller.signal.aborted) {
+      node.value = next
+      history.value = next.history
+      if (!scopes.value.includes(activeScope.value)) activeScope.value = scopes.value[0] ?? ''
+    }
+  } catch (e) {
+    if (!controller.signal.aborted && !isAbortError(e)) error.value = errorMessage(e)
+  } finally {
+    if (detailRequest === controller) detailRequest = null
+    if (!controller.signal.aborted) loading.value = false
+  }
 }
 
 function resetDateRange() {
@@ -150,6 +162,7 @@ async function confirmReveal() {
 }
 
 onMounted(() => void load())
+onUnmounted(() => { detailRequest?.abort() })
 </script>
 
 <template>

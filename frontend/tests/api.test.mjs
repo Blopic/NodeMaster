@@ -6,7 +6,7 @@ import ts from 'typescript'
 const source = await readFile(new URL('../src/api.ts', import.meta.url), 'utf8')
 const nodesView = await readFile(new URL('../src/views/NodesView.vue', import.meta.url), 'utf8')
 const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } })
-const { locationLabel, locationSourceLabel, distinctAlternateLocation, diagnosticLabel, networkWarningMessage, protocols, sourceFileLinks, parseRegionLatencyRules, appendRegionLatencyRule, invalidRegionLatencyRules, regionFilterDiagnosticsLabel, suggestionEmptyMessage } = await import('data:text/javascript;base64,' + Buffer.from(outputText).toString('base64'))
+const { locationLabel, locationSourceLabel, distinctAlternateLocation, diagnosticLabel, networkWarningMessage, protocols, sourceFileLinks, parseRegionLatencyRules, appendRegionLatencyRule, invalidRegionLatencyRules, regionFilterDiagnosticsLabel, suggestionEmptyMessage, isAbortError, lifecycleLabel, recommendationBadge, request, exportAppLogs } = await import('data:text/javascript;base64,' + Buffer.from(outputText).toString('base64'))
 
 test('mapped edge cities display Chinese location without duplicate country or unknown region', () => {
   for (const [colo, country, city, expected] of [
@@ -96,4 +96,48 @@ test('sourceFileLinks recognizes GitHub raw/blob/gist extensionless links and re
   assert.equal(sourceFileLinks('`https://gist.githubusercontent.com/org/abc123/raw`'), true)
   assert.equal(sourceFileLinks('<https://example.com/ips.txt'), false)
   assert.equal(sourceFileLinks('https://github.com/org/repo/tree/main/dir'), false)
+})
+
+test('request preserves AbortError instead of turning cancellation into connection error', async () => {
+  const originalFetch = globalThis.fetch
+  const controller = new AbortController()
+  globalThis.fetch = async (_url, opts) => {
+    const err = new Error('The operation was aborted')
+    err.name = 'AbortError'
+    assert.equal(opts?.signal, controller.signal)
+    throw err
+  }
+  try {
+    controller.abort()
+    await assert.rejects(
+      () => request('/api/tasks', { signal: controller.signal }),
+      err => isAbortError(err),
+    )
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('recommendationBadge aligns score formatting across all modes and lifecycleLabel formats states', () => {
+  const row = { combined_score: 91.5, quality_score: 88, score: 77.2, level: 'full', relay_mode: 'tcp' }
+  assert.equal(recommendationBadge(row, 'combined'), '综合 91.5')
+  assert.equal(recommendationBadge(row, 'quality'), '风险 88')
+  assert.equal(recommendationBadge(row, 'stability'), '稳定 91.5')
+  assert.equal(recommendationBadge(row, 'overall'), '77.2')
+  assert.match(recommendationBadge(row, 'latency'), /TCP/)
+  assert.equal(lifecycleLabel('cooldown'), '冷却中')
+  assert.equal(lifecycleLabel('quarantined'), '软隔离')
+  assert.equal(lifecycleLabel('active'), '')
+})
+
+test('exportAppLogs rejects cleanly on desktop instead of calling nonexistent /api/maintenance/logs', async () => {
+  const originalFetch = globalThis.fetch
+  let fetched = false
+  globalThis.fetch = async () => { fetched = true; return new Response('') }
+  try {
+    await assert.rejects(() => exportAppLogs(), /暂不支持/)
+    assert.equal(fetched, false)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
 })

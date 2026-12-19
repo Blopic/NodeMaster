@@ -9,7 +9,7 @@ import FilterChoices from '../components/FilterChoices.vue'
 import ExportDialog from '../components/ExportDialog.vue'
 import RegionLatencyInput from '../components/RegionLatencyInput.vue'
 import RelayCapabilities from '../components/RelayCapabilities.vue'
-import { copyText, copyableAddress, countryFilterKey, countryLabel, dateLabel, detectionGroups, detectionLevelLabel, distinctAlternateLocation, errorMessage, filterParams, ipTypeLabel, ipTypes, locationLabel, locationSourceLabel, metric, networkWarningMessage, protocols, protocolLabel, readFilterPreset, regionFilterDiagnosticsLabel, relayModeFilters, request, send, stateLabel, writeFilterPreset,
+import { copyText, copyableAddress, countryFilterKey, countryLabel, dateLabel, detectionGroups, detectionLevelLabel, distinctAlternateLocation, errorMessage, filterParams, ipTypeLabel, ipTypes, isAbortError, lifecycleLabel, locationLabel, locationSourceLabel, metric, networkWarningMessage, protocols, protocolLabel, readFilterPreset, regionFilterDiagnosticsLabel, relayModeFilters, request, send, stateLabel, writeFilterPreset,
   type DetectionGroup, type Filters, type NetworkNode, type NetworkStatus, type NodeWorkspace, type RegionFilterDiagnostics, type Source, type Summary } from '../api'
 
 type RetainPreview = { kept: number; removed: number; mode?: 'disable' | 'delete'; token: string }
@@ -383,7 +383,9 @@ function deliveryDone(text: string) {
 }
 
 function refreshRegions() {
-  return request<typeof regions.value>('/api/nodes/regions?workspace=' + props.workspace, { signal: view.signal }).then(result => { regions.value = result }).catch(e => { error.value = errorMessage(e) })
+  return request<typeof regions.value>('/api/nodes/regions?workspace=' + props.workspace, { signal: view.signal })
+    .then(result => { if (!view.signal.aborted) regions.value = result })
+    .catch(e => { if (!view.signal.aborted && !isAbortError(e)) error.value = errorMessage(e) })
 }
 
 function qualityChecked() {
@@ -397,7 +399,9 @@ onMounted(async () => {
   if (view.signal.aborted) return
   void load()
   void refreshRegions()
-  void request<Source[]>('/api/sources', { signal: view.signal }).then(result => { sources.value = result }).catch(e => { error.value = errorMessage(e) })
+  void request<Source[]>('/api/sources', { signal: view.signal })
+    .then(result => { if (!view.signal.aborted) sources.value = result })
+    .catch(e => { if (!view.signal.aborted && !isAbortError(e)) error.value = errorMessage(e) })
   if (props.workspace !== 'turn') {
     void request<Summary>('/api/summary', { signal: view.signal }).then(result => { networkStatus.value = result.network_status }).catch(() => {})
   }
@@ -539,7 +543,7 @@ onUnmounted(() => {
               <th>延迟</th>
               <th v-if="workspace === 'cdn' || workspace === 'all'">下载速度</th>
               <th>地区<span v-if="workspace === 'turn' || rowGroups.some(group => group.rows.some(row => row.protocol !== 'cdn'))"> / IP 类型</span></th>
-              <th>最近检测</th>
+              <th class="col-tested">最近检测</th>
               <th>操作</th>
             </tr>
           </thead>
@@ -561,7 +565,10 @@ onUnmounted(() => {
               </td>
               <td>{{ protocolLabel(row.protocol) }}<small class="muted block">{{ row.transport.toUpperCase() }}</small></td>
               <td>
-                <span class="state-chip" :data-state="row.enabled ? row.status : 'untested'">{{ row.enabled ? stateLabel(row.status) : '已停用' }}</span>
+                <div class="state-chip-group">
+                  <span class="state-chip" :data-state="row.enabled ? row.status : 'untested'">{{ row.enabled ? stateLabel(row.status) : '已停用' }}</span>
+                  <span v-if="lifecycleLabel(row.lifecycle)" class="state-chip lifecycle-chip" :data-lifecycle="row.lifecycle">{{ lifecycleLabel(row.lifecycle) }}</span>
+                </div>
                 <small v-if="row.level" class="muted block">{{ detectionLevelLabel(row.level, row.relay_mode) }}</small>
                 <RelayCapabilities v-if="row.protocol === 'turn' || row.protocol === 'turns'" :capabilities="row.relay_capabilities" />
               </td>
@@ -574,7 +581,7 @@ onUnmounted(() => {
                 <small v-if="row.protocol !== 'cdn'" class="muted block">{{ ipTypeLabel(row.ip_type) }}</small>
                 <small v-if="row.quality_score != null" class="muted block">风险参考分 {{ metric(row.quality_score) }}</small>
               </td>
-              <td>{{ dateLabel(row.tested) }}</td>
+              <td class="col-tested">{{ dateLabel(row.tested) }}</td>
               <td>
                 <div class="toolbar">
                   <button type="button" class="button quiet" :aria-label="'查看 ' + row.name + ' 详情'" @click="detail = row.id">详情</button>
@@ -605,7 +612,10 @@ onUnmounted(() => {
                 </label>
                 <button type="button" class="text-button mobile-card-title" @click="detail = row.id">{{ row.name }}</button>
               </div>
-              <span class="state-chip" :data-state="row.enabled ? row.status : 'untested'">{{ row.enabled ? stateLabel(row.status) : '已停用' }}</span>
+              <div class="state-chip-group">
+                <span class="state-chip" :data-state="row.enabled ? row.status : 'untested'">{{ row.enabled ? stateLabel(row.status) : '已停用' }}</span>
+                <span v-if="lifecycleLabel(row.lifecycle)" class="state-chip lifecycle-chip" :data-lifecycle="row.lifecycle">{{ lifecycleLabel(row.lifecycle) }}</span>
+              </div>
             </div>
             <div class="mobile-card-address mono">
               <span>{{ copyableAddress(row) }}</span>

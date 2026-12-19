@@ -17,7 +17,7 @@ from urllib.request import getproxies
 import httpx
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, HTTPException, Path as FastAPIPath, Query, Request
 from pydantic import BaseModel, Field, ValidationError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.responses import FileResponse, Response
@@ -48,7 +48,9 @@ SuggestionGroup = Literal["cdn", "turn", "turn_server", "all"]
 SuggestionPresetGroup = Literal["cdn", "turn", "turn_server"]
 SuggestionMode = Literal["combined", "overall", "latency", "stability", "quality"]
 MAX_DB_ID = 2**63 - 1
+MAX_NAMED_SOURCE_BYTES = 1024 * 1024
 DbId = Annotated[int, Field(strict=True, ge=1, le=MAX_DB_ID)]
+PathId = Annotated[int, FastAPIPath(ge=1, le=MAX_DB_ID)]
 
 
 def error(status: int, message: str) -> HTTPException:
@@ -118,7 +120,7 @@ class SourceBatch(Body):
 
 
 class NodeActions(Body):
-    ids: list[int] = Field(min_length=1, max_length=1000)
+    ids: list[DbId] = Field(min_length=1, max_length=1000)
     action: Literal["enable", "disable", "metadata", "delete"]
     tags: list[str] = Field(default_factory=list, max_length=30)
     notes: str | None = Field(default=None, max_length=2000)
@@ -142,14 +144,14 @@ class RetainBody(NodeSelection):
 
 class RestoreBody(Body):
     workspace: Workspace = "all"
-    source_id: int | None = Field(default=None, ge=1)
-    ids: list[int] | None = Field(default=None, max_length=5000)
+    source_id: DbId | None = None
+    ids: list[DbId] | None = Field(default=None, max_length=5000)
     include_quarantined: bool = False
 
 
 class PurgeBody(Body):
     workspace: Workspace = "all"
-    ids: list[int] | None = Field(default=None, max_length=5000)
+    ids: list[DbId] | None = Field(default=None, max_length=5000)
     clear_eliminated: bool = False
     confirm: bool = False
 
@@ -176,7 +178,7 @@ class ExportBody(NodeSelection):
     suffix: str = Field(default="", max_length=500)
     preferred_endpoint: str = Field(default="", max_length=300)
     recommendation: RecommendationSelection | None = None
-    task_id: int | None = Field(default=None, ge=1)
+    task_id: DbId | None = None
     addresses_only: bool = False
 
 
@@ -184,8 +186,8 @@ class TaskBody(Body):
     model_config = {"extra": "forbid", "populate_by_name": True}
     kind: Literal["detect", "refresh", "quality", "workflow", "watch"] = "detect"
     group: Literal["all", "cdn", "turn", "turn_server", "turn_relay"] = "all"
-    ids: list[int] = Field(default_factory=list, max_length=5000)
-    source_ids: list[int] = Field(default_factory=list, max_length=100, alias="sources")
+    ids: list[DbId] = Field(default_factory=list, max_length=5000)
+    source_ids: list[DbId] = Field(default_factory=list, max_length=100, alias="sources")
     level: Literal["quick", "standard", "full"] = "standard"
     fast: bool = False
     only_expired: bool = True
@@ -567,7 +569,12 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
                 origin_port = part.port or (443 if part.scheme == "https" else 80)
             except ValueError:
                 return Response("拒绝跨来源请求", status_code=403)
-            expected_ports = {port, int(os.environ.get("NODEMASTER_DEV_PORT", port))}
+            expected_ports = {port}
+            raw_dev_port = os.environ.get("NODEMASTER_DEV_PORT", "").strip()
+            if raw_dev_port.isascii() and raw_dev_port.isdigit():
+                dev_port = int(raw_dev_port)
+                if 1 <= dev_port <= 65535:
+                    expected_ports.add(dev_port)
             if part.scheme not in {"http", "https"} or part.hostname not in {"localhost", "127.0.0.1", "::1"} or origin_port not in expected_ports:
                 return Response("拒绝跨来源请求", status_code=403)
         response = await call_next(request)
@@ -655,7 +662,10 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
         if saved is None:
             raise error(404, "计划不存在")
         schedules = await db(store.schedules)
-        attach_schedule(next(r for r in schedules if r["id"] == saved))
+        row = next((r for r in schedules if r["id"] == saved), None)
+        if row is None:
+            raise error(404, "计划不存在")
+        attach_schedule(row)
         return saved
 
     @app.get("/api/health")
@@ -673,7 +683,7 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
     async def list_nodes(q: str | None = None, protocol: list[str] | None = Query(default=None), transport: str | None = None,
         group: Literal["turn"] | None = None,
         status: list[str] | None = Query(default=None), family: int | None = Query(default=None, ge=4, le=6),
-        port: int | None = Query(default=None, ge=1, le=65535), source: int | None = Query(default=None, ge=1),
+        port: int | None = Query(default=None, ge=1, le=65535), source: int | None = Query(default=None, ge=1, le=MAX_DB_ID),
         tag: str | None = None, country: list[str] | None = Query(default=None), ip_type: list[str] | None = Query(default=None),
         lifecycle: list[str] | None = Query(default=None),
         workspace: Workspace | None = None,
@@ -775,21 +785,23 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
             for item in nodes:
                 item.tags = sorted(set(item.tags) | tags)[:30]
         # A pasted list is never a subscription, even when it contains a single HTTPS proxy URI.
-        content = json.dumps([node.original for node in nodes], ensure_ascii=False) if body.name and nodes else None
-        return nodes, rows[:30], content
+        clean_name = (body.name or "").strip()
+        content = json.dumps([node.original for node in nodes], ensure_ascii=False) if clean_name and nodes else None
+        if content is not None and len(content.encode("utf-8")) > MAX_NAMED_SOURCE_BYTES:
+            raise NodeInputError("保存为命名来源的内容上限为 1 MiB，请取消来源名称或拆分导入")
+        return nodes, rows[:30], content, clean_name
 
     @app.post("/api/import")
     async def import_nodes(request: Request):
         body = await get_model(request, ImportBody)
         try:
-            nodes, rows, content = await asyncio.to_thread(prepare_import, body, await async_settings())
-            ident = None
-            if content is not None:
-                ident = await db(store.add_source, body.name, "cdn" if body.format == "cidr" else body.kind,
-                                 "json", content, body.max_candidates)
-            result = await db(store.import_nodes, nodes, ident, restore_deleted=True)
-            if ident is not None:
-                result["source_id"] = ident
+            nodes, rows, content, clean_name = await asyncio.to_thread(prepare_import, body, await async_settings())
+            source_spec = (
+                (clean_name, "cdn" if body.format == "cidr" else body.kind, "json", content, body.max_candidates)
+                if content is not None
+                else None
+            )
+            result = await db(store.import_nodes, nodes, None, restore_deleted=True, source_spec=source_spec)
             return {**result, "errors": rows, "truncated": 0}
         except NodeInputError as exc:
             raise error(422, str(exc)) from exc
@@ -803,10 +815,12 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
             raise error(422, str(exc)) from exc
         report = await db(store.import_nodes, [parsed])
         rows = await db(store.list_nodes, {"ids": report["ids"]}, 1)
+        if not rows["items"]:
+            raise error(404, "节点不存在")
         return {"node": rows["items"][0], **report}
 
     @app.get("/api/nodes/{ident}")
-    async def node_detail(ident: int, start: str | None = None, end: str | None = None,
+    async def node_detail(ident: PathId, start: str | None = None, end: str | None = None,
                           history_limit: int = Query(default=100, ge=1, le=500)):
         rows = (await db(store.list_nodes, {"ids": [ident]}, 1))["items"]
         if not rows:
@@ -820,7 +834,7 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
         return item
 
     @app.post("/api/nodes/{ident}/configuration")
-    async def node_configuration(ident: int):
+    async def node_configuration(ident: PathId):
         node = await db(store.get_node, ident)
         if not node:
             raise error(404, "节点不存在")
@@ -844,12 +858,12 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
         return {"id": await make_schedule(await get_model(request, ScheduleBody), None)}
 
     @app.put("/api/schedules/{ident}")
-    async def update_schedule(ident: int, request: Request):
+    async def update_schedule(ident: PathId, request: Request):
         body = await get_model(request, ScheduleBody)
         return {"id": await make_schedule(body, ident), "enabled": body.enabled}
 
     @app.delete("/api/schedules/{ident}")
-    async def delete_schedule(ident: int):
+    async def delete_schedule(ident: PathId):
         job = f"schedule-{ident}"
         if scheduler.get_job(job):
             scheduler.remove_job(job)
@@ -858,7 +872,7 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
         return {"deleted": True}
 
     @app.post("/api/schedules/{ident}/run")
-    async def run_schedule(ident: int):
+    async def run_schedule(ident: PathId):
         row = next((item for item in await db(store.schedules) if item["id"] == ident), None)
         if not row:
             raise error(404, "计划不存在")
@@ -875,7 +889,7 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
         return {**result, "history": await db(store.quality, parsed.compressed)}
 
     @app.post("/api/nodes/{ident}/ip-quality")
-    async def check_node_quality(ident: int, force: bool = False):
+    async def check_node_quality(ident: PathId, force: bool = False):
         node = await db(store.get_node, ident)
         if not node:
             raise error(404, "节点不存在")
@@ -1229,7 +1243,7 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
         return {"added": len(ids), "duplicates": duplicates, "errors": errors, "task_id": task}
 
     @app.patch("/api/sources/{ident}")
-    async def update_source(ident: int, request: Request):
+    async def update_source(ident: PathId, request: Request):
         body = await get_model(request, SourceUpdate)
         try:
             updated = await db(store.source_update, ident, body.model_dump(exclude_none=True))
@@ -1237,16 +1251,19 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
             raise error(422, str(exc)) from exc
         if not updated:
             raise error(404, "来源不存在")
-        return next(row for row in await db(store.list_sources) if row["id"] == ident)
+        row = next((row for row in await db(store.list_sources) if row["id"] == ident), None)
+        if row is None:
+            raise error(404, "来源不存在")
+        return row
 
     @app.delete("/api/sources/{ident}")
-    async def delete_source(ident: int):
+    async def delete_source(ident: PathId):
         if not await db(store.source_action, ident):
             raise error(404, "来源不存在")
         return {"deleted": True}
 
     @app.post("/api/sources/{ident}/refresh")
-    async def source_refresh(ident: int, restore_deleted: bool = False):
+    async def source_refresh(ident: PathId, restore_deleted: bool = False):
         item = await db(store.get_source, ident)
         if not item:
             raise error(404, "来源不存在")
@@ -1258,7 +1275,7 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
         return {"task_id": await app.state.manager.enqueue("refresh", opts)}
 
     @app.post("/api/sources/{ident}/reset-eliminated")
-    async def source_reset_eliminated(ident: int):
+    async def source_reset_eliminated(ident: PathId):
         try:
             return await db(store.reset_source_eliminated, ident)
         except LookupError as exc:
@@ -1269,7 +1286,7 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
         return await db(store.tasks, summary=summary)
 
     @app.get("/api/tasks/{ident}")
-    async def get_task(ident: int):
+    async def get_task(ident: PathId):
         item = await db(store.task, ident)
         if not item:
             raise error(404, "任务不存在")
@@ -1297,7 +1314,7 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
         return {"task_id": await app.state.manager.enqueue(body.kind, await task_options(body))}
 
     @app.post("/api/tasks/{ident}/cancel")
-    async def cancel_task(ident: int):
+    async def cancel_task(ident: PathId):
         if not await app.state.manager.cancel(ident):
             raise error(409, "任务不存在或已结束")
         return {"cancelled": True}

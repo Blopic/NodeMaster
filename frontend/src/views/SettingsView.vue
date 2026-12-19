@@ -2,7 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { RotateCcw, Route, Save, Shield } from 'lucide-vue-next'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
-import { dateLabel, diagnosticLabel, errorMessage, exportAppLogs, formatBytes, metric, recommendationLabels, relayModes, request, send, type MaintenanceStatus, type RecommendationWeights, type RelayMode } from '../api'
+import { dateLabel, diagnosticLabel, errorMessage, exportAppLogs, formatBytes, isAbortError, metric, recommendationLabels, relayModes, request, send, type MaintenanceStatus, type RecommendationWeights, type RelayMode } from '../api'
 
 const emit = defineEmits<{ dirty: [value: boolean] }>()
 
@@ -88,7 +88,26 @@ type OfflineGeoStatus = {
   update?: { updated: Record<string, unknown>; errors: Record<string, string> }
 }
 
-const tab = ref<Section>(location.hash === '#settings-ranking' ? 'ranking' : 'cdn')
+const view = new AbortController()
+
+function sectionFromHash(): Section {
+  const match = /^#settings-(cdn|execution|ranking|quality)$/.exec(location.hash)
+  return (match?.[1] as Section | undefined) ?? 'cdn'
+}
+
+const tab = ref<Section>(sectionFromHash())
+
+function selectTab(next: Section) {
+  tab.value = next
+  const targetHash = next === 'cdn' ? '#settings' : '#settings-' + next
+  if (location.hash !== targetHash) window.history.replaceState(null, '', targetHash)
+}
+
+function syncTabFromHash() {
+  if (location.hash === '#settings' || location.hash.startsWith('#settings-')) {
+    tab.value = sectionFromHash()
+  }
+}
 const formRef = ref<HTMLFormElement>()
 const settings = ref<Settings>()
 const configured = ref<Record<Provider, boolean>>({ ipinfo: false, abuseipdb: false, ipapi: false })
@@ -216,12 +235,23 @@ watch(() => [settings.value?.cdn_domain, settings.value?.cdn_path, settings.valu
 
 async function load() {
   error.value = ''
+  const options = { signal: view.signal }
   try {
-    receive(await request<SettingsResponse>('/api/settings'))
-    usage.value = (await request<{ records: typeof usage.value }>('/api/ip-quality/usage')).records
-    offlineGeo.value = await request<OfflineGeoStatus>('/api/quality/offline-geo').catch(() => offlineGeo.value)
-    maintenance.value = await request<MaintenanceStatus>('/api/maintenance/status').catch(() => undefined)
-  } catch (e) { error.value = errorMessage(e) }
+    const loaded = await request<SettingsResponse>('/api/settings', options)
+    if (view.signal.aborted) return
+    receive(loaded)
+    const usageResp = await request<{ records: typeof usage.value }>('/api/ip-quality/usage', options)
+    if (view.signal.aborted) return
+    usage.value = usageResp.records
+    offlineGeo.value = await request<OfflineGeoStatus>('/api/quality/offline-geo', options).catch(e => {
+      if (view.signal.aborted || isAbortError(e)) throw e
+      return offlineGeo.value
+    })
+    maintenance.value = await request<MaintenanceStatus>('/api/maintenance/status', options).catch(e => {
+      if (view.signal.aborted || isAbortError(e)) throw e
+      return undefined
+    })
+  } catch (e) { if (!view.signal.aborted && !isAbortError(e)) error.value = errorMessage(e) }
 }
 
 async function runCleanup() {
@@ -376,7 +406,14 @@ function useTcpTarget(host: string) {
   settings.value.relay_tcp_path = '/'
 }
 
-onMounted(load)
+onMounted(() => {
+  window.addEventListener('hashchange', syncTabFromHash)
+  void load()
+})
+onUnmounted(() => {
+  view.abort()
+  window.removeEventListener('hashchange', syncTabFromHash)
+})
 </script>
 
 <template>
@@ -401,7 +438,7 @@ onMounted(load)
     <p v-if="notice" class="notice" role="status">{{ notice }}</p>
 
     <div v-if="settings" class="segmented settings-tabs" role="tablist" aria-label="设置类别">
-      <button v-for="item in sections" :key="item.id" type="button" :aria-pressed="tab === item.id" @click="tab = item.id">{{ item.title }}</button>
+      <button v-for="item in sections" :key="item.id" type="button" role="tab" :aria-selected="tab === item.id" @click="selectTab(item.id)">{{ item.title }}</button>
     </div>
 
     <form v-if="settings" id="settings-form" ref="formRef" class="stack" novalidate @submit.prevent="submitForm">

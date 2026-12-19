@@ -5,7 +5,7 @@ defineProps<{ label: string; options: { value: string; label: string }[] }>()
 const selected = defineModel<string[]>({ required: true })
 const menu = ref<HTMLDetailsElement>()
 
-const isMobileViewport = () => typeof window !== 'undefined' && window.matchMedia('(max-width: 859px)').matches
+const isMobileViewport = () => typeof window !== 'undefined' && window.matchMedia('(max-width: 859.98px)').matches
 
 function closeOutside(event: PointerEvent) {
   if (isMobileViewport()) return
@@ -67,7 +67,7 @@ summary.button { display: list-item; cursor: pointer; min-width: 112px; font-var
 .clear-choice { display: block; width: 100%; min-height: 30px; padding-block: 4px; text-align: left; }
 .clear-choice:disabled { color: var(--muted); cursor: default; opacity: 0.55; }
 
-@media (max-width: 859px) {
+@media (max-width: 859.98px) {
   .filter-choices { width: 100%; }
   summary.button {
     width: 100%;

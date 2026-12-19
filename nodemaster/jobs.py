@@ -90,6 +90,7 @@ class TaskManager:
         self.tasks: dict[int, asyncio.Task[None]] = {}
         self.active: set[int] = set()
         self.cancel_events: dict[int, asyncio.Event] = {}
+        self._user_cancelled: set[int] = set()
         self._committed_terminal: set[int] = set()
         self.in_flight: set[str] = set()
         self.lifecycle_lock = asyncio.Lock()
@@ -97,10 +98,12 @@ class TaskManager:
         self.worker: asyncio.Task[None] | None = None
         self.light_worker: asyncio.Task[None] | None = None
         self.closed = False
+        self._shutting_down = False
 
     async def start(self):
         await self.store.run_async(self.store.recover_tasks)
         self.closed = False
+        self._shutting_down = False
         self.worker = asyncio.create_task(self.run(self.heavy_queue))
         self.light_worker = asyncio.create_task(self.run(self.light_queue))
         return self
@@ -108,6 +111,7 @@ class TaskManager:
     async def close(self):
         async with self.lifecycle_lock:
             self.closed = True
+            self._shutting_down = True
             for ident, event in list(self.cancel_events.items()):
                 event.set()
                 task = self.tasks.get(ident)
@@ -180,7 +184,8 @@ class TaskManager:
                         await task
                     except asyncio.CancelledError:
                         if ident not in self._committed_terminal:
-                            await self.store.run_async(self.store.finish_task, ident, "cancelled", {"reason": "cancelled"})
+                            state = "interrupted" if (self._shutting_down and ident not in self._user_cancelled) else "cancelled"
+                            await self._commit_terminal(ident, state, {"reason": state})
             finally:
                 if ident is not None:
                     async with self.lifecycle_lock:
@@ -198,6 +203,35 @@ class TaskManager:
         self._detach_identity(ident)
         self.cancel_events.pop(ident, None)
         self.tasks.pop(ident, None)
+        self._user_cancelled.discard(ident)
+
+    async def _commit_terminal(
+        self,
+        ident: int,
+        state: str,
+        report: dict[str, Any],
+        updates: list[dict[str, Any]] | None = None,
+        *,
+        progress: dict[str, int] | None = None,
+        event_name: str | None = None,
+        event_data: dict[str, Any] | None = None,
+    ) -> bool:
+        async def _commit() -> bool:
+            committed = False
+            async with self.lifecycle_lock:
+                if ident not in self._committed_terminal:
+                    await self.store.run_async(
+                        self.store.finish_task, ident, state, report, updates or [], progress=progress
+                    )
+                    self._committed_terminal.add(ident)
+                    self.finish_tracking(ident)
+                    self.active.discard(ident)
+                    committed = True
+            if committed and event_name is not None:
+                await self.store.run_async(self.store.task_event, ident, event_name, event_data or {})
+            return committed
+
+        return await complete_before_cancel(_commit())
 
     async def cancel(self, ident: int) -> bool:
         async with self.lifecycle_lock:
@@ -205,6 +239,7 @@ class TaskManager:
             event = self.cancel_events.get(ident)
             if not task or not event or event.is_set() or task["state"] not in {"queued", "running"}:
                 return False
+            self._user_cancelled.add(ident)
             event.set()
             if ident in self.active:
                 self._detach_identity(ident)
@@ -372,24 +407,19 @@ class TaskManager:
             await self.store.run_async(self.store.task_event, ident, "finished", {"state": state, "count": progress["done"]})
         except asyncio.CancelledError:
             if not terminal_committed:
-                async with self.lifecycle_lock:
-                    if ident not in self._committed_terminal:
-                        await self.store.run_async(self.store.finish_task, ident, "cancelled", {"reason": "cancelled"})
-                        terminal_committed = True
-                        self._committed_terminal.add(ident)
-                        self.finish_tracking(ident)
-                        self.active.discard(ident)
-                await self.store.run_async(self.store.task_event, ident, "cancelled", {})
+                state = "interrupted" if (self._shutting_down and ident not in self._user_cancelled) else "cancelled"
+                terminal_committed = await self._commit_terminal(
+                    ident, state, {"reason": state}, event_name=state, event_data={}
+                )
         except Exception as exc:
             if not terminal_committed:
-                async with self.lifecycle_lock:
-                    if ident not in self._committed_terminal:
-                        await self.store.run_async(self.store.finish_task, ident, "failed", {"reason": type(exc).__name__, "message": safe_error(exc)})
-                        terminal_committed = True
-                        self._committed_terminal.add(ident)
-                        self.finish_tracking(ident)
-                        self.active.discard(ident)
-                await self.store.run_async(self.store.task_event, ident, "failed", {"error": type(exc).__name__})
+                terminal_committed = await self._commit_terminal(
+                    ident,
+                    "failed",
+                    {"reason": type(exc).__name__, "message": safe_error(exc)},
+                    event_name="failed",
+                    event_data={"error": type(exc).__name__},
+                )
 
     async def plan_step(self, ident: int, progress: dict[str, int], step: str, count: int) -> None:
         async with self._progress_lock:
@@ -541,41 +571,28 @@ class TaskManager:
                     self.store.save_results_batch,
                     [(result["node_id"], ident, result) for result in results],
                 )
-                events = []
-                for result, result_id in zip(results, result_ids, strict=True):
-                    if result_id is None:
-                        progress["done"] += 1
-                        progress["failed"] += 1
-                        continue
-                    result["result_id"] = result_id
-                    passed = result["status"] == "passed"
-                    progress["done"] += 1
-                    progress["succeeded" if passed else "failed"] += 1
-                    events.append(("progress", {"node_id": result["node_id"], "node": result["node_name"],
-                        "status": result["status"], "latency": result.get("latency"),
-                        "score": result.get("score"), "level": result.get("level"),
-                        "done": progress["done"], "total": progress["total"]}))
                 async with self._progress_lock:
-                    await self.store.run_async(self.store.task_update, ident, **dict(progress))
+                    events = []
+                    for result, result_id in zip(results, result_ids, strict=True):
+                        if result_id is None:
+                            progress["done"] += 1
+                            progress["failed"] += 1
+                            continue
+                        result["result_id"] = result_id
+                        passed = result["status"] == "passed"
+                        progress["done"] += 1
+                        progress["succeeded" if passed else "failed"] += 1
+                        events.append(("progress", {"node_id": result["node_id"], "node": result["node_name"],
+                            "status": result["status"], "latency": result.get("latency"),
+                            "score": result.get("score"), "level": result.get("level"),
+                            "done": progress["done"], "total": progress["total"]}))
+                    snapshot = dict(progress)
+                    await self.store.run_async(self.store.task_update, ident, **snapshot)
                     if events:
                         await self.store.run_async(self.store.task_events_batch, ident, events)
                 return results
 
             return await complete_before_cancel(persist())
-
-        pending_results: list[dict[str, Any]] = []
-        persist_lock = asyncio.Lock()
-
-        async def flush_results() -> None:
-            async with persist_lock:
-                while pending_results:
-                    batch, pending_results[:] = pending_results[:8], pending_results[8:]
-                    await persist_results(batch)
-
-        async def flush_periodically() -> None:
-            while True:
-                await asyncio.sleep(0.5)
-                await flush_results()
 
         async def inspect(entry: dict[str, Any], node: Node | None, probe_settings: Settings = settings, *,
                           persist: bool = True) -> dict[str, Any] | None:
@@ -633,8 +650,22 @@ class TaskManager:
         async def run_category(entries, probe_settings: Settings, concurrency: int, *, persist: bool = True,
                                persist_failures_live: bool = False):
             collected = []
+            local_pending: list[dict[str, Any]] = []
+            local_persist_lock = asyncio.Lock()
+
+            async def flush_local() -> None:
+                async with local_persist_lock:
+                    while local_pending:
+                        batch, local_pending[:] = local_pending[:8], local_pending[8:]
+                        await persist_results(batch)
+
+            async def flush_local_periodically() -> None:
+                while True:
+                    await asyncio.sleep(0.5)
+                    await flush_local()
+
             should_flush = persist or persist_failures_live
-            flush_task = asyncio.create_task(flush_periodically()) if should_flush else None
+            flush_task = asyncio.create_task(flush_local_periodically()) if should_flush else None
             batch_size = min(NODE_LOAD_BATCH_SIZE, max(1, concurrency))
             try:
                 for offset in range(0, len(entries), batch_size):
@@ -652,9 +683,9 @@ class TaskManager:
                                                         persist=persist or persist_failures_live)) is not None:
                                 collected.append(result)
                                 if persist or (persist_failures_live and result["status"] != "passed"):
-                                    pending_results.append(result)
-                                    if len(pending_results) >= 8:
-                                        await flush_results()
+                                    local_pending.append(result)
+                                    if len(local_pending) >= 8:
+                                        await flush_local()
 
                     async with asyncio.TaskGroup() as workers:
                         for _ in range(min(len(batch_entries), concurrency)):
@@ -664,7 +695,7 @@ class TaskManager:
                     flush_task.cancel()
                     await asyncio.gather(flush_task, return_exceptions=True)
                 if should_flush:
-                    await flush_results()
+                    await flush_local()
             return collected
 
         batch = not ids or len(ids) > 1
@@ -675,20 +706,34 @@ class TaskManager:
                 "download_duration": 0.5,
                 "cdn_path": preflight_cdn_path(settings.cdn_domain, settings.cdn_path),
             })
-            preflight, other = await asyncio.gather(
-                run_category(groups.get("cdn", []), preflight_settings, settings.cdn_concurrency,
-                             persist=False, persist_failures_live=True),
-                run_category(groups.get("turn", []), settings, settings.turn_concurrency),
-            )
+            try:
+                async with asyncio.TaskGroup() as tg:
+                    preflight_task = tg.create_task(
+                        run_category(groups.get("cdn", []), preflight_settings, settings.cdn_concurrency,
+                                     persist=False, persist_failures_live=True)
+                    )
+                    other_task = tg.create_task(
+                        run_category(groups.get("turn", []), settings, settings.turn_concurrency)
+                    )
+                preflight, other = preflight_task.result(), other_task.result()
+            except* Exception as eg:
+                raise eg.exceptions[0] from None
             entries_by_id = {entry["id"]: entry for entry in groups["cdn"]}
             candidates = [entries_by_id[result["node_id"]] for result in preflight if result["status"] == "passed"]
             downloads = await run_category(candidates, settings, settings.download_concurrency) if candidates else []
             return [*other, *[result for result in preflight if result["status"] != "passed"], *downloads]
 
-        groups_results = await asyncio.gather(*[
-            run_category(entries, settings, settings.cdn_concurrency if category == "cdn" else settings.turn_concurrency)
-            for category, entries in groups.items()
-        ])
+        try:
+            async with asyncio.TaskGroup() as tg:
+                category_tasks = [
+                    tg.create_task(
+                        run_category(entries, settings, settings.cdn_concurrency if category == "cdn" else settings.turn_concurrency)
+                    )
+                    for category, entries in groups.items()
+                ]
+            groups_results = [t.result() for t in category_tasks]
+        except* Exception as eg:
+            raise eg.exceptions[0] from None
         return [result for values in groups_results for result in values]
 
     async def compare(self, results: list[dict[str, Any]], settings: Settings):

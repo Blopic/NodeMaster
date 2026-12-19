@@ -448,7 +448,7 @@ async def turn_sample(node: Node, settings: Settings, level: str, row: dict[str,
                 return reader, writer
             except BaseException:
                 if writer is not None:
-                    writer.close()
+                    await close_probe_stream(writer)
                 raise
         try:
             return await turn_tcp_sample(node, settings, row, (ip, node.port), target_peer, connect, context)

@@ -230,10 +230,12 @@ async def limited_get(client: httpx.AsyncClient, url: str | httpx.URL, timeout: 
                 chunks.extend(chunk)
                 if len(chunks) > limit:
                     raise NodeInputError("远程来源超过大小限制")
-    try:
-        return chunks.decode("utf-8-sig")
-    except UnicodeError as exc:
-        raise NodeInputError("来源文件需使用 UTF-8 编码") from exc
+    for encoding in ("utf-8-sig", "gb18030"):
+        try:
+            return chunks.decode(encoding)
+        except UnicodeError:
+            continue
+    raise NodeInputError("来源文件需使用 UTF-8 或 GB18030 编码")
 
 
 async def resolve_over_https(client: httpx.AsyncClient, host: str, timeout: float) -> list[str]:
@@ -347,6 +349,8 @@ async def public_get(client: httpx.AsyncClient, url: str, timeout: float, limit:
                 try:
                     # Connect to the checked IP while still verifying the original TLS name.
                     remaining = min(timeout, deadline - loop.time())
+                    if remaining <= 0:
+                        raise TimeoutError
                     connect_timeout = remaining / min(len(addresses) - index, 3)
                     return await limited_get(client, original.copy_with(host=address), remaining, limit,
                                              host=host, allow_redirect=follow_redirects, connect_timeout=connect_timeout)
