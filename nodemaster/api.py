@@ -10,7 +10,7 @@ from math import isfinite
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from time import monotonic
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 from urllib.request import getproxies
 
@@ -47,6 +47,8 @@ Workspace = Literal["cdn", "turn", "all"]
 SuggestionGroup = Literal["cdn", "turn", "turn_server", "all"]
 SuggestionPresetGroup = Literal["cdn", "turn", "turn_server"]
 SuggestionMode = Literal["combined", "overall", "latency", "stability", "quality"]
+MAX_DB_ID = 2**63 - 1
+DbId = Annotated[int, Field(strict=True, ge=1, le=MAX_DB_ID)]
 
 
 def error(status: int, message: str) -> HTTPException:
@@ -127,6 +129,12 @@ class NodeSelection(Body):
     filters: dict[str, Any] = Field(default_factory=dict, max_length=24)
 
 
+class GistActiveBody(Body):
+    scope: str = Field(pattern=r"^[a-f0-9]{64}$")
+    ids: list[DbId] = Field(max_length=100000)
+    restore_retained: bool = True
+
+
 class RetainBody(NodeSelection):
     token: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     mode: Literal["disable", "delete"] = "disable"
@@ -181,6 +189,7 @@ class TaskBody(Body):
     level: Literal["quick", "standard", "full"] = "standard"
     fast: bool = False
     only_expired: bool = True
+    retest_retained: bool = False
     filters: dict[str, Any] = Field(default_factory=dict, max_length=24)
     subtasks: list[Literal["refresh", "detect", "quality"]] = Field(default_factory=list, max_length=3)
     eliminate: int = Field(default=0, ge=0)
@@ -700,6 +709,14 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
         filters = check_filters(body.filters)
         await asyncio.to_thread(write_filter_preset, workspace, filters)
         return {"filters": filters}
+
+    @app.post("/api/nodes/gist-active")
+    async def gist_active(request: Request):
+        body = await get_model(request, GistActiveBody)
+        try:
+            return await db(store.set_gist_active, body.scope, body.ids, restore_retained=body.restore_retained)
+        except LookupError as exc:
+            raise error(409, str(exc)) from exc
 
     @app.post("/api/nodes/retain")
     async def retain_nodes(request: Request):
