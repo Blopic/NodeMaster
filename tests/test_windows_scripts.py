@@ -182,8 +182,10 @@ def test_windows_zip_packager_guards_missing_and_stale_static_frontend(tmp_path:
 
 
 def test_version_consistency_check_and_verify_release(tmp_path: Path) -> None:
+    import nodemaster
+
     # Real repo must pass all read-only release checks
-    assert check_version_consistency(REPO_ROOT) == "0.3.7"
+    assert check_version_consistency(REPO_ROOT) == nodemaster.__version__
     real_results = verify_release(REPO_ROOT)
     assert all(r.ok for r in real_results), [r for r in real_results if not r.ok]
 

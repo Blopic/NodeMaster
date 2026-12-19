@@ -1,5 +1,12 @@
 # 更新日志
 
+## 0.3.8 · 2026-12-19
+
+- **Gist 活跃保护与 `restore_retained` 机制**：SQLite Schema 新增 `nodes.disabled_by` 列与 `gist_active` 保护表及索引，新增 `POST /api/nodes/gist-active`（支持 `restore_retained` 开关）与 `TaskBody.retest_retained`，支持按发布范围原子保护在役 Gist 节点、覆盖停用时免误伤、仅定向复测保留池节点，并在软删除/物理清除时同步清理 `gist_active` 记录。
+- **后端任务生命周期、并发与输入安全加固**：`TaskManager` 批量探测改用 `asyncio.TaskGroup` 结构化并发与按类别隔离的缓冲队列，进度统计与事件写入加锁原子化，终态提交使用防取消临界区并区分用户取消（`cancelled`）与服务关闭中断（`interrupted`）；全站路径/请求体 ID 统一严格整型与 64 位上限校验（拒绝 `bool`、越界整数），单事务合并命名来源与节点导入并限制 1 MiB 上限，SQLite 备份改为临时文件原子替换且空删除跳过冗余备份；`sources.py` / `quality.py` / `nodes.py` / `probes.py` / `turn_tcp.py` 补齐代理响应体流式上限、IPv6 端口越界、协议/资源关闭安全加固。
+- **前端交互、请求防竞态与 `860px` 响应式加固**：全面收紧侧边栏与表格列宽以消除 `860px` 临界断点横向溢出，保持严格 CSP（`style-src 'self'` 零内联样式）；`api.ts` 与各视图补齐过期请求 `AbortController` 取消、`isAbortError` 静默忽略、防连点锁、URL/JSON 错误容错与分页同步，并新增 Playwright 4 视口（1440/860/859/390）与 CSP 自动化回归脚本。
+- **发布工程化与双仓对齐**：`scripts/package_windows_zip.py` 支持递归收集子包、静态产物新鲜度门禁与 `--check-version` 版本一致性校验，新增跨仓只读体检脚本 `scripts/verify_release.py`；Android 仓同步前后端核心修复、批处理防回归、`.gitattributes` CRLF 约束及未签名 Release 构建守卫。
+
 ## 0.3.7 · 2026-12-16
 
 - **修复 PyManager 负退出码穿透**：移除 `run.bat` 与 `stop.bat` 中的 `if [not] errorlevel 1`，改用严格判断退出码 `== 0` / `!= 0` 的 `&&` / `||` 及块外 `if %errorlevel% neq 0`，修复新版 Windows Python Install Manager（PyManager）在未安装 Python 3.11 时返回负退出码被误判为成功、未回退到 `py -3` / `python` 的问题，并在创建虚拟环境后额外校验 `.venv\Scripts\python.exe` 存在性。
