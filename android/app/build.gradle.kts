@@ -38,6 +38,9 @@ val hasReleaseSigning = !releaseStoreFilePath.isNullOrBlank() &&
     !releaseKeyPassword.isNullOrBlank() &&
     rootProject.file(releaseStoreFilePath).exists()
 
+val allowUnsignedRelease = (project.findProperty("allowUnsigned")?.toString()?.equals("true", ignoreCase = true) == true) ||
+    System.getenv("NODEMASTER_ALLOW_UNSIGNED")?.equals("true", ignoreCase = true) == true
+
 val generatedPythonRoot = layout.buildDirectory.dir("generated/nodemaster-python")
 
 val syncNodeMasterPython by tasks.registering(Sync::class) {
@@ -127,6 +130,20 @@ tasks.matching {
         it.name == "preBuild"
 }.configureEach {
     dependsOn(syncNodeMasterPython)
+}
+
+tasks.matching {
+    it.name.contains("Release") &&
+        (it.name.startsWith("assemble") || it.name.startsWith("bundle") || it.name.startsWith("package"))
+}.configureEach {
+    doFirst {
+        if (!hasReleaseSigning && !allowUnsignedRelease) {
+            throw GradleException(
+                "Release signing is not configured (set android/keystore.properties or NODEMASTER_KEYSTORE_* env vars). " +
+                    "Pass -PallowUnsigned=true to explicitly allow an unsigned Release build."
+            )
+        }
+    }
 }
 
 dependencies {
