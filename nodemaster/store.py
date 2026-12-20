@@ -612,7 +612,7 @@ class Store:
                     report["duplicates"] += 1
                     if found["deleted"] and (source is None or restore_deleted):
                         db.execute(
-                            """UPDATE nodes SET deleted=NULL,enabled=1,fail_streak=0,
+                            """UPDATE nodes SET deleted=NULL,enabled=1,disabled_by=NULL,fail_streak=0,
                                last_fail_counted=NULL,cooldown_until=NULL,lifecycle='active' WHERE id=?""",
                             (node_id,),
                         )
@@ -620,7 +620,7 @@ class Store:
                         report["new_ids"].append(node_id)
                     elif source is not None and restore_deleted and node_id in excluded:
                         db.execute(
-                            """UPDATE nodes SET enabled=1,fail_streak=0,
+                            """UPDATE nodes SET enabled=1,disabled_by=NULL,fail_streak=0,
                                last_fail_counted=NULL,cooldown_until=NULL,lifecycle='active' WHERE id=?""",
                             (node_id,),
                         )
@@ -808,7 +808,7 @@ class Store:
             params[:0] = [canonical_json(result_levels), result_task, result_task]
         base = f"{joins} WHERE {where}"
         rows = db.execute(f"""SELECT n.id,n.name,n.protocol,n.host,n.port,n.transport,n.notes,n.tags,n.created,n.enabled,
-                      n.fail_streak,n.cooldown_until,n.lifecycle,n.has_auth,
+                      n.fail_streak,n.cooldown_until,n.lifecycle,n.has_auth,n.disabled_by,
                       {NODE_STATUS} AS status,
                       r.level,r.scope,r.score,r.latency,r.speed,r.success_rate,r.jitter,r.tested,q.score AS quality_score,
                       json_extract(r.data,'$.target.relay_mode') AS relay_mode,
@@ -879,6 +879,23 @@ class Store:
                                ORDER BY country IS NULL, country COLLATE NOCASE""", params)
             return [dict(row) for row in rows]
 
+    def set_gist_active(self, scope: str, ids: list[int], *, restore_retained: bool = True) -> dict[str, int]:
+        # Replace one file's membership atomically. Leave unknown legacy disables alone.
+        selected = sorted(set(ids))
+        with self.connect(write=True) as db:
+            found = db.execute("""SELECT count(*) FROM nodes WHERE deleted IS NULL
+                                AND id IN (SELECT value FROM json_each(?))""", (canonical_json(selected),)).fetchone()[0]
+            if found != len(selected):
+                raise LookupError("Gist 节点已变化，请重新同步")
+            db.execute("DELETE FROM gist_active WHERE scope=?", (scope,))
+            db.executemany("INSERT INTO gist_active(scope,node_id) VALUES(?,?)", ((scope, i) for i in selected))
+            restored = 0
+            if restore_retained:
+                restored = db.execute("""UPDATE nodes SET enabled=1,disabled_by=NULL
+                    WHERE disabled_by='retain' AND enabled=0 AND lifecycle='active'
+                    AND id IN (SELECT node_id FROM gist_active WHERE scope=?)""", (scope,)).rowcount
+            return {"protected": len(selected), "restored": restored}
+
     def retain_nodes(self, filters: dict[str, Any], token: str | None, *, mode: str = "disable") -> dict[str, Any]:
         if mode not in {"disable", "delete"}:
             raise ValueError("不支持的保留覆盖模式")
@@ -891,6 +908,10 @@ class Store:
             kept = [row["id"] for row in self.list_nodes(filters, -1, connection=db)["items"]]
             active = [row[0] for row in db.execute(
                 f"SELECT n.id FROM nodes n WHERE {scope} ORDER BY n.id", scope_params)]
+            if mode == "disable" and kept:
+                protected = {row[0] for row in db.execute("SELECT DISTINCT node_id FROM gist_active")}
+                matched = set(kept)
+                kept.extend(i for i in active if i in protected and i not in matched)
             keep_set = set(kept)
             removed = [node_id for node_id in active if node_id not in keep_set]
             current = hmac.digest(self.mac, canonical_json([mode, kept, removed]).encode(), "sha256").hex()
@@ -926,10 +947,11 @@ class Store:
                 ids = canonical_json(current["removed_ids"])
                 selector = "IN (SELECT value FROM json_each(?))"
                 if mode == "disable":
-                    db.execute(f"UPDATE nodes SET enabled=0 WHERE id {selector}", (ids,))
+                    db.execute(f"UPDATE nodes SET enabled=0,disabled_by='retain' WHERE id {selector}", (ids,))
                 else:
                     db.execute(f"UPDATE nodes SET deleted=?,enabled=0 WHERE id {selector}", (now(), ids))
                     db.execute(f"UPDATE node_sources SET present=0 WHERE node_id {selector}", (ids,))
+                    db.execute(f"DELETE FROM gist_active WHERE node_id {selector}", (ids,))
                 self.audit(db, "retain_nodes", {"mode": mode, "kept": len(current["kept"]), "removed": len(current["removed_ids"])})
             return report(current)
 
@@ -955,7 +977,7 @@ class Store:
             if del_ids:
                 del_json = canonical_json(del_ids)
                 restored = db.execute(
-                    """UPDATE nodes SET deleted=NULL,enabled=1,fail_streak=0,
+                    """UPDATE nodes SET deleted=NULL,enabled=1,disabled_by=NULL,fail_streak=0,
                        last_fail_counted=NULL,cooldown_until=NULL,lifecycle='active'
                        WHERE id IN (SELECT value FROM json_each(?))""",
                     (del_json,),
@@ -972,11 +994,12 @@ class Store:
             reactivated = 0
             if include_quarantined:
                 reactivated = db.execute(
-                    f"""UPDATE nodes SET enabled=1,fail_streak=0,
+                    f"""UPDATE nodes SET enabled=1,disabled_by=NULL,fail_streak=0,
                         last_fail_counted=NULL,cooldown_until=NULL,lifecycle='active'
                         WHERE id IN (
                             SELECT n.id FROM nodes n
-                            WHERE n.deleted IS NULL AND n.lifecycle IN ('cooldown','quarantined') AND {where_base}
+                            WHERE n.deleted IS NULL AND COALESCE(n.disabled_by,'') NOT IN ('manual','retain')
+                            AND n.lifecycle IN ('cooldown','quarantined') AND {where_base}
                         )""",
                     params,
                 ).rowcount
@@ -1047,7 +1070,8 @@ class Store:
             if target_ids:
                 ids_json = canonical_json(target_ids)
                 sel = "IN (SELECT value FROM json_each(?))"
-                # Strict FK order matching db.py: recommendations -> node_sources -> results -> nodes
+                # Strict FK order matching db.py: gist_active -> recommendations -> node_sources -> results -> nodes
+                db.execute(f"DELETE FROM gist_active WHERE node_id {sel}", (ids_json,))
                 rec_del = db.execute(
                     f"DELETE FROM recommendations WHERE node_id {sel} OR result_id IN (SELECT id FROM results WHERE node_id {sel})",
                     (ids_json, ids_json),
@@ -1139,14 +1163,15 @@ class Store:
             if action == "delete":
                 count = db.execute(f"UPDATE nodes SET deleted=?,enabled=0 WHERE {selector}", (now(), selected)).rowcount
                 db.execute("UPDATE node_sources SET present=0 WHERE node_id IN (SELECT value FROM json_each(?))", (selected,))
+                db.execute("DELETE FROM gist_active WHERE node_id IN (SELECT value FROM json_each(?))", (selected,))
             elif action == "enable":
                 count = db.execute(
-                    f"""UPDATE nodes SET enabled=1,fail_streak=0,last_fail_counted=NULL,
+                    f"""UPDATE nodes SET enabled=1,disabled_by=NULL,fail_streak=0,last_fail_counted=NULL,
                         cooldown_until=NULL,lifecycle='active' WHERE {selector}""",
                     (selected,),
                 ).rowcount
             elif action == "disable":
-                count = db.execute(f"UPDATE nodes SET enabled=0 WHERE {selector}", (selected,)).rowcount
+                count = db.execute(f"UPDATE nodes SET enabled=0,disabled_by='manual' WHERE {selector}", (selected,)).rowcount
             elif action == "metadata":
                 rows = db.execute(f"SELECT id,tags FROM nodes WHERE {selector}", (selected,)).fetchall()
                 cleaned_new = [str(t).strip()[:60] for t in tags if str(t).strip()]
@@ -1425,20 +1450,23 @@ class Store:
             finished_dt = datetime.now(UTC)
             finished_iso = finished_dt.isoformat(timespec="milliseconds")
             lifecycle_rows = db.execute(
-                """SELECT r.node_id, r.status, r.data, n.fail_streak, n.last_fail_counted, n.lifecycle, n.enabled
+                """SELECT r.node_id, r.status, r.data, n.fail_streak, n.last_fail_counted, n.lifecycle, n.enabled, n.disabled_by
                    FROM results r JOIN nodes n ON n.id=r.node_id
                    WHERE r.task_id=? AND n.deleted IS NULL""",
                 (ident,),
             ).fetchall()
             quarantined_ids: list[int] = []
             for row in lifecycle_rows:
+                if row["disabled_by"] == "manual":
+                    continue  # A disable committed while the probe was in flight wins.
                 status = row["status"]
                 if status == "passed":
-                    new_enabled = 1 if row["lifecycle"] in {"cooldown", "quarantined"} else row["enabled"]
+                    retained = row["disabled_by"] == "retain"
+                    new_enabled = 0 if retained else (1 if row["lifecycle"] in {"cooldown", "quarantined"} else row["enabled"])
                     db.execute(
                         """UPDATE nodes SET fail_streak=0,last_fail_counted=NULL,
-                           cooldown_until=NULL,lifecycle='active',enabled=? WHERE id=?""",
-                        (new_enabled, row["node_id"]),
+                           cooldown_until=NULL,lifecycle='active',enabled=?,disabled_by=? WHERE id=?""",
+                        (new_enabled, "retain" if retained else None, row["node_id"]),
                     )
                     continue
                 try:
@@ -1462,8 +1490,8 @@ class Store:
                 if new_streak >= cfg.fail_quarantine_threshold or row["lifecycle"] == "quarantined":
                     db.execute(
                         """UPDATE nodes SET fail_streak=?,last_fail_counted=?,
-                           cooldown_until=NULL,lifecycle='quarantined',enabled=0 WHERE id=?""",
-                        (new_streak, finished_iso, row["node_id"]),
+                           cooldown_until=NULL,lifecycle='quarantined',enabled=0,disabled_by=? WHERE id=?""",
+                        (new_streak, finished_iso, "retain" if row["disabled_by"] == "retain" else "quarantine", row["node_id"]),
                     )
                     if row["lifecycle"] != "quarantined":
                         quarantined_ids.append(row["node_id"])
@@ -1497,7 +1525,7 @@ class Store:
                 db.execute("UPDATE sources SET snapshot=? WHERE id=? AND enabled=1",
                            (canonical_json(update["snapshot"]), source))
             if auto_disabled := report.get("auto_disabled"):
-                db.execute("UPDATE nodes SET enabled=0 WHERE deleted IS NULL AND id IN (SELECT value FROM json_each(?))",
+                db.execute("UPDATE nodes SET enabled=0,disabled_by='archive' WHERE deleted IS NULL AND enabled=1 AND id IN (SELECT value FROM json_each(?))",
                            (canonical_json(auto_disabled),))
                 self.audit(db, "auto_disable", {"task": ident, "ids": auto_disabled})
             recommendation = report.get("recommendations", [])

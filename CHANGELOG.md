@@ -1,5 +1,16 @@
 # 更新日志
 
+## 0.3.8 · 2026-12-20
+
+- **Gist 活跃保护与 `restore_retained` 机制（双端对齐）**：SQLite Schema 新增 `nodes.disabled_by` 列与 `gist_active` 保护表及索引，新增 `POST /api/nodes/gist-active`（基于 `_compat_pydantic.py` 兼容 Pydantic v1/v2，支持 `restore_retained` 参数）与 `TaskBody.retest_retained`，在保留覆盖与定向复测期间保护在役 Gist 节点免被误停用，并在软删除/物理清除时同步清理关联记录。
+- **后端任务生命周期、并发与输入安全加固**：`TaskManager` 批量探测改用 `asyncio.TaskGroup` 结构化并发与按类别隔离的缓冲队列，进度统计与事件写入加锁原子化，终态提交使用防取消临界区并区分用户取消（`cancelled`）与服务关闭中断（`interrupted`）；全站路径/请求体 ID 统一严格整型与 64 位上限校验（Android 端通过 Pydantic v1 `conint(strict=True)` 等价实现），单事务合并命名来源与节点导入并限制 1 MiB 上限，SQLite 备份改为临时文件原子替换且空删除跳过冗余备份。
+- **前端交互、请求防竞态与 `860px` 响应式加固**：全面收紧侧边栏与表格列宽以消除 `860px` 临界断点横向溢出，保持严格 CSP（`style-src 'self'` 零内联样式）；补齐过期请求 `AbortController` 取消、防连点锁、URL/JSON 错误容错与分页同步。
+- **Android 工程化守卫**：同步 `.gitattributes` CRLF 约束与 `v0.3.7` 批处理防回归，`android/app/build.gradle.kts` 新增 Release 签名校验守卫；保留 Chaquopy 入口、`AndroidBridge`、本地认证与 `/api/maintenance/logs` 专属实现。
+
+## 0.3.7 · 2026-12-16
+
+- **同步 Windows 批处理加固与 CRLF 约束**：消除 `run.bat` / `stop.bat` 的负退出码穿透与纯 LF 换行风险，新增 `.gitattributes` 强制 `.bat` / `.cmd` 使用 CRLF。
+
 ## 0.3.6 · 2026-12-13
 
 - **SQLite 快照一致性与批量读取**：让组合统计查询共享一致的只读事务快照，并以分批节点读取替代逐项数据库往返，降低大任务的连接开销与结果视图不一致风险。无需 SQLite 表结构迁移，兼容现有数据目录。

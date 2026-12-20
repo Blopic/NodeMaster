@@ -89,4 +89,12 @@ SCHEMA = (
     ALTER TABLE nodes ADD COLUMN has_auth INTEGER NOT NULL DEFAULT 0;
     CREATE INDEX nodes_lifecycle ON nodes (lifecycle, cooldown_until);
     """,
+    """
+    ALTER TABLE nodes ADD COLUMN disabled_by TEXT;
+    CREATE TABLE gist_active (
+        scope TEXT NOT NULL, node_id INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+        PRIMARY KEY (scope, node_id)
+    );
+    CREATE INDEX gist_active_node ON gist_active(node_id);
+    """,
 )

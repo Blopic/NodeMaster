@@ -309,6 +309,7 @@ class TaskManager:
                 skip_counter: list[int] = [0]
                 results = await self.detect(ident, filters, group, level, probe_settings, cancel, ids, progress,
                                             fast=bool(options.get("fast")), bypass_cooldown=bypass_cooldown,
+                                            retest_retained=options.get("retest_retained", False),
                                             cooldown_counter=skip_counter)
                 cooldown_skipped = skip_counter[0]
             if "quality" in steps:
@@ -521,7 +522,7 @@ class TaskManager:
     async def detect(self, ident: int, filters: dict[str, Any], group: str, level: str,
                      settings: Settings, cancel: asyncio.Event, ids: list[int], progress: dict[str, int], *,
                      fast: bool = False, bypass_cooldown: bool = False,
-                     cooldown_counter: list[int] | None = None):
+                     cooldown_counter: list[int] | None = None, retest_retained: bool = False):
         clean = dict(filters)
         if ids:
             clean["ids"] = ids
@@ -540,8 +541,10 @@ class TaskManager:
             rows = [] if filters.get("enabled") is False else (await self.store.run_async(
                 self.store.list_nodes, clean | {"protocols": GROUP_PROTOCOLS.get(group, protocols)}, -1))["items"]
             if ids and filters.get("enabled") is None:
-                # Allow manual targeted re-testing of auto-quarantined nodes while skipping manually disabled active nodes.
-                rows = [r for r in rows if r.get("enabled") or r.get("lifecycle") == "quarantined"]
+                # STALE slots can be probed after retain without enabling them until publication.
+                rows = [r for r in rows if r.get("enabled")
+                        or (r.get("lifecycle") == "quarantined" and r.get("disabled_by") in {None, "quarantine"})
+                        or (retest_retained and r.get("disabled_by") == "retain")]
             if not bypass_cooldown:
                 active_rows = []
                 for r in rows:
