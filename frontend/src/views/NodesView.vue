@@ -135,10 +135,15 @@ const deliveryScopes = computed(() => {
   const sort = String(applied.value.sort)
   const ascending = applied.value.ascending === true
   const current = { workspace: props.workspace, sort, ascending }
+  const selected: Filters = {}
+  if (applied.value.relay_mode) {
+    selected.relay_mode = applied.value.relay_mode
+    if (applied.value.status) selected.status = applied.value.status
+  }
   return [
     ...(picked.size ? [{
       label: '已勾选的 ' + picked.size + ' 个节点',
-      selection: { filters: { ...current, ids: [...picked] } },
+      selection: { filters: { ...current, ...selected, ids: [...picked] } },
     }] : []),
     { label: '全部筛选结果（' + total.value + ' 个，含其他页）', selection: { filters: applied.value } },
     { label: '当前分类的所有节点', selection: { filters: current } },
