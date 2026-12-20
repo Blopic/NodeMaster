@@ -141,3 +141,10 @@ test('exportAppLogs rejects cleanly on desktop instead of calling nonexistent /a
     globalThis.fetch = originalFetch
   }
 })
+
+test('picked relay exports retain the applied mode and status across pages', () => {
+  const scope = nodesView.slice(nodesView.indexOf('const deliveryScopes'), nodesView.indexOf('const metadata ='))
+  const picked = scope.slice(0, scope.indexOf('全部筛选结果'))
+  assert.match(picked, /applied\.value\.relay_mode/)
+  assert.match(picked, /applied\.value\.status/)
+})

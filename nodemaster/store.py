@@ -678,8 +678,6 @@ class Store:
         for key, column in (("protocol", "n.protocol"), ("status", NODE_STATUS),
                             ("country", f"COALESCE({node_country},'unknown') COLLATE NOCASE"),
                             ("ip_type", NODE_IP_TYPE), ("lifecycle", "n.lifecycle")):
-            if key == "status" and filters.get("relay_mode"):
-                continue
             if values := filters.get(key):
                 where.append(f"{column} IN (SELECT value FROM json_each(?))")
                 params.append(canonical_json(values if isinstance(values, list) else [values]))
@@ -724,7 +722,7 @@ class Store:
                 params.append(filters[key])
         return " AND ".join(where), params
 
-    def relay_capabilities(self, node_ids: list[int], *,
+    def relay_capabilities(self, node_ids: list[int], *, udp_mode: str | None = None,
                            connection: sqlite3.Connection | None = None) -> dict[int, dict[str, dict[str, Any]]]:
         if not node_ids:
             return {}
@@ -732,9 +730,10 @@ class Store:
         sql = """SELECT id,node_id,status,data,tested FROM results WHERE id IN (
                      SELECT MAX(r.id) FROM results r JOIN tasks t ON t.id=r.task_id
                      WHERE t.state='completed' AND r.level='full' AND r.node_id IN (SELECT value FROM json_each(?))
+                     AND (? IS NULL OR COALESCE(json_extract(r.data,'$.target.relay_mode'),'echo') IN ('tcp', ?))
                      GROUP BY r.node_id, CASE json_extract(r.data,'$.target.relay_mode') WHEN 'tcp' THEN 1 ELSE 0 END
                  ) ORDER BY id DESC"""
-        values = (canonical_json(node_ids),)
+        values = (canonical_json(node_ids), udp_mode, udp_mode)
         if connection is None:
             with self.connect() as db:
                 rows = db.execute(sql, values).fetchall()
@@ -773,15 +772,23 @@ class Store:
             query_limit, query_offset = (-1, 0) if post_filter else (limit, max(0, offset))
             count, items = self._node_page(db, filters, query_limit, query_offset, result_levels, result_task)
             turn_ids = [row["id"] for row in items if row["protocol"] in {"turn", "turns"}]
-            capabilities = self.relay_capabilities(turn_ids, connection=db) if turn_ids else {}
+            mode = filters.get("relay_mode")
+            udp_mode = mode if mode in {"echo", "stun"} else None
+            capabilities = self.relay_capabilities(turn_ids, udp_mode=udp_mode, connection=db) if turn_ids else {}
         for item in items:
             item["has_auth"] = bool(item.get("has_auth"))
             item["relay_capabilities"] = capabilities.get(item["id"], {})
+            if item["level"] == "full" and not item["relay_mode"]:
+                item["relay_mode"] = "echo"
             if not item.get("relay_mode") and item["relay_capabilities"]:
                 latest = next(iter(item["relay_capabilities"].values()))
                 item["relay_mode"] = latest.get("mode")
         if not post_filter:
             return {"total": count, "items": items}
+        if mode and result_levels and "full" not in result_levels:
+            # Service rankings require a passing relay but retain service metrics.
+            key = "tcp" if mode == "tcp" else "udp"
+            items = [item for item in items if item["relay_capabilities"].get(key, {}).get("status") == "passed"]
         return self._filter_node_page(items, filters, limit, offset)
 
     def _node_page(self, db: sqlite3.Connection, filters: dict[str, Any], limit: int, offset: int,
@@ -799,13 +806,27 @@ class Store:
             f"CASE WHEN {EDGE_LOCATION} IS NOT NULL THEN {DATABASE_LOCATION} END"
             if location_priority == "edge_first" else "NULL"
         )
+        mode = filters.get("relay_mode")
+        if mode and (not result_levels or "full" in result_levels):
+            # Select the latest matching run before applying status and thresholds.
+            result_levels = ("full",)
+            where += " AND r.id IS NOT NULL"
+            if not filters.get("status"):
+                where += " AND r.status='passed'"
         if result_levels:
-            joins = joins.replace("r.id=n.latest_id", """r.id=(SELECT sample.id FROM results sample
+            mode_clause = ""
+            selection = [canonical_json(result_levels), result_task, result_task]
+            if mode and "full" in result_levels:
+                mode_clause = """AND COALESCE(json_extract(sample.data,'$.target.relay_mode'),'echo')
+                                 IN (SELECT value FROM json_each(?))"""
+                selection.append(canonical_json(["echo", "stun"] if mode == "udp" else [mode]))
+            joins = joins.replace("r.id=n.latest_id", f"""r.id=(SELECT sample.id FROM results sample
                 JOIN tasks task ON task.id=sample.task_id
                 WHERE sample.node_id=n.id AND sample.level IN (SELECT value FROM json_each(?)) AND task.state='completed'
                 AND (sample.level<>'quick' OR n.protocol='stun') AND (? IS NULL OR sample.task_id=?)
+                {mode_clause}
                 ORDER BY sample.id DESC LIMIT 1)""")
-            params[:0] = [canonical_json(result_levels), result_task, result_task]
+            params[:0] = selection
         base = f"{joins} WHERE {where}"
         rows = db.execute(f"""SELECT n.id,n.name,n.protocol,n.host,n.port,n.transport,n.notes,n.tags,n.created,n.enabled,
                       n.fail_streak,n.cooldown_until,n.lifecycle,n.has_auth,n.disabled_by,
@@ -834,19 +855,6 @@ class Store:
     @staticmethod
     def _filter_node_page(items: list[dict[str, Any]], filters: dict[str, Any], limit: int,
                           offset: int) -> dict[str, Any]:
-        if filters.get("relay_mode"):
-            mode = filters["relay_mode"]
-            requested_status = filters.get("status")
-            statuses = set(requested_status if isinstance(requested_status, list) else
-                           [requested_status] if requested_status else ["passed"])
-            def mode_passes(item: dict[str, Any]) -> bool:
-                values = item.get("relay_capabilities") or {}
-                if mode == "udp":
-                    return values.get("udp", {}).get("status") in statuses
-                key = "tcp" if mode == "tcp" else "udp"
-                capability = values.get(key, {})
-                return capability.get("status") in statuses and capability.get("mode") == mode
-            items = [item for item in items if mode_passes(item)]
         before_region = items
         all_items = filter_region_rows(before_region, filters)
         total = len(all_items)
