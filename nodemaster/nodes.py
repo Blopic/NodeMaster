@@ -78,6 +78,7 @@ class Node:
     notes: str = ""
     tags: list[str] = field(default_factory=list)
     id: int | None = None
+    stored_fingerprint: str | None = field(default=None, repr=False, compare=False)
 
     def identity(self) -> str:
         return canonical_json([self.protocol, self.host, self.port, self.transport, self.config])

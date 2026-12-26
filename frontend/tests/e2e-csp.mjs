@@ -9,6 +9,7 @@
  */
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
+import { checkNodeOperations } from './node-operations.mjs'
 
 const require = createRequire(import.meta.url)
 
@@ -67,10 +68,10 @@ async function main() {
     const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, colorScheme: 'light' })
     const page = await context.newPage()
 
+    await page.exposeFunction('recordCspViolation', event => report.cspViolations.push(event))
     await page.addInitScript(() => {
-      window.__cspViolations = []
       document.addEventListener('securitypolicyviolation', e => {
-        window.__cspViolations.push({
+        window.recordCspViolation({
           directive: e.violatedDirective,
           effectiveDirective: e.effectiveDirective,
           blockedURI: e.blockedURI,
@@ -105,6 +106,7 @@ async function main() {
       report.viewports[vp.name] = {}
       for (const hash of hashes) {
         await page.goto(BASE_URL + '/' + hash, { waitUntil: 'networkidle' })
+        await page.locator('main section.panel:not(.empty-state)').first().waitFor()
         await page.waitForTimeout(180)
         const metrics = await page.evaluate(() => {
           const docOverflow = document.documentElement.scrollWidth - window.innerWidth
@@ -168,7 +170,7 @@ async function main() {
       }
     }
 
-    report.cspViolations = await page.evaluate(() => window.__cspViolations || [])
+    report.operations = await checkNodeOperations(page, BASE_URL)
   } finally {
     await browser.close()
   }

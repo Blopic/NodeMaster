@@ -7,6 +7,7 @@ import os
 import re
 import tempfile
 import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -24,10 +25,12 @@ ASN_SOURCE_URL = "https://db-ip.com/db/download/ip-to-asn-lite"
 LICENSE_URL = "https://db-ip.com/db/download/ip-to-country-lite#terms"
 MAX_COMPRESSED_BYTES = 20 * 1024 * 1024
 MAX_DATABASE_BYTES = 100 * 1024 * 1024
+LOOKUP_CACHE_MAX = 4096
 
 _DIR_STATE_GUARD = threading.Lock()
 _DIR_LOCKS: dict[str, threading.RLock] = {}
 _DIR_INSTANCES: dict[str, WeakSet[OfflineGeoDatabase]] = {}
+_DIR_GENERATIONS: dict[str, int] = {}
 
 
 def _dir_key(directory: Path) -> str:
@@ -54,9 +57,16 @@ def _register_instance(directory: Path, instance: OfflineGeoDatabase) -> None:
         bucket.add(instance)
 
 
+def _dir_generation(directory: Path) -> int:
+    key = _dir_key(directory)
+    with _DIR_STATE_GUARD:
+        return _DIR_GENERATIONS.get(key, 0)
+
+
 def _close_directory_instances(directory: Path) -> None:
     key = _dir_key(directory)
     with _DIR_STATE_GUARD:
+        _DIR_GENERATIONS[key] = _DIR_GENERATIONS.get(key, 0) + 1
         instances = list(_DIR_INSTANCES.get(key, ()))
     for inst in instances:
         inst.close()
@@ -112,7 +122,71 @@ class OfflineGeoDatabase:
         self._country_reader = None
         self._asn_reader = None
         self._lock = _dir_lock(self.directory)
+        self._cache_lock = threading.Lock()
+        self._lookup_cache: OrderedDict[tuple[int, str], dict[str, Any] | None] = OrderedDict()
+        self._local_gen = 0
+        self._fp_cache: tuple[int, tuple[tuple[int, int] | None, tuple[int, int] | None], str | None] | None = None
         _register_instance(self.directory, self)
+
+    def _file_sig(self) -> tuple[tuple[int, int] | None, tuple[int, int] | None]:
+        def stat_pair(path: Path) -> tuple[int, int] | None:
+            try:
+                st = path.stat()
+                return (st.st_mtime_ns, st.st_size)
+            except OSError:
+                return None
+
+        return (stat_pair(self.country_path), stat_pair(self.asn_path))
+
+    def _generation(self) -> int:
+        return _dir_generation(self.directory) + self._local_gen
+
+    def fingerprint_cached(self) -> tuple[bool, str | None]:
+        """Fast synchronous check returning (hit, fingerprint) without acquiring I/O locks."""
+        gen = self._generation()
+        sig = self._file_sig()
+        cached = self._fp_cache
+        if cached is not None and cached[0] == gen and cached[1] == sig:
+            return True, cached[2]
+        return False, None
+
+    def fingerprint(self) -> str | None:
+        """Return a version fingerprint of the currently loaded MMDB file(s), or None if unavailable."""
+        gen = self._generation()
+        sig = self._file_sig()
+        cached = self._fp_cache
+        if cached is not None and cached[0] == gen and cached[1] == sig:
+            return cached[2]
+        with self._lock:
+            gen = self._generation()
+            sig = self._file_sig()
+            parts: list[str] = []
+            for kind, file_sig in (("country", sig[0]), ("asn", sig[1])):
+                if file_sig is None:
+                    continue
+                reader = self._reader(kind)
+                if reader is not None:
+                    meta = _metadata(reader)
+                    epoch = meta.get("build_epoch", 0)
+                    parts.append(f"{kind[0]}:{epoch}:{file_sig[0]}:{file_sig[1]}")
+            fp = "|".join(parts) if parts else None
+            self._fp_cache = (gen, sig, fp)
+            return fp
+
+    def lookup_cached(self, address: str) -> tuple[bool, dict[str, Any] | None]:
+        """Fast synchronous cache lookup avoiding threadpool hop on cache hit."""
+        try:
+            ip = ipaddress.ip_address(address).compressed
+        except ValueError:
+            return True, None
+        gen = self._generation()
+        key = (gen, ip)
+        with self._cache_lock:
+            if key in self._lookup_cache:
+                self._lookup_cache.move_to_end(key)
+                value = self._lookup_cache[key]
+                return True, (dict(value) if value is not None else None)
+        return False, None
 
     def _inspect(self, kind: str, *, open_reader: bool = False):
         with self._lock:
@@ -168,8 +242,16 @@ class OfflineGeoDatabase:
             ip = ipaddress.ip_address(address).compressed
         except ValueError:
             return None
+        gen = self._generation()
+        cache_key = (gen, ip)
+        with self._cache_lock:
+            if cache_key in self._lookup_cache:
+                self._lookup_cache.move_to_end(cache_key)
+                cached = self._lookup_cache[cache_key]
+                return dict(cached) if cached is not None else None
         result: dict[str, Any] = {"ip": ip}
         with self._lock:
+            gen = self._generation()
             reader = self._reader("country")
             if reader is not None:
                 try:
@@ -205,10 +287,19 @@ class OfflineGeoDatabase:
                     name = raw.get("autonomous_system_organization") or raw.get("organization")
                     if isinstance(name, str) and name.strip():
                         result["isp"] = name.strip()
-        return result if len(result) > 1 else None
+        final = result if len(result) > 1 else None
+        with self._cache_lock:
+            if self._generation() == gen:
+                self._lookup_cache[(gen, ip)] = dict(final) if final is not None else None
+                self._lookup_cache.move_to_end((gen, ip))
+                if len(self._lookup_cache) > LOOKUP_CACHE_MAX:
+                    self._lookup_cache.popitem(last=False)
+        return final
 
     def close(self) -> None:
         with self._lock:
+            self._local_gen += 1
+            self._fp_cache = None
             for attr in ("_country_reader", "_asn_reader"):
                 reader = getattr(self, attr)
                 if reader is not None:
@@ -217,6 +308,8 @@ class OfflineGeoDatabase:
                     except Exception:
                         pass
                 setattr(self, attr, None)
+        with self._cache_lock:
+            self._lookup_cache.clear()
 
     def reload(self) -> OfflineGeoStatus:
         with self._lock:

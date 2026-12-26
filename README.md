@@ -34,7 +34,7 @@ CDN 优选 IP · TURN / STUN 中继探测 · 离线归属地与多源 IP 质量 
 
 <p>
   <sub>
-    🎬 完整 1080p 有声演示视频：
+    🎬 v0.3.8 演示视频（1080p，有声）：
     <a href="https://github.com/Blopic/NodeMaster/releases/download/v0.3.8/NodeMaster-v0.3.8-promo-1080p.mp4">
       下载 / 观看 NodeMaster-v0.3.8-promo-1080p.mp4
     </a>
@@ -62,17 +62,19 @@ NodeMaster 面向 **EdgeTunnel / CDN 优选节点** 与 **TURN / STUN 中继节�
 
 ## 快速安装
 
+> **v0.4.0 升级提示**：支持编辑节点、批量修改标签和备注，重启后按上次运行时间恢复间隔计划。首次启动会升级数据库，请先备份；Android 沿用 Debug 签名（versionCode 6）。详见[更新日志](CHANGELOG.md)。
+
 前往 [**GitHub Releases**](https://github.com/Blopic/NodeMaster/releases/latest) 获取最新双端发布包：
 
 | 平台 | 发布包 | 说明 |
 | --- | --- | --- |
-| **Windows 10 / 11** | `NodeMaster-v0.3.8-windows.zip` | 预置已构建前端静态页，解压双击 `run.bat` 即用 |
-| **Android (arm64-v8a)** | `NodeMaster-v0.3.8-android-debug.apk` | 内置 Chaquopy Python 3.13 运行时，本机离线独立运行 |
-| **演示视频 (1080p)** | `NodeMaster-v0.3.8-promo-1080p.mp4` | 完整功能与双端交互演示视频（含配音） |
+| **Windows 10 / 11** | `NodeMaster-v0.4.0-windows.zip` | 预置已构建前端静态页，解压双击 `run.bat` 即用 |
+| **Android (arm64-v8a)** | `NodeMaster-v0.4.0-android-debug.apk` | 内置 Chaquopy Python 3.13 运行时，本机离线独立运行 |
+| **往期演示 (v0.3.8)** | `NodeMaster-v0.3.8-promo-1080p.mp4` | 完整功能与双端交互演示视频（含配音） |
 
 ### Android 移植版（当前 `android` 分支）
 
-- 在 [GitHub Releases](https://github.com/Blopic/NodeMaster/releases/latest) 下载 `NodeMaster-v0.3.8-android-debug.apk` 直接安装（`arm64-v8a`，Android 7.0+ / API 24+）。
+- 在 [GitHub Releases](https://github.com/Blopic/NodeMaster/releases/latest) 下载 `NodeMaster-v0.4.0-android-debug.apk` 直接安装（`arm64-v8a`，Android 7.0+ / API 24+）。
 - 应用内置完整 FastAPI + SQLite + Vue 3 前端，通过本地回环与随机认证 Cookie 隔离访问，支持通知栏前台服务保活与一键导出脱敏排错日志。
 - 若手机开启 VPN / 代理，建议将 NodeMaster 加入分应用绕过/直连以确保测速准确；境外订阅与 IP 质量查询可在「设置」中配置本地代理地址。
 - 自行编译与签名说明见 [docs/android-build.md](docs/android-build.md)。
@@ -110,6 +112,7 @@ NodeMaster 面向 **EdgeTunnel / CDN 优选节点** 与 **TURN / STUN 中继节�
 <details>
 <summary><strong>2. 测速引擎与 TURN / STUN 探测</strong></summary>
 
+- 点击节点名称进入详情，选择「编辑节点」修改连接信息；勾选多个节点后可批量维护标签和备注。更换端点会清除原检测结果；Gist 保护中的节点请先更新发布清单，或直接新增节点。
 - 节点查询与导入默认只读不主动发包。可点单行「测速」，或在「批量测速」中选择已勾选、全部筛选结果（含跨页）或所有节点；任务排队后自动跳转至「检测任务」详情页。快速测速采用单次采样、较短超时与最多 64 KiB 下载量；完整采样请选择「按设置测速」。
 - **CDN 测速**：按候选 IP 直连建链，使用设置中的域名、SNI、Host 与路径。延迟口径支持切换 TCP 建连或 HTTP 首字节（TTFB），测速明细同时保留 TCP / TLS / TTFB 耗时。批量测速默认启用两阶段流程（先高并发连通与延迟初筛，再独立低并发下载测速），提供「极速初筛 / 常规平衡 / 精准测速」预设，下载上限支持至 10 MiB。
 - **TURN / STUN 探测**：「TURN 服务测试」验证 Binding 与 Allocate；「TURN 代理中继测试」支持 **TURN-TCP（RFC 6062）** 及 UDP 通道收发验证（可选 Cloudflare STUN 或自定义 UDP 回显目标）。
@@ -162,7 +165,7 @@ NodeMaster 面向 **EdgeTunnel / CDN 优选节点** 与 **TURN / STUN 中继节�
 ## 配置、备份与测试
 
 - **环境变量**：将 `.env.example` 复制为 `.env`，可配置端口（`NODEMASTER_PORT`）、数据目录（`NODEMASTER_DATA_DIR`）及启动行为。
-- **平滑迁移与备份**：数据库在启动时自动初始化与增量迁移，既有筛选配置（`node-filters.json`）与历史库均向后兼容。备份或迁移前请先停止服务，完整复制 `runtime/` 目录（或实际数据目录），务必同时保留 SQLite 数据库与 `local.key`。
+- **平滑迁移与备份**：数据库在启动时自动初始化与增量迁移，既有筛选配置（`node-filters.json`）与历史库可由新版本读取。不要用旧程序打开已升级的数据库。备份或迁移前请先停止服务，完整复制 `runtime/` 目录（或实际数据目录），务必同时保留 SQLite 数据库与 `local.key`。
 - **本地开发与测试**（PowerShell）：
 
 ```powershell

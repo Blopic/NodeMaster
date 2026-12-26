@@ -2,7 +2,7 @@
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { useDesktop } from '../useDesktop'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
-import { detectionGroups, detectionLevels, isAbortError, request, send, taskKinds, type DetectionGroup, type DetectionLevel, type JobOptions, type Schedule, type Source } from '../api'
+import { dateLabel, detectionGroups, detectionLevels, isAbortError, request, send, taskKinds, type DetectionGroup, type DetectionLevel, type JobOptions, type Schedule, type Source } from '../api'
 
 const emit = defineEmits<{ task: [id: number]; focusTask: [id: number] }>()
 const desktop = useDesktop()
@@ -144,6 +144,7 @@ onUnmounted(() => view.abort())
 
         <label v-if="triggerMode === 'interval'" class="field">执行间隔（分钟）
           <input v-model.number="form.minutes" required type="number" min="1" max="525600" />
+          <small class="muted">应用重启后将按上次执行时间续算下次触发，不会归零重计。</small>
         </label>
         <label v-else class="field">Cron 表达式（分 时 日 月 周）
           <input v-model="form.cron" required maxlength="120" spellcheck="false" placeholder="例如 0 8 * * *（每天 08:00）…" />
@@ -189,7 +190,7 @@ onUnmounted(() => view.abort())
     <template v-if="plans.length">
       <div v-if="desktop" class="table-wrap desktop-only">
         <table class="data-table">
-          <thead><tr><th>计划</th><th>任务类型</th><th>周期</th><th>状态</th><th>操作</th></tr></thead>
+          <thead><tr><th>计划</th><th>任务类型</th><th>周期</th><th>上次执行 / 下次触发</th><th>状态</th><th>操作</th></tr></thead>
           <tbody>
             <tr v-for="plan in plans" :key="plan.id">
               <td><strong>{{ plan.name }}</strong></td>
@@ -199,6 +200,11 @@ onUnmounted(() => view.abort())
                 <small v-else-if="plan.kind === 'detect' || plan.kind === 'workflow'" class="muted block">{{ detectionGroups[plan.options.group ?? 'all'] }}</small>
               </td>
               <td>{{ plan.cron ? ('Cron: ' + plan.cron) : ('每 ' + plan.minutes + ' 分钟') }}</td>
+              <td>
+                <span>上次：{{ plan.last_run_at ? dateLabel(plan.last_run_at) : '尚未执行' }}</span>
+                <button v-if="plan.last_task_id" type="button" class="text-button block" @click="emit('focusTask', plan.last_task_id)">查看任务 #{{ plan.last_task_id }}</button>
+                <small class="muted block">下次：{{ plan.enabled ? (plan.next_run_at ? dateLabel(plan.next_run_at) : '—') : '已暂停' }}</small>
+              </td>
               <td><span class="state-chip" :data-state="plan.enabled ? 'passed' : 'untested'">{{ plan.enabled ? '已启用' : '已暂停' }}</span></td>
               <td>
                 <div class="toolbar">
@@ -222,7 +228,12 @@ onUnmounted(() => view.abort())
           <div class="mobile-card-metrics">
             <span>{{ kinds[plan.kind] }}</span>
             <span>周期 <strong>{{ plan.cron ? plan.cron : ('每 ' + plan.minutes + ' 分钟') }}</strong></span>
+            <span>下次 <strong>{{ plan.enabled ? (plan.next_run_at ? dateLabel(plan.next_run_at) : '—') : '已暂停' }}</strong></span>
           </div>
+          <small class="muted">
+            上次执行：{{ plan.last_run_at ? dateLabel(plan.last_run_at) : '尚未执行' }}
+            <template v-if="plan.last_task_id"> · <button type="button" class="text-button" @click="emit('focusTask', plan.last_task_id)">任务 #{{ plan.last_task_id }}</button></template>
+          </small>
           <div class="mobile-card-foot">
             <small class="muted">{{ plan.kind === 'watch' ? ('每来源淘汰 ' + (plan.options.eliminate ?? 0)) : detectionGroups[plan.options.group ?? 'all'] }}</small>
             <div class="toolbar">

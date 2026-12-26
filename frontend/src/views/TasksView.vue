@@ -2,7 +2,8 @@
 import { computed, onMounted, onUnmounted, reactive, ref, shallowRef, watch } from 'vue'
 import { useDesktop } from '../useDesktop'
 import ExportDialog from '../components/ExportDialog.vue'
-import { dateLabel, detectionGroups, detectionLevelLabel, detectionLevels, diagnosticLabel, endpoint, isAbortError, isActive, locationLabel, metric, protocolLabel,
+import NodeDetail from '../components/NodeDetail.vue'
+import { dateLabel, detectionGroups, detectionLevelLabel, detectionLevels, diagnosticLabel, endpoint, formatDuration, isAbortError, isActive, locationLabel, metric, protocolLabel,
   qualityProviderLabel, request, send, stateLabel, taskKinds, tcpStepLabel,
   type DetectionGroup, type DetectionLevel, type Location, type Task, type TaskEvent, type TaskKind } from '../api'
 
@@ -14,7 +15,13 @@ const tasks = shallowRef<Task[]>([])
 const selected = ref<number>()
 const scrollToDetail = ref(false)
 const detail = shallowRef<Task>()
-const error = ref('')
+const detailNodeId = ref<number>()
+const nowTick = ref(Date.now())
+let clockTimer = 0
+const listError = ref('')
+const detailError = ref('')
+const actionError = ref('')
+const loadingDetail = ref(false)
 const busy = ref(false)
 const delivery = ref<'copy' | 'download'>()
 const deliveryMessage = ref('')
@@ -40,6 +47,26 @@ const visibleResults = computed(() => results.value.slice((resultsPage.value - 1
 const relayPassed = computed(() => detail.value?.state === 'completed' ? detail.value.report?.results?.filter(row =>
   row.level === 'full' && row.status === 'passed' && (row.protocol === 'turn' || row.protocol === 'turns')).length ?? 0 : 0)
 const hasActiveWork = computed(() => tasks.value.some(isActive) || (detail.value ? isActive(detail.value) : false))
+const detailProgressMeta = computed(() => {
+  const t = detail.value
+  if (!t) return null
+  const startRaw = t.started || t.created
+  const startMs = startRaw ? Date.parse(startRaw) : NaN
+  const endMs = t.finished ? Date.parse(t.finished) : nowTick.value
+  const elapsedSec = Number.isFinite(startMs) && Number.isFinite(endMs) ? Math.max(0, (endMs - startMs) / 1000) : null
+  const rate = elapsedSec != null && elapsedSec >= 1 && t.done > 0 ? t.done / elapsedSec : null
+  const etaSec = isActive(t) && rate != null && rate > 0 && t.total > t.done ? (t.total - t.done) / rate : null
+  return { elapsedSec, rate, etaSec }
+})
+
+function syncClock() {
+  window.clearInterval(clockTimer)
+  clockTimer = 0
+  if (detail.value && isActive(detail.value) && !view.signal.aborted && document.visibilityState !== 'hidden') {
+    nowTick.value = Date.now()
+    clockTimer = window.setInterval(() => { nowTick.value = Date.now() }, 1000)
+  }
+}
 
 const number = (value: unknown) => typeof value === 'number' ? value : null
 const phase = (row: Record<string, unknown>) => detectionLevelLabel(typeof row.level === 'string' ? row.level : null, row.relay_mode)
@@ -128,6 +155,7 @@ function scheduleNextPoll() {
 }
 
 function onVisibilityChange() {
+  syncClock()
   if (document.visibilityState === 'visible') {
     void poll().finally(scheduleNextPoll)
   } else {
@@ -135,22 +163,33 @@ function onVisibilityChange() {
   }
 }
 
-async function loadDetail(id: number) {
+async function loadDetail(id: number, lightweight = false) {
   detailRequest?.abort()
   const controller = new AbortController()
   detailRequest = controller
+  loadingDetail.value = true
   try {
-    const next = await request<Task>('/api/tasks/' + id, { signal: controller.signal })
+    const query = lightweight ? '?include_results=false' : ''
+    const next = await request<Task>('/api/tasks/' + id + query, { signal: controller.signal })
     if (!controller.signal.aborted && !view.signal.aborted && id === selected.value) {
+      if (lightweight && !isActive(next) && next.report?.results_omitted) {
+        if (detailRequest === controller) detailRequest = null
+        await loadDetail(id, false)
+        return
+      }
       detail.value = next
-      error.value = ''
+      syncClock()
+      detailError.value = ''
     }
   } catch (e) {
     if (!controller.signal.aborted && !view.signal.aborted && !isAbortError(e)) {
-      error.value = e instanceof Error ? e.message : '无法加载任务详情'
+      detailError.value = e instanceof Error ? e.message : '无法加载任务详情'
     }
   } finally {
-    if (detailRequest === controller) detailRequest = null
+    if (detailRequest === controller) {
+      detailRequest = null
+      loadingDetail.value = false
+    }
   }
 }
 
@@ -158,24 +197,35 @@ async function poll() {
   if (polling || view.signal.aborted) return
   polling = true
   try {
-    tasks.value = await request<Task[]>('/api/tasks?summary=true', { signal: view.signal })
+    const alreadyLoading = detailRequest
+    const next = await request<Task[]>('/api/tasks?progress_only=true', { signal: view.signal })
+    if (view.signal.aborted) return
+    tasks.value = next
+    listError.value = ''
     const id = selected.value
-    if (id !== undefined && detailRequest === null && (detail.value?.id !== id || isActive(detail.value))) {
-      await loadDetail(id)
+    if (id !== undefined && !alreadyLoading && detailRequest === null && (detail.value?.id !== id || isActive(detail.value))) {
+      const runningInList = tasks.value.find(item => item.id === id)
+      const lightweight = detail.value?.id === id && isActive(detail.value) && (!runningInList || isActive(runningInList))
+      await loadDetail(id, lightweight)
     }
-    if (!view.signal.aborted) error.value = ''
   } catch (e) {
     if (!view.signal.aborted && !isAbortError(e)) {
-      error.value = e instanceof Error ? e.message : '无法加载任务'
+      listError.value = e instanceof Error ? e.message : '无法加载任务'
     }
   } finally { polling = false }
 }
 
 function select(id?: number, reveal = false) {
   detailRequest?.abort()
+  detailRequest = null
+  detailError.value = ''
+  loadingDetail.value = false
+  delivery.value = undefined
+  detailNodeId.value = undefined
   selected.value = id
   scrollToDetail.value = reveal
   detail.value = undefined
+  syncClock()
   resultsPage.value = 1
   onlyProblems.value = false
   deliveryMessage.value = ''
@@ -194,12 +244,14 @@ function closeDetail() {
 }
 
 function openHistory(id: number) {
-  select(id, true)
+  if (props.focusId === id && props.revealTask) select(id, true)
+  else emit('focusTask', id)
 }
 
 async function mutate(work: () => Promise<void>) {
-  busy.value = true; error.value = ''
-  try { await work(); await poll(); scheduleNextPoll() } catch (e) { error.value = e instanceof Error ? e.message : '任务操作失败' }
+  if (busy.value) return
+  busy.value = true; actionError.value = ''
+  try { await work(); await poll(); scheduleNextPoll() } catch (e) { actionError.value = e instanceof Error ? e.message : '任务操作失败' }
   finally { busy.value = false }
 }
 
@@ -208,8 +260,7 @@ function start() {
     const kind = form.kind
     const onlyExpired = kind === 'quality' || kind === 'workflow' ? form.only_expired : true
     const task = await send<{ task_id: number }>('/api/tasks', { ...form, fast: kind === 'detect' && form.fast, only_expired: onlyExpired })
-    if (kind === 'detect' || kind === 'workflow') emit('focusTask', task.task_id)
-    else select(task.task_id)
+    if (!view.signal.aborted) emit('focusTask', task.task_id)
   })
 }
 
@@ -249,6 +300,7 @@ onUnmounted(() => {
   detailRequest?.abort()
   document.removeEventListener('visibilitychange', onVisibilityChange)
   window.clearTimeout(timer)
+  window.clearInterval(clockTimer)
 })
 </script>
 
@@ -256,7 +308,8 @@ onUnmounted(() => {
   <section class="panel">
     <h2>新建任务</h2>
     <p class="muted">检测范围限于已启用的节点及来源。TURN 完整中继覆盖 UDP 回显、STUN 与 TCP 中继（RFC 6062）。</p>
-    <p v-if="error" class="error-text" role="alert">{{ error }}</p>
+    <p v-if="actionError" class="error-text" role="alert">{{ actionError }}</p>
+    <p v-if="listError" class="error-text" role="alert">{{ listError }}</p>
     <form class="toolbar" @submit.prevent="start">
       <label class="field">任务类型<select v-model="form.kind"><option v-for="kind in taskTypes" :key="kind" :value="kind">{{ kinds[kind] }}</option></select></label>
       <template v-if="form.kind === 'detect' || form.kind === 'workflow'">
@@ -273,11 +326,23 @@ onUnmounted(() => {
     </form>
   </section>
 
+  <section v-if="detailError && selected !== undefined" class="panel toolbar" role="alert">
+    <span class="error-text">任务 #{{ selected }} · {{ detailError }}</span>
+    <button type="button" class="button compact-btn" :disabled="loadingDetail" @click="loadDetail(selected)">重试详情</button>
+    <button v-if="!detail" type="button" class="button compact-btn" @click="closeDetail">关闭详情</button>
+  </section>
+  <p v-else-if="loadingDetail && !detail" class="muted" role="status">正在加载任务 #{{ selected }}…</p>
   <section v-if="detail" id="task-detail" class="panel stack">
     <header class="panel-heading">
       <div>
         <h2>任务 #{{ detail.id }} · {{ stateLabel(detail.state) }}</h2>
         <p class="muted tabular">{{ detail.done }} / {{ detail.total }} 项已处理 · {{ detail.succeeded }} 项成功 · {{ detail.failed }} 项失败</p>
+        <div v-if="detail.total || detailProgressMeta?.elapsedSec != null" class="task-progress-row tabular">
+          <progress v-if="detail.total" :value="detail.done" :max="detail.total" :aria-label="'任务 ' + detail.id + ' 进度'" />
+          <span v-if="detailProgressMeta?.elapsedSec != null">已耗时 {{ formatDuration(detailProgressMeta.elapsedSec) }}</span>
+          <span v-if="detailProgressMeta?.rate != null">· {{ detailProgressMeta.rate.toFixed(1) }} 项/秒</span>
+          <span v-if="detailProgressMeta?.etaSec != null">· 预计剩余 {{ formatDuration(detailProgressMeta.etaSec) }}</span>
+        </div>
       </div>
       <div class="toolbar">
         <button v-if="isActive(detail)" type="button" class="button danger compact-btn" :disabled="busy" @click="cancel(detail.id)">停止任务</button>
@@ -311,19 +376,47 @@ onUnmounted(() => {
         <h3>逐节点检测结果</h3>
         <label class="check"><input v-model="onlyProblems" type="checkbox" @change="resultsPage = 1" /> 只看未通过</label>
       </div>
-      <div v-if="visibleResults.length" class="table-wrap">
-        <table class="data-table">
-          <thead><tr><th>节点 / 地址</th><th>测试项目</th><th>结果</th><th>延迟</th><th>下载速度</th><th>评分</th></tr></thead>
-          <tbody>
-            <tr v-for="row in visibleResults" :key="String(row.node_id)">
-              <td>{{ row.node_name }}<small class="mono muted block">{{ typeof row.port === 'number' ? endpoint(String(row.host), row.port) : row.host }}</small></td>
-              <td>{{ protocolLabel(String(row.protocol)) }} · {{ phase(row) }}</td>
-              <td><span class="state-chip" :data-state="row.status">{{ stateLabel(String(row.status)) }}</span><small v-if="row.http_status" class="muted block">HTTP {{ row.http_status }}</small><small v-if="row.failure" class="muted block">{{ diagnosticLabel(String(row.failure)) }}</small></td>
-              <td>{{ metric(number(row.latency), ' ms') }}</td><td>{{ metric(number(row.speed), ' Mbps') }}</td><td>{{ metric(number(row.score)) }}</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
+      <template v-if="visibleResults.length">
+        <div v-if="desktop" class="table-wrap desktop-only">
+          <table class="data-table">
+            <thead><tr><th>节点 / 地址</th><th>测试项目</th><th>结果</th><th>延迟</th><th>下载速度</th><th>评分</th></tr></thead>
+            <tbody>
+              <tr v-for="row in visibleResults" :key="String(row.node_id)">
+                <td>
+                  <button v-if="typeof row.node_id === 'number'" type="button" class="text-button" @click="detailNodeId = row.node_id">{{ row.node_name }}</button>
+                  <span v-else>{{ row.node_name }}</span>
+                  <small class="mono muted block">{{ typeof row.port === 'number' ? endpoint(String(row.host), row.port) : row.host }}</small>
+                </td>
+                <td>{{ protocolLabel(String(row.protocol)) }} · {{ phase(row) }}</td>
+                <td><span class="state-chip" :data-state="row.status">{{ stateLabel(String(row.status)) }}</span><small v-if="row.http_status" class="muted block">HTTP {{ row.http_status }}</small><small v-if="row.failure" class="muted block">{{ diagnosticLabel(String(row.failure)) }}</small></td>
+                <td>{{ metric(number(row.latency), ' ms') }}</td><td>{{ metric(number(row.speed), ' Mbps') }}</td><td>{{ metric(number(row.score)) }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div v-else class="mobile-card-list mobile-only">
+          <article v-for="row in visibleResults" :key="String(row.node_id)" class="mobile-card">
+            <div class="mobile-card-head">
+              <button v-if="typeof row.node_id === 'number'" type="button" class="text-button mobile-card-title" @click="detailNodeId = row.node_id">{{ row.node_name }}</button>
+              <strong v-else class="mobile-card-title">{{ row.node_name }}</strong>
+              <span class="state-chip" :data-state="row.status">{{ stateLabel(String(row.status)) }}</span>
+            </div>
+            <div class="mobile-card-address mono">
+              <span>{{ typeof row.port === 'number' ? endpoint(String(row.host), row.port) : row.host }}</span>
+            </div>
+            <div class="mobile-card-metrics">
+              <span>{{ protocolLabel(String(row.protocol)) }} · {{ phase(row) }}</span>
+              <span>延迟 <strong>{{ metric(number(row.latency), ' ms') }}</strong></span>
+              <span v-if="number(row.speed) != null">下载 <strong>{{ metric(number(row.speed), ' Mbps') }}</strong></span>
+              <span>评分 <strong>{{ metric(number(row.score)) }}</strong></span>
+            </div>
+            <small v-if="row.failure || row.http_status" class="muted">
+              <template v-if="row.http_status">HTTP {{ row.http_status }} </template>
+              <template v-if="row.failure">{{ diagnosticLabel(String(row.failure)) }}</template>
+            </small>
+          </article>
+        </div>
+      </template>
       <p v-else class="muted">本次检测的节点均已通过。</p>
       <div v-if="pages > 1" class="table-footer">
         <span>第 {{ resultsPage }} / {{ pages }} 页 · {{ results.length }} 个节点</span>
@@ -334,19 +427,35 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <div v-if="detail.report?.comparison?.length" class="table-wrap">
-      <table class="data-table">
-        <caption>同条件历史对比</caption>
-        <thead><tr><th>检测条件</th><th>新增</th><th>仍可用</th><th>改善</th><th>下降</th><th>失效</th><th>未入本轮</th></tr></thead>
-        <tbody>
-          <tr v-for="group in detail.report.comparison" :key="group.scope">
-            <td :title="group.scope">{{ comparisonLabel(group.scope) }}</td>
-            <td>{{ group.new }}</td><td>{{ group.stable }}</td>
-            <td>{{ group.improved }}</td><td>{{ group.worse }}</td><td>{{ group.lost }}</td><td>{{ group.disappeared }}</td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
+    <template v-if="detail.report?.comparison?.length">
+      <div v-if="desktop" class="table-wrap desktop-only">
+        <table class="data-table">
+          <caption>同条件历史对比</caption>
+          <thead><tr><th>检测条件</th><th>新增</th><th>仍可用</th><th>改善</th><th>下降</th><th>失效</th><th>未入本轮</th></tr></thead>
+          <tbody>
+            <tr v-for="group in detail.report.comparison" :key="group.scope">
+              <td :title="group.scope">{{ comparisonLabel(group.scope) }}</td>
+              <td>{{ group.new }}</td><td>{{ group.stable }}</td>
+              <td>{{ group.improved }}</td><td>{{ group.worse }}</td><td>{{ group.lost }}</td><td>{{ group.disappeared }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div v-else class="mobile-card-list mobile-only">
+        <h3>同条件历史对比</h3>
+        <article v-for="group in detail.report.comparison" :key="group.scope" class="mobile-card">
+          <div class="mobile-card-head"><strong class="mobile-card-title">{{ comparisonLabel(group.scope) }}</strong></div>
+          <div class="mobile-card-metrics">
+            <span>新增 <strong>{{ group.new }}</strong></span>
+            <span>仍可用 <strong>{{ group.stable }}</strong></span>
+            <span>改善 <strong>{{ group.improved }}</strong></span>
+            <span>下降 <strong>{{ group.worse }}</strong></span>
+            <span>失效 <strong>{{ group.lost }}</strong></span>
+            <span>未入本轮 <strong>{{ group.disappeared }}</strong></span>
+          </div>
+        </article>
+      </div>
+    </template>
 
     <template v-for="group in detail.report?.comparison" :key="group.scope">
       <p v-if="group.recommendations_kept" class="muted">{{ comparisonLabel(group.scope) }} 本轮没有通过的结果，已保留上次推荐记录。</p>
@@ -356,24 +465,40 @@ onUnmounted(() => {
       </details>
     </template>
 
-    <div v-if="detail.report?.details?.length" class="table-wrap">
-      <table class="data-table">
-        <caption>来源刷新与 IP 质量</caption>
-        <thead><tr><th>对象</th><th>结果</th><th>说明</th></tr></thead>
-        <tbody>
-          <tr v-for="(item, index) in detail.report.details" :key="index">
-            <td>{{ item.source ? (item.source_name ?? '来源 #' + item.source) : item.ip ?? item.host }}<small v-if="item.location" class="muted block">{{ locationLabel(item.location as Location) }}{{ item.asn ? ' · ' + item.asn : '' }}</small></td>
-            <td>{{ diagnosticLabel(value(item, 'status')) }}</td>
-            <td>
-              {{ reportSummary(item) }}
-              <ul v-if="item.providers && typeof item.providers === 'object'" class="plain-list">
-                <li v-for="(status, provider) in item.providers" :key="provider">{{ qualityProviderLabel(String(provider)) }} · {{ diagnosticLabel(String(status)) }}</li>
-              </ul>
-            </td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
+    <template v-if="detail.report?.details?.length">
+      <div v-if="desktop" class="table-wrap desktop-only">
+        <table class="data-table">
+          <caption>来源刷新与 IP 质量</caption>
+          <thead><tr><th>对象</th><th>结果</th><th>说明</th></tr></thead>
+          <tbody>
+            <tr v-for="(item, index) in detail.report.details" :key="index">
+              <td>{{ item.source ? (item.source_name ?? '来源 #' + item.source) : item.ip ?? item.host }}<small v-if="item.location" class="muted block">{{ locationLabel(item.location as Location) }}{{ item.asn ? ' · ' + item.asn : '' }}</small></td>
+              <td>{{ diagnosticLabel(value(item, 'status')) }}</td>
+              <td>
+                {{ reportSummary(item) }}
+                <ul v-if="item.providers && typeof item.providers === 'object'" class="plain-list">
+                  <li v-for="(status, provider) in item.providers" :key="provider">{{ qualityProviderLabel(String(provider)) }} · {{ diagnosticLabel(String(status)) }}</li>
+                </ul>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div v-else class="mobile-card-list mobile-only">
+        <h3>来源刷新与 IP 质量</h3>
+        <article v-for="(item, index) in detail.report.details" :key="index" class="mobile-card">
+          <div class="mobile-card-head">
+            <strong class="mobile-card-title">{{ item.source ? (item.source_name ?? '来源 #' + item.source) : item.ip ?? item.host }}</strong>
+            <span class="state-chip" :data-state="String(item.status ?? 'untested')">{{ diagnosticLabel(value(item, 'status')) }}</span>
+          </div>
+          <small v-if="item.location" class="muted">{{ locationLabel(item.location as Location) }}{{ item.asn ? ' · ' + item.asn : '' }}</small>
+          <p>{{ reportSummary(item) }}</p>
+          <ul v-if="item.providers && typeof item.providers === 'object'" class="plain-list muted">
+            <li v-for="(status, provider) in item.providers" :key="provider">{{ qualityProviderLabel(String(provider)) }} · {{ diagnosticLabel(String(status)) }}</li>
+          </ul>
+        </article>
+      </div>
+    </template>
 
     <details v-if="detail.events?.length">
       <summary>最近事件（{{ detail.events.length }}）</summary>
@@ -433,4 +558,6 @@ onUnmounted(() => {
     </template>
     <p v-else class="empty-state">暂无检测任务。</p>
   </section>
+
+  <NodeDetail v-if="detailNodeId !== undefined" :id="detailNodeId" @close="detailNodeId = undefined" />
 </template>

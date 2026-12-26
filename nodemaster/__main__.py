@@ -5,6 +5,9 @@ import os
 import re
 import secrets
 import socket
+import urllib.error
+import urllib.parse
+import urllib.request
 import webbrowser
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
@@ -94,6 +97,36 @@ def _write_runtime(directory: Path, port: int, url: str) -> Path:
     return runtime_path
 
 
+def _open_running_instance(directory: Path) -> bool:
+    """When another instance already owns the data directory, verify /api/health and open its UI."""
+    runtime_path = directory / ".runtime.json"
+    if not runtime_path.is_file():
+        return False
+    try:
+        data = json.loads(runtime_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return False
+        raw_url = str(data.get("url") or "").strip().rstrip("/")
+        parsed = urllib.parse.urlsplit(raw_url)
+        if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost"} or not parsed.port:
+            return False
+        url = f"http://{parsed.hostname}:{parsed.port}"
+    except (OSError, ValueError, TypeError):
+        return False
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(f"{url}/api/health", timeout=1.5) as resp:
+            if resp.status != 200:
+                return False
+    except (urllib.error.URLError, OSError, TimeoutError, ValueError):
+        return False
+    if os.environ.get("NODEMASTER_OPEN_BROWSER", "1") == "1":
+        with suppress(OSError, webbrowser.Error):
+            webbrowser.open(url)
+    print(f"NodeMaster 已在运行，本机地址: {url}", flush=True)
+    return True
+
+
 async def serve(directory: Path, signal: Path) -> None:
     from .api import create_app
 
@@ -152,7 +185,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--stop", action="store_true", help="停止同一数据目录中正在运行的实例")
     args = parser.parse_args(raw_argv)
-    directory = (ROOT / os.environ.get("NODEMASTER_DATA_DIR", "runtime")).resolve()
+    from .config import resolve_data_dir
+
+    directory = resolve_data_dir()
     if args.stop:
         return stop(directory)
     directory.mkdir(parents=True, exist_ok=True)
@@ -172,7 +207,9 @@ def main(argv: list[str] | None = None) -> int:
                 state.unlink(missing_ok=True)
                 signal.unlink(missing_ok=True)
     except InstanceRunning:
-        print("此数据目录已有正在运行的 NodeMaster。", flush=True)
+        if _open_running_instance(directory):
+            return 0
+        print("此数据目录已有正在运行的 NodeMaster（可能仍在启动中），请稍后重试。", flush=True)
         return 1
     return 0
 

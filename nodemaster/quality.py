@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import ipaddress
 import json
 import ssl
@@ -26,6 +27,11 @@ PUBLIC_PROVIDERS = ("ipapi", "ipwhois", "dbip")
 LOCATION_PROVIDERS = ("offline", "dbip", "ipinfo", "ipapi", "ipwhois", "abuseipdb")
 FLAGS = ("vpn", "proxy", "hosting", "datacenter", "tor", "relay", "mobile")
 FLAG_COST = {"vpn": 15, "proxy": 15, "tor": 30, "relay": 10}
+NEGATIVE_CACHE_TTL_SECONDS = 300
+
+
+def _key_digest(key: str) -> str:
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
 
 
 def country_code(value: Any) -> str | None:
@@ -144,7 +150,9 @@ class QualityService:
         self.rate_locks = {p: asyncio.Lock() for p in sources}
         self.provider_semaphores = {p: asyncio.Semaphore(2) for p in sources}
         self.inflight: dict[tuple[str, str], asyncio.Task[tuple[str, int]]] = {}
-        self.keys = {p: store.get_setting(p + "_key", "", secret=True) for p in KEY_PROVIDERS}
+        self._inflight_waiters: dict[asyncio.Task[tuple[str, int]], int] = {}
+        self.auth_failed_keys: dict[str, str] = {}
+        self.keys = store.get_provider_keys(KEY_PROVIDERS)
         self.offline_geo = OfflineGeoDatabase(store.directory / "geo")
 
     @asynccontextmanager
@@ -161,12 +169,12 @@ class QualityService:
             return {"status": "non_public_ip", "calls": 0}
         ip = ipaddress.ip_address(ip).compressed
         settings = self.settings
-        offline = await asyncio.to_thread(self.offline_geo.lookup, ip)
-        if offline and any(key in offline for key in ("country", "asn")):
-            cached_offline = next((row for row in await self.store.run_async(self.store.quality_profile_rows, ip)
-                                   if row["provider"] == "offline"), None)
-            if not cached_offline or datetime.fromisoformat(cached_offline["checked"]) < datetime.now(UTC) - timedelta(hours=settings.quality_cache_hours):
-                await self.store.run_async(self.store.save_quality, ip, "offline", "passed", offline, {})
+        hit, offline = self.offline_geo.lookup_cached(ip)
+        if not hit:
+            offline = await asyncio.to_thread(self.offline_geo.lookup, ip)
+        fp_hit, mmdb_version = self.offline_geo.fingerprint_cached()
+        if not fp_hit:
+            mmdb_version = await asyncio.to_thread(self.offline_geo.fingerprint)
         allow_third_party = not cdn_type or turn_type or manual or settings.quality_cdn_third_party_enabled
         if allow_third_party:
             enabled = {name: self.keys[name] for name in PROVIDERS if self.keys[name]}
@@ -181,9 +189,36 @@ class QualityService:
         type_fallback = turn_type and settings.quality_turn_type_fallback
         offline_cached = bool(offline and any(key in offline for key in ("country", "asn")))
         if not enabled and not type_fallback and not offline_cached:
+            # If an updated MMDB dropped a previously stored offline IP, clear stale offline rows even when no online provider is enabled.
+            if mmdb_version is not None:
+                stale_rows = await self.store.run_async(self.store.quality_profile_rows, ip)
+                old_offline = next((r for r in stale_rows if r["provider"] == "offline"), None)
+                if old_offline and old_offline["data"].get("mmdb_version") != mmdb_version:
+                    await self.store.run_async(self.store.clear_offline_quality, ip)
             return {"status": "no_providers", "calls": 0}
-        cutoff = datetime.now(UTC) - timedelta(hours=settings.quality_cache_hours)
+        now_utc = datetime.now(UTC)
+        cutoff = now_utc - timedelta(hours=settings.quality_cache_hours)
+        neg_cutoff = now_utc - timedelta(seconds=NEGATIVE_CACHE_TTL_SECONDS)
         rows = await self.store.run_async(self.store.quality_profile_rows, ip)
+        cached_offline = next((row for row in rows if row["provider"] == "offline"), None)
+        offline_mutated = False
+        if offline_cached:
+            stored_ver = cached_offline["data"].get("mmdb_version") if cached_offline else None
+            version_mismatch = bool(mmdb_version and stored_ver != mmdb_version)
+            if (not cached_offline or cached_offline["status"] != "passed"
+                    or datetime.fromisoformat(cached_offline["checked"]) < cutoff
+                    or version_mismatch or force):
+                payload = dict(offline) if offline else {}
+                if mmdb_version:
+                    payload["mmdb_version"] = mmdb_version
+                await self.store.run_async(self.store.save_quality, ip, "offline", "passed", payload, {})
+                offline_mutated = True
+        elif mmdb_version is not None and cached_offline is not None:
+            if cached_offline["data"].get("mmdb_version") != mmdb_version:
+                await self.store.run_async(self.store.clear_offline_quality, ip)
+                offline_mutated = True
+        if offline_mutated:
+            rows = await self.store.run_async(self.store.quality_profile_rows, ip)
         latest = {}
         for row in rows:
             latest.setdefault(row["provider"], row)
@@ -192,31 +227,84 @@ class QualityService:
             return (row["status"] == "passed" and bool(country_code(row["data"].get("country")))
                     and datetime.fromisoformat(row["checked"]) >= cutoff)
 
+        reloaded_from_inflight = False
+
         async def check_provider(name: str, key: str, *, for_location: bool = False) -> tuple[str, int]:
+            nonlocal reloaded_from_inflight
             previous = latest.get(name)
-            if not force and previous and datetime.fromisoformat(previous["checked"]) >= cutoff:
-                if previous["status"] == "passed" and (not for_location or fresh_location(previous)):
-                    return "cached", 0
-                if for_location and previous["status"] in {"passed", "no_location"}:
-                    return "no_location", 0
+            if not force and previous:
+                prev_checked = datetime.fromisoformat(previous["checked"])
+                if prev_checked >= cutoff:
+                    if previous["status"] == "passed" and (not for_location or fresh_location(previous)):
+                        return "cached", 0
+                    if for_location and previous["status"] in {"passed", "no_location"}:
+                        return "no_location", 0
+                if not manual and previous["status"] in {"http_error", "invalid_data"} and prev_checked >= neg_cutoff:
+                    return previous["status"], 0
+            if not force and key and name in self.auth_failed_keys:
+                if self.auth_failed_keys[name] == _key_digest(key):
+                    return "provider_auth", 0
+                self.auth_failed_keys.pop(name, None)
             if self.cooldown[name] > monotonic():
                 return self.cooldown_status[name], 0
             token = (ip, name)
             existing = self.inflight.get(token)
             if existing is not None:
-                state, _ = await asyncio.shield(existing)
-                return ("cached" if state in {"passed", "cached"} else state), 0
+                reloaded_from_inflight = True
+                self._inflight_waiters[existing] = self._inflight_waiters.get(existing, 0) + 1
+                try:
+                    state, _ = await asyncio.shield(existing)
+                    return ("cached" if state in {"passed", "cached"} else state), 0
+                except asyncio.CancelledError:
+                    remaining = self._inflight_waiters.get(existing, 1) - 1
+                    if remaining <= 0:
+                        if self.inflight.get(token) is existing:
+                            self.inflight.pop(token, None)
+                        self._inflight_waiters.pop(existing, None)
+                        if not existing.done():
+                            existing.cancel()
+                    else:
+                        self._inflight_waiters[existing] = remaining
+                    raise
+                else:
+                    if existing in self._inflight_waiters:
+                        rem = self._inflight_waiters[existing] - 1
+                        if rem <= 0:
+                            self._inflight_waiters.pop(existing, None)
+                        else:
+                            self._inflight_waiters[existing] = rem
             task = asyncio.create_task(self.query(ip, name, key, settings))
             self.inflight[token] = task
+            self._inflight_waiters[task] = 1
 
             def _cleanup_inflight(done: asyncio.Task[tuple[str, int]], tok=token, t=task) -> None:
                 if self.inflight.get(tok) is t:
                     self.inflight.pop(tok, None)
+                self._inflight_waiters.pop(t, None)
                 if not done.cancelled():
                     done.exception()
 
             task.add_done_callback(_cleanup_inflight)
-            return await asyncio.shield(task)
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                remaining = self._inflight_waiters.get(task, 1) - 1
+                if remaining <= 0:
+                    if self.inflight.get(token) is task:
+                        self.inflight.pop(token, None)
+                    self._inflight_waiters.pop(task, None)
+                    if not task.done():
+                        task.cancel()
+                else:
+                    self._inflight_waiters[task] = remaining
+                raise
+            else:
+                if task in self._inflight_waiters:
+                    rem = self._inflight_waiters[task] - 1
+                    if rem <= 0:
+                        self._inflight_waiters.pop(task, None)
+                    else:
+                        self._inflight_waiters[task] = rem
 
         results = await asyncio.gather(*(check_provider(name, key, for_location=name in PUBLIC_PROVIDERS)
                                          for name, key in enabled.items()))
@@ -224,17 +312,17 @@ class QualityService:
         if offline_cached:
             states["offline"] = "cached"
         calls = sum(count for _, count in results)
-        rows = await self.store.run_async(self.store.quality_profile_rows, ip) if calls else rows
+        rows = await self.store.run_async(self.store.quality_profile_rows, ip) if calls or reloaded_from_inflight else rows
         if (allow_third_party and settings.quality_dbip_enabled and settings.quality_location_fallback
                 and "ipwhois" not in enabled and not any(map(fresh_location, rows))):
             states["ipwhois"], count = await check_provider("ipwhois", "", for_location=True)
             calls += count
-            if count:
+            if count or reloaded_from_inflight:
                 rows = await self.store.run_async(self.store.quality_profile_rows, ip)
         if type_fallback and quality_profile([row for row in rows if row["provider"] != "ipquery"])["ip_type"] == "unknown":
             states["ipquery"], count = await check_provider("ipquery", "")
             calls += count
-            if count:
+            if count or reloaded_from_inflight:
                 rows = await self.store.run_async(self.store.quality_profile_rows, ip)
         online_states = {name: state for name, state in states.items() if name != "offline"}
         if online_states:
@@ -254,13 +342,6 @@ class QualityService:
     async def query(self, ip: str, name: str, key: str, settings: Settings) -> tuple[str, int]:
         data: dict[str, Any] = {}
         raw: dict[str, Any] = {}
-        async with self.rate_locks[name]:
-            if self.cooldown[name] > monotonic():
-                return self.cooldown_status[name], 0
-            await asyncio.sleep(max(0, self.next_request[name] - monotonic()))
-            if self.cooldown[name] > monotonic():
-                return self.cooldown_status[name], 0
-            self.next_request[name] = monotonic() + settings.quality_interval_seconds
         try:
             spec = {}
             use_post = False
@@ -284,9 +365,15 @@ class QualityService:
                 url = f"https://ipwho.is/{ip}"
             timeout_sec = settings.quality_timeout
             max_bytes = 1024 * 1024
+            # Acquire per-provider concurrency slot BEFORE pacing so stalled requests do not burst queued callers.
             async with self.provider_semaphores[name]:
-                if self.cooldown[name] > monotonic():
-                    return self.cooldown_status[name], 0
+                async with self.rate_locks[name]:
+                    if self.cooldown[name] > monotonic():
+                        return self.cooldown_status[name], 0
+                    await asyncio.sleep(max(0, self.next_request[name] - monotonic()))
+                    if self.cooldown[name] > monotonic():
+                        return self.cooldown_status[name], 0
+                    self.next_request[name] = monotonic() + settings.quality_interval_seconds
                 async with self._use_client() as client:
                     method_name = "POST" if use_post else "GET"
                     attr_name = "post" if use_post else "get"
@@ -351,9 +438,18 @@ class QualityService:
                 self.consecutive_timeouts[name] = 0
                 self.cooldown[name] = 0.0
                 self.cooldown_status[name] = "rate_limited"
+                self.auth_failed_keys.pop(name, None)
         except httpx.HTTPStatusError as exc:
             self.consecutive_timeouts[name] = 0
-            status = "provider_auth" if exc.response.status_code in {401, 403} else "http_error"
+            if exc.response.status_code in {401, 403}:
+                status = "provider_auth"
+                if key:
+                    self.auth_failed_keys[name] = _key_digest(key)
+                else:
+                    self.cooldown[name] = monotonic() + NEGATIVE_CACHE_TTL_SECONDS
+                    self.cooldown_status[name] = "provider_auth"
+            else:
+                status = "http_error"
         except (TimeoutError, httpx.TimeoutException):
             status = "timeout"
             self.consecutive_timeouts[name] += 1

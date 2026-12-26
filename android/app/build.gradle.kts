@@ -59,8 +59,8 @@ android {
         applicationId = "com.nodemaster.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 5
-        versionName = "0.3.8"
+        versionCode = 6
+        versionName = "0.4.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -147,6 +147,7 @@ tasks.matching {
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.activity:activity-ktx:1.9.3")

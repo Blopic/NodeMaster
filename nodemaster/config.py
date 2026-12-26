@@ -1,5 +1,6 @@
 from ipaddress import IPv6Address, ip_address
 import os
+from pathlib import Path
 import re
 from typing import Literal
 from urllib.parse import urlsplit
@@ -15,6 +16,20 @@ from ._compat_pydantic import (
 from .nodes import clean_host
 
 _NUMERIC_HOST_LABEL = re.compile(r"^(?:0x[0-9a-f]+|[0-9]+)$")
+PACKAGE_ROOT = Path(__file__).resolve().parent.parent
+
+
+def resolve_data_dir(data_dir: str | os.PathLike[str] | None = None) -> Path:
+    """Resolve an explicit path or NODEMASTER_DATA_DIR consistently against the package root."""
+    if data_dir is not None:
+        return Path(data_dir).resolve()
+    raw = os.environ.get("NODEMASTER_DATA_DIR", "").strip()
+    if not raw:
+        return (PACKAGE_ROOT / "runtime").resolve()
+    candidate = Path(raw)
+    if not candidate.is_absolute():
+        candidate = PACKAGE_ROOT / candidate
+    return candidate.resolve()
 
 
 def _default_int_env(name: str, fallback: int, minimum: int, maximum: int) -> int:

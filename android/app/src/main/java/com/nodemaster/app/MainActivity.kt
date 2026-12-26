@@ -16,6 +16,8 @@ import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.Message
 import android.view.View
 import android.view.ViewGroup
@@ -25,6 +27,7 @@ import android.webkit.JsResult
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -38,6 +41,7 @@ import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.Keep
+import androidx.annotation.RequiresApi
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
@@ -45,13 +49,18 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import org.json.JSONObject
 import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.FileInputStream
 import java.io.RandomAccessFile
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 class MainActivity : AppCompatActivity() {
 
@@ -68,6 +77,15 @@ class MainActivity : AppCompatActivity() {
     private lateinit var retryButton: Button
     private lateinit var exportLogButton: Button
 
+    companion object {
+        private const val STATE_LAST_ROUTE_HASH = "last_route_hash"
+        private const val STATE_PENDING_EXPORT_FILE = "pending_export_file"
+        private const val BACK_CHECK_TIMEOUT_MS = 400L
+        private const val EXPORT_STALE_MS = 60L * 60L * 1000L
+    }
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+
     private val ioExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "nodemaster-ui-io").apply { isDaemon = true }
     }
@@ -82,13 +100,24 @@ class MainActivity : AppCompatActivity() {
     private var loadedSessionKey: String = ""
 
     @Volatile
-    private var pendingSaveContent: String? = null
+    private var pendingExportFileName: String? = null
+    private var pendingSaveRequest: String? = null
 
+    @Volatile
+    private var exportLaunchInFlight: Boolean = false
+
+    @Volatile
+    private var lastRouteHash: String = ""
+
+    private var pendingRestoreHash: String = ""
+    private var mainFrameFailed = false
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var vpnDismissed = false
     private var vpnNetworkCallback: ConnectivityManager.NetworkCallback? = null
     private var backCheckInFlight = false
+    private val backCheckSeq = AtomicLong(0L)
     private var activeJsDialog: AlertDialog? = null
+    private val popupWebViews = mutableSetOf<WebView>()
     private var rendererRetryRequired = false
     private var pageLoadDeferred = false
 
@@ -121,34 +150,101 @@ class MainActivity : AppCompatActivity() {
         callback.onReceiveValue(if (uris.isEmpty()) null else uris.toTypedArray())
     }
 
+    private fun reportSaveResult(requestId: String?, status: String) {
+        if (isFinishing || isDestroyed) return
+        fun fallback() {
+            if (isFinishing || isDestroyed) return
+            val message = when (status) {
+                "saved" -> getString(R.string.toast_saved)
+                "busy" -> getString(R.string.toast_export_busy)
+                "cancelled" -> getString(R.string.toast_save_cancelled)
+                else -> getString(R.string.toast_save_failed, getString(R.string.save_retry))
+            }
+            Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+        }
+        if (requestId == null) {
+            fallback()
+            return
+        }
+        val detail = JSONObject().put("id", requestId).put("status", status)
+        // dispatchEvent returns false only when the originating page handled the result.
+        val js = "window.dispatchEvent(new CustomEvent('nodemaster-save-result',{cancelable:true,detail:$detail}))"
+        runCatching {
+            webView.evaluateJavascript(js) { handled -> if (handled != "false") fallback() }
+        }.onFailure { fallback() }
+    }
+
+    private fun completeSave(status: String) {
+        val requestId = pendingSaveRequest
+        pendingSaveRequest = null
+        pendingExportFileName = null
+        exportLaunchInFlight = false
+        reportSaveResult(requestId, status)
+    }
+
     private val createDocumentLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        val content = pendingSaveContent
-        pendingSaveContent = null
+        val tempFile = pendingExportFileName?.let { File(exportTempDir(), it) }
+        pendingExportFileName = null
         if (result.resultCode != RESULT_OK) {
+            deleteTempFileAsync(tempFile)
+            completeSave("cancelled")
             return@registerForActivityResult
         }
         val uri = result.data?.data
-        if (uri == null || content == null) {
+        if (uri == null || tempFile == null || !tempFile.isFile || ioExecutor.isShutdown) {
+            deleteTempFileAsync(tempFile)
+            completeSave("failed")
             return@registerForActivityResult
         }
-        ioExecutor.execute {
-            try {
-                contentResolver.openOutputStream(uri, "wt")?.use { out ->
-                    out.write(content.toByteArray(Charsets.UTF_8))
-                    out.flush()
-                } ?: throw IllegalStateException("无法打开目标文件输出流")
-                runOnUiThread {
-                    Toast.makeText(this, R.string.toast_saved, Toast.LENGTH_SHORT).show()
+        // Keep the busy flag set until the destination stream has closed successfully.
+        exportLaunchInFlight = true
+        runCatching {
+            ioExecutor.execute {
+                val status = try {
+                    FileInputStream(tempFile).use { input ->
+                        contentResolver.openOutputStream(uri, "wt")?.use { out ->
+                            input.copyTo(out)
+                            out.flush()
+                        } ?: throw IllegalStateException("无法打开目标文件输出流")
+                    }
+                    "saved"
+                } catch (_: Exception) {
+                    "failed"
+                } finally {
+                    runCatching { tempFile.delete() }
                 }
-            } catch (e: Exception) {
-                runOnUiThread {
-                    Toast.makeText(
-                        this,
-                        getString(R.string.toast_save_failed, e.message ?: e.javaClass.simpleName),
-                        Toast.LENGTH_LONG
-                    ).show()
+                runOnUiThread { completeSave(status) }
+            }
+        }.onFailure {
+            deleteTempFileAsync(tempFile)
+            completeSave("failed")
+        }
+    }
+
+    private fun exportTempDir(): File = File(cacheDir, "exports").apply { mkdirs() }
+
+    private fun deleteTempFileAsync(file: File?) {
+        if (file == null) return
+        if (!ioExecutor.isShutdown) {
+            runCatching { ioExecutor.execute { runCatching { file.delete() } } }
+                .onFailure { runCatching { file.delete() } }
+        } else {
+            runCatching { file.delete() }
+        }
+    }
+
+    private fun pruneStaleExports() {
+        if (ioExecutor.isShutdown) return
+        runCatching {
+            ioExecutor.execute {
+                val cutoff = System.currentTimeMillis() - EXPORT_STALE_MS
+                val keepName = pendingExportFileName
+                exportTempDir().listFiles()?.forEach { file ->
+                    if (file.name != keepName && file.lastModified() < cutoff) {
+                        runCatching { file.delete() }
+                    }
                 }
             }
         }
@@ -160,6 +256,10 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState != null) {
+            lastRouteHash = savedInstanceState.getString(STATE_LAST_ROUTE_HASH) ?: ""
+            pendingExportFileName = savedInstanceState.getString(STATE_PENDING_EXPORT_FILE)
+        }
         WindowCompat.setDecorFitsSystemWindows(window, false)
         setContentView(R.layout.activity_main)
 
@@ -187,12 +287,15 @@ class MainActivity : AppCompatActivity() {
         }
         retryButton.setOnClickListener {
             rendererRetryRequired = false
+            mainFrameFailed = false
+            loadedSessionKey = ""
             startBackendService()
         }
         exportLogButton.setOnClickListener {
             triggerExportAppLog()
         }
 
+        pruneStaleExports()
         requestNotificationPermissionIfNeeded()
         registerVpnMonitor()
         NodeMasterService.addListener(serverStateListener)
@@ -212,10 +315,24 @@ class MainActivity : AppCompatActivity() {
         applyThemeAppearance(newConfig)
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        if (lastRouteHash.isNotEmpty()) {
+            outState.putString(STATE_LAST_ROUTE_HASH, lastRouteHash)
+        }
+        pendingExportFileName?.let { outState.putString(STATE_PENDING_EXPORT_FILE, it) }
+    }
+
     override fun onDestroy() {
         NodeMasterService.removeListener(serverStateListener)
         unregisterVpnMonitor()
-        pendingSaveContent = null
+        if (isFinishing) {
+            val staleName = pendingExportFileName
+            pendingExportFileName = null
+            if (staleName != null) {
+                runCatching { File(exportTempDir(), staleName).delete() }
+            }
+        }
         disposeWebView(webView)
         ioExecutor.shutdown()
         super.onDestroy()
@@ -227,6 +344,11 @@ class MainActivity : AppCompatActivity() {
         filePathCallback?.onReceiveValue(null)
         filePathCallback = null
         backCheckInFlight = false
+        backCheckSeq.incrementAndGet()
+        for (popup in popupWebViews.toList()) {
+            runCatching { popup.destroy() }
+        }
+        popupWebViews.clear()
         (view.parent as? ViewGroup)?.removeView(view)
         view.destroy()
     }
@@ -303,9 +425,12 @@ class MainActivity : AppCompatActivity() {
                 val sessionKey = "${state.sessionId}:${state.port}:${state.authToken}"
                 if (loadedSessionKey != sessionKey) {
                     loadedSessionKey = sessionKey
-                    val url = "http://127.0.0.1:${state.port}/?token=${Uri.encode(state.authToken)}"
+                    mainFrameFailed = false
+                    val safeHash = if (Regex("^#[A-Za-z0-9/_-]+$").matches(lastRouteHash)) lastRouteHash else ""
+                    pendingRestoreHash = safeHash
+                    val url = "http://127.0.0.1:${state.port}/?token=${Uri.encode(state.authToken)}$safeHash"
                     webView.loadUrl(url)
-                } else if (webView.visibility == View.VISIBLE) {
+                } else if (webView.visibility == View.VISIBLE && !mainFrameFailed) {
                     loadingOverlay.visibility = View.GONE
                 }
             }
@@ -387,6 +512,7 @@ class MainActivity : AppCompatActivity() {
         webView.addJavascriptInterface(AndroidBridge(), "AndroidBridge")
 
         webView.webViewClient = object : WebViewClient() {
+            @RequiresApi(Build.VERSION_CODES.O)
             override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
                 if (view !== webView || isDestroyed) return true
                 val parent = view.parent as? ViewGroup ?: return true
@@ -441,11 +567,79 @@ class MainActivity : AppCompatActivity() {
                 return super.shouldInterceptRequest(view, request)
             }
 
+            override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                if (view !== webView || isDestroyed) return
+                val parsed = url?.let(Uri::parse)
+                if (isAllowedLocalUrl(parsed)) {
+                    mainFrameFailed = false
+                }
+            }
+
+            override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                super.doUpdateVisitedHistory(view, url, isReload)
+                if (view !== webView || isDestroyed) return
+                val parsed = url?.let(Uri::parse) ?: return
+                if (isAllowedLocalUrl(parsed)) {
+                    val frag = parsed.fragment
+                    if (!frag.isNullOrBlank()) {
+                        lastRouteHash = "#$frag"
+                    }
+                }
+            }
+
+            override fun onReceivedError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                error: WebResourceError?,
+            ) {
+                super.onReceivedError(view, request, error)
+                if (view !== webView || isDestroyed || request?.isForMainFrame != true) return
+                mainFrameFailed = true
+                loadedSessionKey = ""
+                val codeText = if (error != null) {
+                    "ERR_${error.errorCode}"
+                } else {
+                    "NETWORK"
+                }
+                // Replace native WebView error page immediately so ?token=... URL is never displayed.
+                view?.loadUrl("about:blank")
+                showError(getString(R.string.error_page_load, codeText))
+            }
+
+            override fun onReceivedHttpError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                errorResponse: WebResourceResponse?,
+            ) {
+                super.onReceivedHttpError(view, request, errorResponse)
+                if (view !== webView || isDestroyed || request?.isForMainFrame != true) return
+                val status = errorResponse?.statusCode ?: return
+                if (status >= 400) {
+                    mainFrameFailed = true
+                    loadedSessionKey = ""
+                    view?.loadUrl("about:blank")
+                    showError(getString(R.string.error_page_load, "HTTP $status"))
+                }
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
-                if (view !== webView || isDestroyed) return
+                if (view !== webView || isDestroyed || mainFrameFailed) return
                 CookieManager.getInstance().flush()
-                if (activePort > 0 && isAllowedLocalUrl(url?.let(Uri::parse))) {
+                val parsed = url?.let(Uri::parse)
+                if (activePort > 0 && isAllowedLocalUrl(parsed)) {
+                    val frag = parsed?.fragment
+                    if (!frag.isNullOrBlank()) {
+                        lastRouteHash = "#$frag"
+                        pendingRestoreHash = ""
+                    } else if (pendingRestoreHash.startsWith("#") && pendingRestoreHash.length > 1) {
+                        val restore = pendingRestoreHash
+                        pendingRestoreHash = ""
+                        if (Regex("^#[A-Za-z0-9/_-]+$").matches(restore)) {
+                            view?.evaluateJavascript("window.location.hash = '$restore';", null)
+                        }
+                    }
                     webView.visibility = View.VISIBLE
                     loadingOverlay.visibility = View.GONE
                 }
@@ -527,9 +721,20 @@ class MainActivity : AppCompatActivity() {
             ): Boolean {
                 val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
                 val tempWebView = WebView(this@MainActivity)
+                popupWebViews.add(tempWebView)
+                fun destroyTemp(targetView: WebView?) {
+                    if (targetView == null) return
+                    popupWebViews.remove(targetView)
+                    runCatching { targetView.destroy() }
+                }
+                tempWebView.webChromeClient = object : WebChromeClient() {
+                    override fun onCloseWindow(window: WebView?) {
+                        destroyTemp(window ?: tempWebView)
+                    }
+                }
                 tempWebView.webViewClient = object : WebViewClient() {
                     override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
-                        view.destroy()
+                        destroyTemp(view)
                         return true
                     }
 
@@ -542,7 +747,7 @@ class MainActivity : AppCompatActivity() {
                                 openExternalUrl(target)
                             }
                         }
-                        v?.destroy()
+                        destroyTemp(v ?: tempWebView)
                         return true
                     }
 
@@ -568,6 +773,13 @@ class MainActivity : AppCompatActivity() {
                 resultMsg.sendToTarget()
                 return true
             }
+
+            override fun onCloseWindow(window: WebView?) {
+                if (window != null && window !== webView) {
+                    popupWebViews.remove(window)
+                    runCatching { window.destroy() }
+                }
+            }
         }
     }
 
@@ -580,10 +792,23 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (backCheckInFlight) return
                 backCheckInFlight = true
+                val seq = backCheckSeq.incrementAndGet()
                 val js = "(function(){var ds=document.querySelectorAll('dialog[open]');if(!ds.length)return false;var top=ds[ds.length-1];top.dispatchEvent(new Event('cancel',{cancelable:true}));return true;})()"
                 val currentView = webView
+                val timeoutRunnable = Runnable {
+                    if (!backCheckSeq.compareAndSet(seq, seq + 1)) return@Runnable
+                    backCheckInFlight = false
+                    if (isFinishing || isDestroyed) return@Runnable
+                    if (currentView === webView && webView.canGoBack()) {
+                        webView.goBack()
+                    } else {
+                        delegateSystemBack(this)
+                    }
+                }
+                mainHandler.postDelayed(timeoutRunnable, BACK_CHECK_TIMEOUT_MS)
                 currentView.evaluateJavascript(js) { raw ->
-                    if (currentView !== webView) return@evaluateJavascript
+                    mainHandler.removeCallbacks(timeoutRunnable)
+                    if (!backCheckSeq.compareAndSet(seq, seq + 1) || currentView !== webView) return@evaluateJavascript
                     backCheckInFlight = false
                     if (isFinishing || isDestroyed) return@evaluateJavascript
                     if (raw == "true") return@evaluateJavascript
@@ -652,34 +877,65 @@ class MainActivity : AppCompatActivity() {
         runCatching { cm.unregisterNetworkCallback(cb) }
     }
 
-    private fun launchSaveTextDocument(filename: String, content: String, mimeType: String) {
+    private fun launchSaveTextDocument(filename: String, content: String, mimeType: String, requestId: String? = null) {
+        if (isFinishing || isDestroyed) return
+        if (exportLaunchInFlight || pendingExportFileName != null) {
+            reportSaveResult(requestId, "busy")
+            return
+        }
+        pendingSaveRequest = requestId
         val safeName = filename
             .replace(Regex("[\\\\/\\r\\n\\u0000]"), "_")
             .trim()
             .ifEmpty { "nodemaster-export.txt" }
         val normalizedMime = mimeType.substringBefore(';').trim().ifEmpty { "text/plain" }
+        exportLaunchInFlight = true
+        val tokenName = "export-${UUID.randomUUID()}.tmp"
+        val tempFile = File(exportTempDir(), tokenName)
 
-        // Keep file payload strictly in memory; never pass large text via Intent extras.
-        pendingSaveContent = content
-        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = normalizedMime
-            putExtra(Intent.EXTRA_TITLE, safeName)
+        if (ioExecutor.isShutdown) {
+            completeSave("failed")
+            return
         }
-        try {
-            createDocumentLauncher.launch(intent)
-        } catch (e: Exception) {
-            pendingSaveContent = null
-            Toast.makeText(
-                this,
-                getString(R.string.toast_save_failed, e.message ?: e.javaClass.simpleName),
-                Toast.LENGTH_LONG
-            ).show()
+        runCatching {
+            ioExecutor.execute {
+                try {
+                    tempFile.writeText(content, Charsets.UTF_8)
+                } catch (_: Exception) {
+                    runCatching { tempFile.delete() }
+                    runOnUiThread { completeSave("failed") }
+                    return@execute
+                }
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) {
+                        exportLaunchInFlight = false
+                        deleteTempFileAsync(tempFile)
+                        return@runOnUiThread
+                    }
+                    pendingExportFileName = tokenName
+                    val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = normalizedMime
+                        putExtra(Intent.EXTRA_TITLE, safeName)
+                    }
+                    try {
+                        createDocumentLauncher.launch(intent)
+                    } catch (_: Exception) {
+                        deleteTempFileAsync(tempFile)
+                        completeSave("failed")
+                    }
+                }
+            }
+        }.onFailure {
+            deleteTempFileAsync(tempFile)
+            completeSave("failed")
         }
     }
 
     private fun triggerExportAppLog() {
-        ioExecutor.execute {
+        if (ioExecutor.isShutdown) return
+        runCatching {
+            ioExecutor.execute {
             val file = NodeMasterService.logFile(applicationContext)
             if (!file.isFile || file.length() == 0L) {
                 runOnUiThread {
@@ -718,22 +974,24 @@ class MainActivity : AppCompatActivity() {
             runOnUiThread {
                 launchSaveTextDocument(filename, content, "text/plain")
             }
+            }
         }
     }
 
     @Keep
     inner class AndroidBridge {
         @JavascriptInterface
-        fun copyText(text: String?) {
-            val value = text ?: ""
+        fun copyText(text: String?): Boolean = runCatching {
+            // The JS interface already runs on a worker thread. Return the actual binder result.
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(ClipData.newPlainText("NodeMaster", text.orEmpty()))
+            true
+        }.getOrDefault(false)
+
+        @JavascriptInterface
+        fun saveTextFileWithResult(requestId: String, filename: String?, content: String?, mimeType: String?) {
             runOnUiThread {
-                try {
-                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    cm.setPrimaryClip(ClipData.newPlainText("NodeMaster", value))
-                    Toast.makeText(this@MainActivity, R.string.toast_copied, Toast.LENGTH_SHORT).show()
-                } catch (_: Exception) {
-                    Toast.makeText(this@MainActivity, R.string.toast_copy_failed, Toast.LENGTH_SHORT).show()
-                }
+                launchSaveTextDocument(filename ?: "nodemaster.txt", content.orEmpty(), mimeType ?: "text/plain", requestId)
             }
         }
 

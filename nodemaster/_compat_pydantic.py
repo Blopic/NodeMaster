@@ -6,7 +6,12 @@ Android Chaquopy builds run Pydantic v1 (<2) where pydantic-core has no Android 
 
 from __future__ import annotations
 
-from typing import Annotated, Any
+import datetime
+import enum
+import math
+import types
+from pathlib import Path
+from typing import Annotated, Any, Union, get_args, get_origin
 
 import pydantic
 from pydantic import BaseModel as _BaseModel
@@ -135,7 +140,55 @@ else:
 
             return super().__new__(mcs, name, bases, namespace, **kwargs)
 
+    def _is_int_type(tp: Any) -> bool:
+        return isinstance(tp, type) and issubclass(tp, int) and tp is not bool
+
+    def _is_int_annotation(annotation: Any) -> bool:
+        if _is_int_type(annotation):
+            return True
+        origin = get_origin(annotation)
+        if origin in (Union, types.UnionType):
+            non_none = [arg for arg in get_args(annotation) if arg is not type(None)]
+            return len(non_none) == 1 and _is_int_type(non_none[0])
+        return False
+
+    def _to_jsonable(value: Any) -> Any:
+        if value is None or isinstance(value, (bool, int, float, str)):
+            return value
+        if isinstance(value, (datetime.datetime, datetime.date, datetime.time)):
+            return value.isoformat()
+        if isinstance(value, Path):
+            return str(value)
+        if isinstance(value, enum.Enum):
+            return _to_jsonable(value.value)
+        if isinstance(value, dict):
+            return {str(k): _to_jsonable(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple, set, frozenset)):
+            return [_to_jsonable(v) for v in value]
+        if hasattr(value, "model_dump"):
+            return _to_jsonable(value.model_dump())
+        if hasattr(value, "dict"):
+            return _to_jsonable(value.dict())
+        return value
+
     class CompatBaseModel(_BaseModel, metaclass=_CompatMeta):
+        @root_validator(pre=True, allow_reuse=True)
+        def _reject_lossy_int_floats(cls, values: Any) -> Any:
+            if not isinstance(values, dict):
+                return values
+            for field_name, model_field in cls.__fields__.items():
+                if not (_is_int_annotation(model_field.outer_type_) or (_is_int_type(model_field.type_) and model_field.shape == 1)):
+                    continue
+                key = model_field.alias if model_field.alias in values else (
+                    field_name if field_name in values else None
+                )
+                if key is None:
+                    continue
+                val = values[key]
+                if isinstance(val, float) and (not math.isfinite(val) or not val.is_integer()):
+                    raise ValueError(f"{field_name} must be an integer, got non-integral float")
+            return values
+
         @root_validator(skip_on_failure=True, allow_reuse=True)
         def _enforce_collection_lengths(cls, values: dict[str, Any]) -> dict[str, Any]:
             for field_name, model_field in cls.__fields__.items():
@@ -162,7 +215,11 @@ else:
             return cls.parse_raw(data)
 
         def model_dump(self, **kwargs: Any) -> dict[str, Any]:
-            return self.dict(**kwargs)
+            mode = kwargs.pop("mode", None)
+            data = self.dict(**kwargs)
+            if mode == "json":
+                return _to_jsonable(data)
+            return data
 
         def model_copy(self, *, update: dict[str, Any] | None = None, deep: bool = False):
             return self.copy(update=update, deep=deep)

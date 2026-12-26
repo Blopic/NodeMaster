@@ -2,7 +2,8 @@
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { useDesktop } from '../useDesktop'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
-import { dateLabel, diagnosticLabel, isAbortError, request, send, sourceFileLinks, stateLabel, type Source, type SourceBatchReport } from '../api'
+import Modal from '../components/Modal.vue'
+import { dateLabel, diagnosticLabel, errorMessage, isAbortError, request, send, sourceFileLinks, stateLabel, type Source, type SourceBatchReport, type SourceDetail } from '../api'
 
 const emit = defineEmits<{ task: [id: number]; batch: [] }>()
 const desktop = useDesktop()
@@ -13,6 +14,12 @@ const family = ref('both')
 const showForm = ref(false)
 const busy = ref(false)
 const error = ref('')
+const editSource = ref<SourceDetail | null>(null)
+const editLoading = ref(false)
+const editDirty = ref(false)
+const editError = ref('')
+const editForm = reactive({ name: '', max_candidates: 32 })
+let editRequest: AbortController | null = null
 const pendingConfirm = ref<{
   title: string
   message: string
@@ -61,6 +68,9 @@ function add() {
       emit('task', batch.task_id)
       return
     }
+    if (!official && content.length > 2048) {
+      throw new Error('单条来源内容上限为 2048 字符；多行批量直链请确保每行均为有效 HTTPS 链接，大清单请改用顶部「导入节点」。')
+    }
     const source = await send<{ id: number }>('/api/sources', {
       ...form,
       name: form.name.trim(),
@@ -71,6 +81,66 @@ function add() {
     const result = await send<{ task_id: number }>('/api/sources/' + source.id + '/refresh')
     emit('task', result.task_id)
   })
+}
+
+function closeEdit() {
+  editRequest?.abort()
+  editRequest = null
+  editSource.value = null
+  editLoading.value = false
+  editDirty.value = false
+  editError.value = ''
+}
+
+async function openEdit(row: Source) {
+  editRequest?.abort()
+  const controller = new AbortController()
+  editRequest = controller
+  editError.value = ''
+  editDirty.value = false
+  editLoading.value = true
+  editForm.name = row.name
+  editForm.max_candidates = row.max_candidates
+  editSource.value = { ...row, input_preview: '正在读取来源详情…', input_lines: 0, input_chars: 0 }
+  try {
+    const detail = await request<SourceDetail>('/api/sources/' + row.id, { signal: controller.signal })
+    if (!controller.signal.aborted && !view.signal.aborted && editSource.value?.id === row.id) {
+      editSource.value = detail
+      if (!editDirty.value) {
+        editForm.name = detail.name
+        editForm.max_candidates = detail.max_candidates
+      }
+    }
+  } catch (e) {
+    if (!controller.signal.aborted && !view.signal.aborted && !isAbortError(e) && editSource.value?.id === row.id) {
+      editError.value = errorMessage(e)
+    }
+  } finally {
+    if (editRequest === controller) editRequest = null
+    if (!controller.signal.aborted && !view.signal.aborted && editSource.value?.id === row.id) {
+      editLoading.value = false
+    }
+  }
+}
+
+async function saveEdit() {
+  const current = editSource.value
+  if (!current || busy.value) return
+  editError.value = ''
+  busy.value = true
+  try {
+    const payload: Record<string, unknown> = { name: editForm.name.trim() }
+    if (current.kind === 'official' || current.format === 'cidr') {
+      payload.max_candidates = Math.min(256, Math.max(1, Math.round(Number(editForm.max_candidates) || 32)))
+    }
+    await send('/api/sources/' + current.id, payload, 'PATCH')
+    closeEdit()
+    await load()
+  } catch (e) {
+    if (!view.signal.aborted && !isAbortError(e)) editError.value = errorMessage(e)
+  } finally {
+    if (!view.signal.aborted) busy.value = false
+  }
 }
 
 function toggle(row: Source) {
@@ -140,7 +210,10 @@ function sourceReportHint(row: Source) {
 }
 
 onMounted(() => action(load))
-onUnmounted(() => view.abort())
+onUnmounted(() => {
+  editRequest?.abort()
+  view.abort()
+})
 </script>
 
 <template>
@@ -166,8 +239,13 @@ onUnmounted(() => view.abort())
           <option value="json">JSON</option><option value="yaml">YAML</option><option v-if="form.kind === 'cdn'" value="cidr">本地 CIDR</option>
         </select></label>
         <label v-if="form.kind !== 'official'" class="field span-2">{{ contentLabel }}
-          <textarea v-model="form.content" required rows="4" maxlength="2048" spellcheck="false" autocomplete="off" placeholder="粘贴 HTTPS 链接（支持多行批量直链）或直接填入节点 / 网段文本…" />
+          <textarea v-model="form.content" required rows="4" spellcheck="false" autocomplete="off" placeholder="粘贴 HTTPS 链接（支持多行批量直链，最多 2 MiB）或直接填入节点 / 网段文本…" />
         </label>
+        <small class="muted span-2">
+          {{ (form.kind === 'official' || form.format === 'cidr')
+            ? 'CIDR 网段来源会按「设置 → 任务与限制 → CIDR 网段抽样数」抽取候选 IP。'
+            : '普通清单（TXT / CSV / JSON / YAML）会全量导入已解析节点，不受 CIDR 网段抽样数限制。' }}
+        </small>
       </div>
       <div class="toolbar">
         <button type="submit" class="button primary" :disabled="busy || !form.name.trim()">保存并读取节点</button>
@@ -197,6 +275,7 @@ onUnmounted(() => view.abort())
                 <div class="toolbar">
                   <button type="button" class="button quiet" :disabled="busy || !row.enabled" @click="refresh(row)">刷新</button>
                   <button v-if="row.remote" type="button" class="button quiet" :disabled="busy || !row.enabled" title="重新激活该来源中曾移出或淘汰的节点" @click="refresh(row, true)">含已移出重导</button>
+                  <button type="button" class="button quiet" :disabled="busy" @click="openEdit(row)">编辑</button>
                   <button type="button" class="button quiet" :disabled="busy" @click="toggle(row)">{{ row.enabled ? '暂停' : '启用' }}</button>
                   <button type="button" class="button danger" :disabled="busy" @click="requestRemove(row)">删除</button>
                 </div>
@@ -222,6 +301,7 @@ onUnmounted(() => view.abort())
             <div class="toolbar">
               <button type="button" class="button compact-btn" :disabled="busy || !row.enabled" @click="refresh(row)">刷新</button>
               <button v-if="row.remote" type="button" class="button compact-btn" :disabled="busy || !row.enabled" @click="refresh(row, true)">重导</button>
+              <button type="button" class="button compact-btn" :disabled="busy" @click="openEdit(row)">编辑</button>
               <button type="button" class="button compact-btn" :disabled="busy" @click="toggle(row)">{{ row.enabled ? '暂停' : '启用' }}</button>
               <button type="button" class="button danger compact-btn" :disabled="busy" @click="requestRemove(row)">删除</button>
             </div>
@@ -231,6 +311,26 @@ onUnmounted(() => view.abort())
     </template>
     <p v-else-if="!busy" class="empty-state">暂无来源。可添加 Cloudflare 官方网段，或导入自己维护的节点订阅直链。</p>
   </section>
+
+  <Modal v-if="editSource" title="编辑来源" @close="closeEdit">
+    <p v-if="editError" class="error-text" role="alert">{{ editError }}</p>
+    <form class="stack" @submit.prevent="saveEdit">
+      <label class="field">来源名称<input v-model="editForm.name" required maxlength="100" @input="editDirty = true" /></label>
+      <label v-if="editSource.kind === 'official' || editSource.format === 'cidr'" class="field">CIDR 网段抽样数
+        <input v-model.number="editForm.max_candidates" type="number" min="1" max="256" required @input="editDirty = true" />
+        <small class="muted">仅对官方网段与 CIDR 来源生效，控制每次刷新抽样上限（1–256）。</small>
+      </label>
+      <div class="field">
+        <span>来源地址 / 内容摘要（已脱敏）</span>
+        <pre>{{ editLoading ? '正在读取…' : editSource.input_preview }}</pre>
+        <small v-if="!editLoading" class="muted">{{ editSource.remote ? 'HTTPS 直链（已隐藏查询凭据）' : ('共 ' + editSource.input_lines + ' 行 · ' + editSource.input_chars + ' 字符') }}</small>
+      </div>
+      <div class="dialog-actions">
+        <button type="button" class="button" @click="closeEdit">取消</button>
+        <button type="submit" class="button primary" :disabled="busy || !editForm.name.trim()">保存修改</button>
+      </div>
+    </form>
+  </Modal>
 
   <ConfirmDialog
     v-if="pendingConfirm"

@@ -6,6 +6,7 @@ without desktop-only browser launch or stop-file polling.
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import logging
 import os
@@ -27,11 +28,18 @@ MOBILE_DEFAULT_TURN_CONCURRENCY = "4"
 
 _LOCK = threading.RLock()
 _SERVER: Any = None
+_APP: Any = None
+_LOOP: asyncio.AbstractEventLoop | None = None
 _THREAD: threading.Thread | None = None
 _SOCKET: socket.socket | None = None
 _ACTUAL_PORT: int | None = None
 _ACTIVE_TOKEN: str = ""
 _STOPPING: bool = False
+_CALLBACKS: Any = None
+_ACTIVITY_LOCK = threading.Lock()
+_ACTIVITY_SESSION: object | None = None
+_LAST_ACTIVITY_EMIT: float = 0.0
+_LAST_ACTIVITY_KEY: tuple[int, int, str, int, int] | None = None
 _LOG_PATH: Path | None = None
 _LOG_WRITER: _RollingLogWriter | None = None
 _ORIG_STDOUT: TextIO | None = None
@@ -181,6 +189,15 @@ def _normalize_dns_servers(dns_servers: Iterable[str] | None) -> list[str]:
 
 def update_dns(dns_servers: Iterable[str] | None = None) -> list[str]:
     """Configure dnspython's default resolver without relying on /etc/resolv.conf."""
+    # A new network can use the same DNS servers. Detach cached and in-flight
+    # lookups on their owning event loop before the resolver's early return.
+    loop = _LOOP
+    if loop is not None and not loop.is_closed():
+        from .probes import clear_dns_cache
+        try:
+            loop.call_soon_threadsafe(clear_dns_cache)
+        except RuntimeError:
+            pass  # The server shut down while handling the network callback.
     servers = _normalize_dns_servers(dns_servers)
     try:
         import dns.resolver  # type: ignore[import-untyped]
@@ -245,7 +262,8 @@ def _bind_local_socket(preferred_port: int) -> tuple[socket.socket, int]:
 
 def _clear_dead_state_locked() -> None:
     """Clean up module refs only when no server thread is alive."""
-    global _SERVER, _THREAD, _SOCKET, _ACTUAL_PORT, _ACTIVE_TOKEN, _STOPPING
+    global _SERVER, _APP, _LOOP, _THREAD, _SOCKET, _ACTUAL_PORT, _ACTIVE_TOKEN, _STOPPING
+    global _ACTIVITY_SESSION, _LAST_ACTIVITY_EMIT, _LAST_ACTIVITY_KEY
     if _THREAD is not None and _THREAD.is_alive():
         return
     if _SOCKET is not None:
@@ -254,11 +272,67 @@ def _clear_dead_state_locked() -> None:
         except OSError:
             pass
     _SERVER = None
+    _APP = None
+    _LOOP = None
     _THREAD = None
     _SOCKET = None
     _ACTUAL_PORT = None
     _ACTIVE_TOKEN = ""
     _STOPPING = False
+    with _ACTIVITY_LOCK:
+        _ACTIVITY_SESSION = None
+        _LAST_ACTIVITY_EMIT = 0.0
+        _LAST_ACTIVITY_KEY = None
+
+
+def set_callbacks(bridge: Any = None) -> None:
+    """Register an optional Kotlin/host callback bridge (onTaskActivity, onServerExited)."""
+    global _CALLBACKS, _LAST_ACTIVITY_KEY, _LAST_ACTIVITY_EMIT
+    with _ACTIVITY_LOCK:
+        _CALLBACKS = bridge
+        _LAST_ACTIVITY_KEY = None
+        _LAST_ACTIVITY_EMIT = 0.0
+
+
+def _handle_task_activity(snapshot: dict[str, Any], *, session: object | None = None) -> None:
+    global _LAST_ACTIVITY_EMIT, _LAST_ACTIVITY_KEY
+    active_count = int(snapshot.get("active_count") or 0)
+    task_id = snapshot.get("task_id")
+    task_id_int = int(task_id) if isinstance(task_id, int) else 0
+    kind = str(snapshot.get("kind") or "")
+    done = int(snapshot.get("done") or 0)
+    total = int(snapshot.get("total") or 0)
+    key = (active_count, task_id_int, kind, total, done)
+    # Startup hooks can emit activity while start_server holds the lifecycle lock.
+    with _ACTIVITY_LOCK:
+        # A late event from the previous manager must not reach a newly registered bridge.
+        if session is not None and session is not _ACTIVITY_SESSION:
+            return
+        cb = _CALLBACKS
+        if cb is None or key == _LAST_ACTIVITY_KEY:
+            return
+        now_mono = time.monotonic()
+        new_stage = _LAST_ACTIVITY_KEY is None or key[:4] != _LAST_ACTIVITY_KEY[:4]
+        finished = total > 0 and done >= total
+        if not new_stage and not finished and (now_mono - _LAST_ACTIVITY_EMIT) < 0.5:
+            return
+        _LAST_ACTIVITY_EMIT = now_mono
+        _LAST_ACTIVITY_KEY = key
+    try:
+        cb.onTaskActivity(active_count, task_id_int, kind, done, total)
+    except Exception:
+        logging.getLogger("nodemaster.android").debug("onTaskActivity callback failed", exc_info=True)
+
+
+def _notify_unexpected_exit(reason: str) -> None:
+    with _ACTIVITY_LOCK:
+        cb = _CALLBACKS
+    if cb is None:
+        return
+    try:
+        cb.onServerExited(reason)
+    except Exception:
+        logging.getLogger("nodemaster.android").debug("onServerExited callback failed", exc_info=True)
 
 
 def get_log_path(data_dir: str | os.PathLike[str] | None = None) -> str:
@@ -278,6 +352,30 @@ def is_running() -> bool:
         return _SERVER is not None and _THREAD is not None and _THREAD.is_alive() and not _STOPPING
 
 
+def is_stopping() -> bool:
+    with _LOCK:
+        _clear_dead_state_locked()
+        return _THREAD is not None and _THREAD.is_alive() and _STOPPING
+
+
+def cancel_active_tasks(timeout: float = 5.0) -> int:
+    """Cancel all currently running or queued tasks without shutting down the server."""
+    with _LOCK:
+        app = _APP
+        loop = _LOOP
+        if not (_SERVER is not None and _THREAD is not None and _THREAD.is_alive() and not _STOPPING):
+            return 0
+    manager = getattr(getattr(app, "state", None), "manager", None) if app is not None else None
+    if manager is None or loop is None or loop.is_closed():
+        return 0
+    try:
+        future = asyncio.run_coroutine_threadsafe(manager.cancel_active(), loop)
+        return int(future.result(timeout=timeout))
+    except Exception:
+        logging.getLogger("nodemaster.android").warning("Failed to cancel active tasks", exc_info=True)
+        return 0
+
+
 def start_server(
     data_dir: str,
     auth_token: str,
@@ -285,7 +383,7 @@ def start_server(
     preferred_port: int = 18765,
 ) -> int:
     """Start NodeMaster locally on 127.0.0.1 in a background thread and return the bound port."""
-    global _SERVER, _THREAD, _SOCKET, _ACTUAL_PORT, _ACTIVE_TOKEN, _STOPPING
+    global _SERVER, _APP, _LOOP, _THREAD, _SOCKET, _ACTUAL_PORT, _ACTIVE_TOKEN, _STOPPING, _ACTIVITY_SESSION
 
     normalized_token = str(auth_token or "").strip()
 
@@ -330,12 +428,28 @@ def start_server(
             import uvicorn
             from .api import create_app
 
-            app = create_app(data_path)
+            session = object()
+            with _ACTIVITY_LOCK:
+                _ACTIVITY_SESSION = session
+
+            def on_activity(snapshot: dict[str, Any]) -> None:
+                _handle_task_activity(snapshot, session=session)
+
+            app = create_app(data_path, on_task_activity=on_activity)
+
+            startup_done = threading.Event()
+            exited = threading.Event()
 
             class _AndroidUvicornServer(uvicorn.Server):
                 def install_signal_handlers(self) -> None:
                     # Signal handlers cannot be installed from a background thread.
                     return None
+
+                async def startup(self, sockets: list[socket.socket] | None = None) -> None:
+                    # Never acquire _LOCK here: start_server() holds _LOCK while waiting for server.started.
+                    self._captured_loop = asyncio.get_running_loop()
+                    await super().startup(sockets=sockets)
+                    startup_done.set()
 
             config = uvicorn.Config(
                 app,
@@ -351,24 +465,41 @@ def start_server(
             startup_error: list[BaseException] = []
 
             def _run() -> None:
+                global _LOOP, _APP
+                crash_reason: str | None = None
                 try:
                     server.run(sockets=[sock])
                 except BaseException as exc:  # pragma: no cover - defensive capture
                     startup_error.append(exc)
+                    crash_reason = f"{type(exc).__name__}: {exc}"
                     logging.getLogger("nodemaster.android").exception("Android Uvicorn server crashed")
+                finally:
+                    was_started = bool(getattr(server, "started", False))
+                    # The starter holds _LOCK, so signal failure before attempting cleanup.
+                    exited.set()
+                    startup_done.set()
+                    with _LOCK:
+                        stopping = _STOPPING
+                        is_current = _SERVER is server
+                        if is_current:
+                            _LOOP = None
+                            _APP = None
+                    if is_current and was_started and not stopping and not server.should_exit:
+                        reason = crash_reason or "Uvicorn 后台线程意外退出"
+                        logging.getLogger("nodemaster.android").error(
+                            "Android Uvicorn server exited unexpectedly: %s", reason
+                        )
+                        _notify_unexpected_exit(reason)
 
             thread = threading.Thread(target=_run, name="nodemaster-android-uvicorn", daemon=True)
             thread.start()
 
-            deadline = time.monotonic() + 15.0
-            while not server.started and thread.is_alive() and time.monotonic() < deadline:
-                time.sleep(0.05)
-
-            if not server.started:
+            startup_done.wait(timeout=15.0)
+            if not server.started or exited.is_set() or not thread.is_alive():
                 server.should_exit = True
-                thread.join(timeout=3.0)
-                if thread.is_alive():
+                if not exited.wait(timeout=3.0) and thread.is_alive():
                     _SERVER = server
+                    _APP = app
                     _THREAD = thread
                     _SOCKET = sock
                     _ACTUAL_PORT = actual_port
@@ -378,12 +509,16 @@ def start_server(
                         sock.close()
                     except OSError:
                         pass
+                    _APP = None
+                    _LOOP = None
                     _ACTIVE_TOKEN = ""
                 if startup_error:
                     raise RuntimeError(f"NodeMaster server failed to start: {startup_error[0]}") from startup_error[0]
                 raise TimeoutError("NodeMaster server did not become ready within 15 seconds")
 
             _SERVER = server
+            _APP = app
+            _LOOP = getattr(server, "_captured_loop", None)
             _THREAD = thread
             _SOCKET = sock
             _ACTUAL_PORT = actual_port
@@ -398,12 +533,7 @@ def start_server(
                     sock.close()
                 except OSError:
                     pass
-                _SERVER = None
-                _THREAD = None
-                _SOCKET = None
-                _ACTUAL_PORT = None
-                _ACTIVE_TOKEN = ""
-                _STOPPING = False
+                _clear_dead_state_locked()
             raise
 
 

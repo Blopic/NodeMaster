@@ -11,6 +11,7 @@ import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -19,6 +20,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Base64
 import android.util.Log
+import androidx.annotation.Keep
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.chaquo.python.PyObject
@@ -49,13 +51,15 @@ class NodeMasterService : Service() {
         private const val TAG = "NodeMasterService"
         const val ACTION_START = "com.nodemaster.app.action.START"
         const val ACTION_STOP = "com.nodemaster.app.action.STOP"
+        const val ACTION_CANCEL_TASKS = "com.nodemaster.app.action.CANCEL_TASKS"
 
         private const val CHANNEL_ID = "nodemaster_local_server"
         private const val NOTIFICATION_ID = 1001
         private const val PREFERRED_PORT = 18765
         private const val HEALTH_TIMEOUT_MS = 15_000L
         private const val STOP_TIMEOUT_SEC = 8.0
-        private const val WAKE_LOCK_TIMEOUT_MS = 6L * 60L * 60L * 1000L
+        private const val WAKE_LOCK_SLICE_MS = 30L * 60L * 1000L
+        private const val WAKE_LOCK_RENEW_MS = 20L * 60L * 1000L
 
         private val mainHandler = Handler(Looper.getMainLooper())
         private val listeners = CopyOnWriteArraySet<(ServerState) -> Unit>()
@@ -65,7 +69,7 @@ class NodeMasterService : Service() {
         private val lifecycleExecutor = Executors.newSingleThreadExecutor { runnable ->
             Thread(runnable, "nodemaster-lifecycle").apply { isDaemon = true }
         }
-        private val sessionCounter = AtomicLong(0L)
+        private val sessionCounter = AtomicLong(SystemClock.elapsedRealtimeNanos())
         private val activeSessionId = AtomicLong(0L)
 
         @Volatile
@@ -104,10 +108,76 @@ class NodeMasterService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
 
     @Volatile
+    private var activeTaskCount: Int = 0
+
+    @Volatile
+    private var lastTaskDone: Int = 0
+
+    @Volatile
+    private var lastTaskTotal: Int = 0
+
+    @Volatile
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     @Volatile
     private var instanceSessionId: Long = 0L
+
+    private val wakeLockRenewRunnable = object : Runnable {
+        override fun run() {
+            if (activeTaskCount > 0 && instanceSessionId != 0L && instanceSessionId == activeSessionId.get()) {
+                acquireOrRenewWakeLock()
+                mainHandler.postDelayed(this, WAKE_LOCK_RENEW_MS)
+            } else {
+                releaseWakeLock()
+            }
+        }
+    }
+
+    @Keep
+    inner class ServiceCallbackBridge(private val sessionId: Long) {
+        @Keep
+        fun onTaskActivity(activeCount: Int, taskId: Long, kind: String, done: Int, total: Int) {
+            mainHandler.post {
+                if (activeSessionId.get() != sessionId || instanceSessionId != sessionId) return@post
+                val wasActive = activeTaskCount > 0
+                activeTaskCount = activeCount
+                lastTaskDone = done
+                lastTaskTotal = total
+                val state = currentState
+                if (activeCount > 0) {
+                    // Refresh the wake lock only on activation, expiry and its renewal timer.
+                    if (!wasActive || wakeLock?.isHeld != true) {
+                        acquireOrRenewWakeLock()
+                        mainHandler.removeCallbacks(wakeLockRenewRunnable)
+                        mainHandler.postDelayed(wakeLockRenewRunnable, WAKE_LOCK_RENEW_MS)
+                    }
+                } else {
+                    mainHandler.removeCallbacks(wakeLockRenewRunnable)
+                    releaseWakeLock()
+                }
+                if (state is ServerState.Running) refreshRunningNotification(state.port)
+            }
+        }
+
+        @Keep
+        fun onServerExited(reason: String) {
+            mainHandler.post {
+                if (!activeSessionId.compareAndSet(sessionId, 0L)) return@post
+                if (instanceSessionId == sessionId) {
+                    instanceSessionId = 0L
+                }
+                activeTaskCount = 0
+                lastTaskDone = 0
+                lastTaskTotal = 0
+                mainHandler.removeCallbacks(wakeLockRenewRunnable)
+                unregisterDnsCallback()
+                releaseWakeLock()
+                publishState(ServerState.Error("本地服务意外退出：$reason"))
+                ServiceCompat.stopForeground(this@NodeMasterService, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -117,15 +187,49 @@ class NodeMasterService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP || intent?.action == ACTION_CANCEL_TASKS) {
+            if (!NotificationSession.accepts(intent.dataString, instanceSessionId, activeSessionId.get())) {
+                // Android may have created a service solely to deliver an obsolete notification action.
+                if (instanceSessionId == 0L) stopSelf(startId)
+                return START_NOT_STICKY
+            }
+        }
         when (intent?.action) {
             ACTION_STOP -> {
                 shutdownAndStop(getString(R.string.toast_service_stopped), startId)
                 return START_NOT_STICKY
             }
+            ACTION_CANCEL_TASKS -> {
+                cancelActiveTasksAsync()
+                return START_NOT_STICKY
+            }
             else -> {
-                promoteToForeground(getString(R.string.notif_starting))
                 startPythonServerSerialized()
                 return START_NOT_STICKY
+            }
+        }
+    }
+
+    private fun cancelActiveTasksAsync() {
+        val currentSession = activeSessionId.get()
+        if (currentSession == 0L) return
+        runCatching { updateNotification(getString(R.string.notif_cancelling_tasks), hasActiveTasks = false) }
+        lifecycleExecutor.execute {
+            if (activeSessionId.get() != currentSession || !Python.isStarted()) return@execute
+            val cancelled = runCatching {
+                Python.getInstance()
+                    .getModule("nodemaster.android_entry")
+                    .callAttr("cancel_active_tasks", 5.0)
+                    .toInt()
+            }.onFailure {
+                Log.w(TAG, "Failed to cancel active Python tasks", it)
+            }.getOrDefault(0)
+            if (cancelled == 0) {
+                mainHandler.post {
+                    if (activeSessionId.get() != currentSession || instanceSessionId != currentSession) return@post
+                    val state = currentState
+                    if (state is ServerState.Running) refreshRunningNotification(state.port)
+                }
             }
         }
     }
@@ -145,6 +249,8 @@ class NodeMasterService : Service() {
     }
 
     override fun onDestroy() {
+        activeTaskCount = 0
+        mainHandler.removeCallbacks(wakeLockRenewRunnable)
         unregisterDnsCallback()
         releaseWakeLock()
         val ownedSession = instanceSessionId
@@ -172,7 +278,12 @@ class NodeMasterService : Service() {
         }
     }
 
-    private fun buildNotification(contentText: String): Notification {
+    private fun buildNotification(
+        contentText: String,
+        hasActiveTasks: Boolean = false,
+        done: Int = 0,
+        total: Int = 0,
+    ): Notification {
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -185,6 +296,7 @@ class NodeMasterService : Service() {
 
         val stopIntent = Intent(this, NodeMasterService::class.java).apply {
             action = ACTION_STOP
+            data = Uri.parse(NotificationSession.target(instanceSessionId))
         }
         val stopPending = PendingIntent.getService(
             this,
@@ -193,15 +305,38 @@ class NodeMasterService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_launcher_monochrome)
             .setContentTitle(getString(R.string.notif_title))
             .setContentText(contentText)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(openPending)
-            .addAction(0, getString(R.string.notif_action_stop), stopPending)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+
+        if (hasActiveTasks) {
+            val cancelIntent = Intent(this, NodeMasterService::class.java).apply {
+                action = ACTION_CANCEL_TASKS
+                data = Uri.parse(NotificationSession.target(instanceSessionId))
+            }
+            val cancelPending = PendingIntent.getService(
+                this,
+                2,
+                cancelIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            if (total > 0) {
+                builder.setProgress(total, done.coerceIn(0, total), false)
+            } else {
+                builder.setProgress(0, 0, true)
+            }
+            builder.addAction(0, getString(R.string.notif_action_cancel_tasks), cancelPending)
+        } else {
+            builder.setProgress(0, 0, false)
+        }
+
+        return builder
+            .addAction(0, getString(R.string.notif_action_stop), stopPending)
             .build()
     }
 
@@ -215,20 +350,35 @@ class NodeMasterService : Service() {
         ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, serviceType)
     }
 
-    private fun updateNotification(contentText: String) {
+    private fun updateNotification(
+        contentText: String,
+        hasActiveTasks: Boolean = false,
+        done: Int = 0,
+        total: Int = 0,
+    ) {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-        nm?.notify(NOTIFICATION_ID, buildNotification(contentText))
+        nm?.notify(NOTIFICATION_ID, buildNotification(contentText, hasActiveTasks, done, total))
     }
 
-    private fun acquireWakeLock() {
-        if (wakeLock?.isHeld == true) return
+    private fun refreshRunningNotification(port: Int) {
+        val running = activeTaskCount > 0
+        val message = when {
+            !running -> getString(R.string.notif_running, port)
+            lastTaskTotal > 0 -> getString(R.string.notif_task_running, lastTaskDone, lastTaskTotal)
+            else -> getString(R.string.notif_task_starting)
+        }
+        runCatching { updateNotification(message, running, lastTaskDone, lastTaskTotal) }
+            .onFailure { Log.w(TAG, "Failed to refresh service notification", it) }
+    }
+
+    private fun acquireOrRenewWakeLock() {
         val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
-        val wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "NodeMaster::ServerWakeLock").apply {
+        val wl = wakeLock ?: pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "NodeMaster::ServerWakeLock").apply {
             setReferenceCounted(false)
+            wakeLock = this
         }
         runCatching {
-            wl.acquire(WAKE_LOCK_TIMEOUT_MS)
-            wakeLock = wl
+            wl.acquire(WAKE_LOCK_SLICE_MS)
         }.onFailure {
             Log.w(TAG, "Failed to acquire PARTIAL_WAKE_LOCK", it)
         }
@@ -311,27 +461,55 @@ class NodeMasterService : Service() {
             return
         }
         if (existing is ServerState.Running && existing.sessionId == activeSessionId.get() && instanceSessionId == existing.sessionId) {
-            updateNotification(getString(R.string.notif_running, existing.port))
-            publishState(existing)
+            lifecycleExecutor.execute {
+                val alive = runCatching {
+                    Python.isStarted() && Python.getInstance()
+                        .getModule("nodemaster.android_entry")
+                        .callAttr("is_running")
+                        .toBoolean()
+                }.getOrDefault(false)
+                mainHandler.post {
+                    if (activeSessionId.get() != existing.sessionId) return@post
+                    if (alive) {
+                        refreshRunningNotification(existing.port)
+                        publishState(existing)
+                    } else {
+                        Log.w(TAG, "Detected stale Running state while Python server is dead; restarting")
+                        instanceSessionId = 0L
+                        activeSessionId.compareAndSet(existing.sessionId, 0L)
+                        publishState(ServerState.Error("检测到后台服务已退出，正在自动重启…"))
+                        startPythonServerSerialized()
+                    }
+                }
+            }
             return
         }
 
+        // A dead server can leave the old session's DNS callback and wake lock attached.
+        unregisterDnsCallback()
+        mainHandler.removeCallbacks(wakeLockRenewRunnable)
+        releaseWakeLock()
+        lastTaskDone = 0
+        lastTaskTotal = 0
         val sessionId = sessionCounter.incrementAndGet()
         instanceSessionId = sessionId
         activeSessionId.set(sessionId)
+        activeTaskCount = 0
+        promoteToForeground(getString(R.string.notif_starting))
         publishState(ServerState.Starting)
-        acquireWakeLock()
 
         lifecycleExecutor.execute {
             if (activeSessionId.get() != sessionId) {
                 return@execute
             }
+            var entryMod: PyObject? = null
             try {
                 if (!Python.isStarted()) {
                     Python.start(AndroidPlatform(applicationContext))
                 }
                 val py = Python.getInstance()
                 val entry = py.getModule("nodemaster.android_entry")
+                entryMod = entry
 
                 // Ensure any leftover server from a previous Service instance is fully stopped first.
                 val stoppedPrev = entry.callAttr("stop_server", STOP_TIMEOUT_SEC).toBoolean()
@@ -341,6 +519,8 @@ class NodeMasterService : Service() {
                 if (activeSessionId.get() != sessionId) {
                     return@execute
                 }
+
+                entry.callAttr("set_callbacks", ServiceCallbackBridge(sessionId))
 
                 val dataDir = dataDirectory(applicationContext).absolutePath
                 val token = generateAuthToken()
@@ -359,9 +539,14 @@ class NodeMasterService : Service() {
                 ).toInt()
 
                 if (!pollHealthReady(actualPort, sessionId)) {
-                    runCatching { entry.callAttr("stop_server", STOP_TIMEOUT_SEC) }
+                    val stoppedAfterTimeout = runCatching {
+                        entry.callAttr("stop_server", STOP_TIMEOUT_SEC).toBoolean()
+                    }.getOrDefault(false)
                     if (activeSessionId.get() != sessionId) {
                         return@execute
+                    }
+                    if (!stoppedAfterTimeout) {
+                        throw IllegalStateException("本机服务探活超时，且后台线程仍在退出")
                     }
                     throw IllegalStateException("本机服务启动超时，/api/health 探活未通过")
                 }
@@ -376,14 +561,34 @@ class NodeMasterService : Service() {
                 mainHandler.post {
                     if (activeSessionId.get() != sessionId) return@post
                     registerDnsCallback(sessionId)
-                    runCatching { updateNotification(getString(R.string.notif_running, actualPort)) }
-                        .onFailure { Log.w(TAG, "Failed to update foreground notification", it) }
+                    refreshRunningNotification(actualPort)
                     publishState(ServerState.Running(actualPort, token, logPath, sessionId))
                 }
             } catch (t: Throwable) {
                 Log.e(TAG, "Failed to start NodeMaster backend", t)
+                val entry = entryMod
+                if (entry != null) {
+                    val stillStopping = runCatching { entry.callAttr("is_stopping").toBoolean() }.getOrDefault(false)
+                    if (stillStopping) {
+                        mainHandler.post {
+                            if (activeSessionId.get() == sessionId) {
+                                publishState(ServerState.Stopping("启动失败，正在等待后台线程安全退出…"))
+                            }
+                        }
+                        for (attempt in 1..3) {
+                            val drained = runCatching { entry.callAttr("stop_server", 2.0).toBoolean() }.getOrDefault(false)
+                            if (drained) break
+                        }
+                    }
+                    runCatching { entry.callAttr("set_callbacks", null) }
+                }
                 mainHandler.post {
                     if (!activeSessionId.compareAndSet(sessionId, 0L)) return@post
+                    if (instanceSessionId == sessionId) instanceSessionId = 0L
+                    activeTaskCount = 0
+                    lastTaskDone = 0
+                    lastTaskTotal = 0
+                    mainHandler.removeCallbacks(wakeLockRenewRunnable)
                     releaseWakeLock()
                     publishState(ServerState.Error(t.message ?: t.javaClass.simpleName))
                     ServiceCompat.stopForeground(this@NodeMasterService, ServiceCompat.STOP_FOREGROUND_REMOVE)
@@ -438,10 +643,9 @@ class NodeMasterService : Service() {
             }
             val stoppedCleanly = runCatching {
                 if (Python.isStarted()) {
-                    Python.getInstance()
-                        .getModule("nodemaster.android_entry")
-                        .callAttr("stop_server", STOP_TIMEOUT_SEC)
-                        .toBoolean()
+                    val entry = Python.getInstance().getModule("nodemaster.android_entry")
+                    runCatching { entry.callAttr("set_callbacks", null) }
+                    entry.callAttr("stop_server", STOP_TIMEOUT_SEC).toBoolean()
                 } else {
                     true
                 }
@@ -461,8 +665,10 @@ class NodeMasterService : Service() {
     }
 
     private fun shutdownAndStop(reason: String, startId: Int? = null) {
-        val targetSession = if (instanceSessionId != 0L) instanceSessionId else activeSessionId.get()
+        val targetSession = instanceSessionId
         instanceSessionId = 0L
+        activeTaskCount = 0
+        mainHandler.removeCallbacks(wakeLockRenewRunnable)
         unregisterDnsCallback()
         releaseWakeLock()
         scheduleSessionStop(targetSession, reason)

@@ -1,12 +1,14 @@
 import asyncio
+from array import array
 import ipaddress
 import json
 import logging
 import os
+import sqlite3
 import secrets
 import threading
-from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from contextlib import asynccontextmanager, nullcontext
+from datetime import UTC, datetime, timedelta
 from math import isfinite
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -32,12 +34,13 @@ from ._compat_pydantic import (
 )
 
 from . import __version__
-from .config import Settings
+from .config import Settings, resolve_data_dir
 from .jobs import TaskManager
+from .ranking import RankingCache, RankingEntry, score_node
 from .network_info import IP_TYPES
-from .nodes import MAX_INPUT, PROTOCOLS, TURN_TYPES, NodeInputError, TEXT_ENDPOINT, endpoint, parse_one, parse_payload, render_export
+from .nodes import MAX_INPUT, PROTOCOLS, TURN_TYPES, NodeInputError, TEXT_ENDPOINT, canonical_json, endpoint, parse_one, parse_payload, render_export
 from .probes import check_relay_target, detect
-from .quality import KEY_PROVIDERS, QualityService, quality_profile
+from .quality import KEY_PROVIDERS, QualityService
 from .offline_geo import OfflineGeoDatabase, database_status, update_databases
 from .sources import FakeIPResolution, limited_get, normalize_url, pasted_source_url, public_address, public_get, public_host, refresh_source, resolve_public
 from .turn_tcp import resolve_tcp_target
@@ -92,7 +95,18 @@ class ImportBody(Body):
     kind: Literal["nodes", "cdn"] = "nodes"
     name: str | None = Field(default=None, max_length=100)
     tags: list[str] = collection_field(default_factory=list, max_length=30)
-    max_candidates: int = Field(default=32, ge=1, le=256)
+    max_candidates: int | None = Field(default=None, ge=1, le=256)
+    restore_deleted: bool = True
+
+
+class ResolveEndpointItem(Body):
+    content: str = Field(min_length=1, max_length=2048)
+    kind: Literal["nodes", "cdn"] = "nodes"
+
+
+class ResolveEndpointsBody(Body):
+    items: list[ResolveEndpointItem] = collection_field(min_length=1, max_length=2000)
+    restore_deleted: bool = True
 
 
 class NodeBody(Body):
@@ -106,12 +120,38 @@ class NodeBody(Body):
     tags: list[str] = collection_field(default_factory=list, max_length=30)
 
 
+class NodeUpdateBody(Body):
+    name: str | None = Field(default=None, max_length=160)
+    host: str | None = Field(default=None, max_length=255)
+    port: int | None = Field(default=None, ge=1, le=65535)
+    transport: str | None = Field(default=None, max_length=20)
+    config: dict[str, Any] | None = collection_field(default=None, max_length=50)
+    notes: str | None = Field(default=None, max_length=2000)
+    tags: list[str] | None = collection_field(default=None, max_length=30)
+    auth_username: str | None = Field(default=None, max_length=256)
+    auth_password: str | None = Field(default=None, max_length=256)
+    clear_auth: bool = False
+
+
+class TurnEchoCheckBody(Body):
+    relay_mode: Literal["echo", "stun", "tcp"] | None = None
+    relay_host: str | None = Field(default=None, max_length=255)
+    relay_port: int | None = Field(default=None, ge=1, le=65535)
+    relay_echo_timeout: float | None = Field(default=None, ge=0.05, le=15)
+    relay_tcp_host: str | None = Field(default=None, max_length=255)
+    relay_tcp_port: int | None = Field(default=None, ge=1, le=65535)
+    relay_tcp_probe: Literal["auto", "http", "tls", "http_ip"] | None = None
+    relay_tcp_path: str | None = Field(default=None, max_length=1500)
+    connect_timeout: float | None = Field(default=None, ge=0.05, le=20)
+    request_timeout: float | None = Field(default=None, ge=0.05, le=30)
+
+
 class SourceBody(Body):
     name: str = Field(min_length=1, max_length=100)
     kind: Literal["nodes", "cdn", "official"]
     format: Literal["auto", "txt", "csv", "json", "yaml", "cidr"]
     content: str = Field(max_length=2048)
-    max_candidates: int = Field(default=32, ge=1, le=256)
+    max_candidates: int | None = Field(default=None, ge=1, le=256)
     enabled: bool = True
 
 
@@ -132,7 +172,9 @@ class NodeActions(Body):
     ids: list[DbId] = collection_field(min_length=1, max_length=1000)
     action: Literal["enable", "disable", "metadata", "delete"]
     tags: list[str] = collection_field(default_factory=list, max_length=30)
+    tag_mode: Literal["add", "remove", "replace"] = "add"
     notes: str | None = Field(default=None, max_length=2000)
+    clear_notes: bool = False
     confirm: bool = False
 
 
@@ -292,6 +334,8 @@ def check_filters(query: dict[str, Any]) -> dict[str, Any]:
             value = values.get(key)
             if value is None:
                 continue
+            if key == "relay_mode" and not isinstance(value, str):
+                raise ValueError
             options = value if isinstance(value, list) else [value]
             if len(options) > 250 or any(not isinstance(item, str) or not item.strip() or len(item) > 100 for item in options):
                 raise ValueError
@@ -320,7 +364,7 @@ def check_filters(query: dict[str, Any]) -> dict[str, Any]:
             values[key] = ids
     except (TypeError, ValueError, OverflowError, RecursionError) as exc:
         raise error(422, "筛选参数格式无效") from exc
-    if values.get("sort") not in {None, "name", "latency", "speed", "score", "success", "jitter", "quality", "recent", "region"}:
+    if values.get("sort") not in {None, "name", "latency", "speed", "score", "success", "jitter", "quality", "tested", "recent", "region"}:
         raise error(422, "排序字段无效")
     if values.get("family") not in {None, 4, 6} or values.get("group") not in {None, "turn"}:
         raise error(422, "地址版本或协议组无效")
@@ -353,7 +397,7 @@ def limit_ranked_regions(rows: list[dict[str, Any]], limit: int) -> list[dict[st
     kept = []
     for row in rows:
         location = row.get("location") or {}
-        country = (location.get("country") or "").strip().upper()
+        country = row.get("_country") or (location.get("country") or "").strip().upper()
         if country in {"UNKNOWN", "未知", "地区未知"}:
             country = ""
         count = counts.get(country, 0)
@@ -363,11 +407,15 @@ def limit_ranked_regions(rows: list[dict[str, Any]], limit: int) -> list[dict[st
     return kept
 
 
-def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list[str] | None = None, probe=None) -> FastAPI:
-    directory = Path(data_dir or os.environ.get("NODEMASTER_DATA_DIR", Path(__file__).parent.parent / "runtime")).resolve()
+def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list[str] | None = None,
+               probe=None, on_task_activity=None) -> FastAPI:
+    directory = resolve_data_dir(data_dir)
     directory.mkdir(parents=True, exist_ok=True)
     store = Store(directory)
     store.initialize()
+    # Reserve space for displayed pages even when one packed order fills its row budget.
+    ranked_cache = RankingCache(max_rows=100_000, max_bytes=1 * 1024 * 1024, max_entries=16)
+    page_cache = RankingCache(max_rows=1_000, max_bytes=1 * 1024 * 1024, max_entries=48)
     port = int(os.environ.get("NODEMASTER_PORT", "8765"))
     auth_token = os.environ.get("NODEMASTER_AUTH_TOKEN", "").strip()
     auth_cookie_name = "nm_auth"
@@ -380,6 +428,7 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
     }
     hostnames = sorted(set(allowed_hosts or ["127.0.0.1", "localhost", "[::1]", f"127.0.0.1:{port}", "testserver"]))
     scheduler = AsyncIOScheduler(timezone=PLAN_ZONE)
+    schedule_lock = asyncio.Lock()
 
     class _ClientGen:
         def __init__(self, proxy_url: str, quality_http: httpx.AsyncClient, source_http: httpx.AsyncClient):
@@ -504,9 +553,7 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
         cfg = await async_settings()
         await sync_http_clients(cfg.quality_proxy_url)
         service.settings = cfg
-        keys = await asyncio.gather(*(db(store.get_setting, key + "_key", "", secret=True)
-                                      for key in KEY_PROVIDERS))
-        service.keys = dict(zip(KEY_PROVIDERS, keys, strict=True))
+        service.keys = await db(store.get_provider_keys, KEY_PROVIDERS)
         return await service.check(ip, **kwargs)
 
     @asynccontextmanager
@@ -525,7 +572,8 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
             async with lease_source_client() as client:
                 return await refresh_source(store, source_id, cfg, client, use_proxy_host=True, **kwargs)
         app.state.manager = TaskManager(store, probe=detect if probe is None else probe,
-                                        quality=quality, source_refresh=refresh, resolve_quality=resolve_quality)
+                                        quality=quality, source_refresh=refresh, resolve_quality=resolve_quality,
+                                        on_activity=on_task_activity)
         await app.state.manager.start()
         async def clean_maintenance():
             try:
@@ -537,7 +585,7 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
         scheduler.start(paused=True)
         try:
             for row in await db(store.schedules):
-                attach_schedule(row)
+                attach_schedule(row, allow_overdue_catchup=True)
             scheduler.resume()
             yield
         finally:
@@ -622,10 +670,10 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
         return response
 
     def settings() -> Settings:
-        return Settings.model_validate(store.get_setting("app", {}))
+        return store.get_settings_model()
 
     async def async_settings() -> Settings:
-        return Settings.model_validate(await db(store.get_setting, "app", {}))
+        return await db(store.get_settings_model)
 
     def filter_presets() -> dict[str, Any]:
         try:
@@ -672,16 +720,36 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
             except ValueError as exc:
                 raise NodeInputError(str(exc)) from exc
 
-    def attach_schedule(row: dict[str, Any]) -> None:
+    def attach_schedule(row: dict[str, Any], *, allow_overdue_catchup: bool = False) -> None:
         async def submit():
-            await app.state.manager.enqueue(row["kind"], row["options"])
+            async with schedule_lock:
+                current = scheduler.get_job(f"schedule-{row['id']}")
+                if current is None or current.func is not submit or not row["enabled"]:
+                    return  # The trigger was replaced or removed while this callback was queued.
+                task_id = await app.state.manager.enqueue(row["kind"], row["options"])
+                await db(store.record_schedule_run, row["id"], task_id)
 
         trigger = CronTrigger.from_crontab(row["cron"], timezone=PLAN_ZONE) if row.get("cron") else "interval"
-        interval = {"minutes": row["minutes"]} if trigger == "interval" else {}
-        scheduler.add_job(submit, trigger, **interval,
-            id=f"schedule-{row['id']}", replace_existing=True, coalesce=True, max_instances=1, misfire_grace_time=90)
+        job_kwargs: dict[str, Any] = {}
+        if trigger == "interval":
+            job_kwargs["minutes"] = row["minutes"]
+            if row["enabled"] and row.get("last_run_at"):
+                try:
+                    last_dt = datetime.fromisoformat(row["last_run_at"])
+                    if last_dt.tzinfo is None:
+                        last_dt = last_dt.replace(tzinfo=UTC)
+                    due = last_dt.astimezone(PLAN_ZONE) + timedelta(minutes=row["minutes"])
+                    now_local = datetime.now(PLAN_ZONE)
+                    if due > now_local:
+                        job_kwargs["next_run_time"] = due
+                    elif allow_overdue_catchup:
+                        job_kwargs["next_run_time"] = now_local + timedelta(seconds=5)
+                except (ValueError, TypeError):
+                    pass
         if not row["enabled"]:
-            scheduler.pause_job(f"schedule-{row['id']}")
+            job_kwargs["next_run_time"] = None
+        scheduler.add_job(submit, trigger, **job_kwargs,
+            id=f"schedule-{row['id']}", replace_existing=True, coalesce=True, max_instances=1, misfire_grace_time=90)
 
     async def make_schedule(body: ScheduleBody, ident: int | None) -> int:
         if body.cron:
@@ -695,16 +763,17 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
             task = TaskBody.model_validate({**body.options, "kind": body.kind})
         except ValidationError as exc:
             raise error(422, "计划参数无效") from exc
-        saved = await db(store.save_schedule, {**body.model_dump(exclude={"options"}),
-                                               "options": await task_options(task)}, ident)
-        if saved is None:
-            raise error(404, "计划不存在")
-        schedules = await db(store.schedules)
-        row = next((r for r in schedules if r["id"] == saved), None)
-        if row is None:
-            raise error(404, "计划不存在")
-        attach_schedule(row)
-        return saved
+        async with schedule_lock:
+            saved = await db(store.save_schedule, {**body.model_dump(exclude={"options"}),
+                                                   "options": await task_options(task)}, ident)
+            if saved is None:
+                raise error(404, "计划不存在")
+            schedules = await db(store.schedules)
+            row = next((r for r in schedules if r["id"] == saved), None)
+            if row is None:
+                raise error(404, "计划不存在")
+            attach_schedule(row)
+            return saved
 
     @app.get("/api/health")
     async def health():
@@ -733,7 +802,7 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
         relay_mode: Literal["udp", "echo", "stun", "tcp"] | None = None,
         region_latency_limits: str | None = Query(default=None, max_length=2048),
         per_region_limit: str | None = Query(default=None, max_length=32),
-        sort: str = "recent", ascending: bool = False,
+        sort: str | None = None, ascending: bool | None = None,
         limit: int = Query(default=50, ge=1, le=250), offset: int = Query(default=0, ge=0, le=1_000_000)):
         filters = check_filters(locals())
         filters.pop("limit", None); filters.pop("offset", None)
@@ -811,9 +880,10 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
             raise error(422, str(exc)) from exc
 
     def prepare_import(body: ImportBody, app_settings: Settings):
+        cap = body.max_candidates if body.max_candidates is not None else app_settings.max_candidates
         if body.format == "cidr":
             from .sources import sample_cidrs
-            addresses = sample_cidrs(body.content, app_settings.max_candidates)
+            addresses = sample_cidrs(body.content, cap)
             nodes = [parse_one(ip, "cdn", app_settings.cdn_port) for ip in addresses]
             rows = []
         else:
@@ -827,19 +897,34 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
         content = json.dumps([node.original for node in nodes], ensure_ascii=False) if clean_name and nodes else None
         if content is not None and len(content.encode("utf-8")) > MAX_NAMED_SOURCE_BYTES:
             raise NodeInputError("保存为命名来源的内容上限为 1 MiB，请取消来源名称或拆分导入")
-        return nodes, rows[:30], content, clean_name
+        return nodes, rows[:30], content, clean_name, cap
+
+    @app.post("/api/nodes/resolve-endpoints")
+    async def resolve_endpoints(request: Request):
+        body = await get_model(request, ResolveEndpointsBody)
+        app_settings = await async_settings()
+
+        def _parse_batch():
+            return [parse_one(item.content, item.kind, app_settings.cdn_port) for item in body.items]
+
+        try:
+            parsed = await asyncio.to_thread(_parse_batch) if len(body.items) >= 64 else _parse_batch()
+        except NodeInputError as exc:
+            raise error(422, str(exc)) from exc
+        ids = await db(store.resolve_endpoints, parsed, restore_deleted=body.restore_deleted)
+        return {"ids": ids}
 
     @app.post("/api/import")
     async def import_nodes(request: Request):
         body = await get_model(request, ImportBody)
         try:
-            nodes, rows, content, clean_name = await asyncio.to_thread(prepare_import, body, await async_settings())
+            nodes, rows, content, clean_name, cap = await asyncio.to_thread(prepare_import, body, await async_settings())
             source_spec = (
-                (clean_name, "cdn" if body.format == "cidr" else body.kind, "json", content, body.max_candidates)
+                (clean_name, "cdn" if body.format == "cidr" else body.kind, "json", content, cap)
                 if content is not None
                 else None
             )
-            result = await db(store.import_nodes, nodes, None, restore_deleted=True, source_spec=source_spec)
+            result = await db(store.import_nodes, nodes, None, restore_deleted=body.restore_deleted, source_spec=source_spec)
             return {**result, "errors": rows, "truncated": 0}
         except NodeInputError as exc:
             raise error(422, str(exc)) from exc
@@ -851,7 +936,7 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
             parsed = parse_one(body.model_dump())
         except NodeInputError as exc:
             raise error(422, str(exc)) from exc
-        report = await db(store.import_nodes, [parsed])
+        report = await db(store.import_nodes, [parsed], restore_deleted=True)
         rows = await db(store.list_nodes, {"ids": report["ids"]}, 1)
         if not rows["items"]:
             raise error(404, "节点不存在")
@@ -860,16 +945,31 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
     @app.get("/api/nodes/{ident}")
     async def node_detail(ident: PathId, start: str | None = None, end: str | None = None,
                           history_limit: int = Query(default=100, ge=1, le=500)):
+        item = await db(store.node_detail, ident, start, end, history_limit)
+        if item is None:
+            raise error(404, "节点不存在")
+        return item
+
+    @app.patch("/api/nodes/{ident}")
+    async def update_node(ident: PathId, request: Request):
+        body = await get_model(request, NodeUpdateBody)
+        fields = body.model_dump(exclude_unset=True)
+        if not fields:
+            raise error(422, "请至少提供一项需要修改的节点字段")
+        try:
+            updated = await db(store.update_node, ident, fields)
+        except NodeInputError as exc:
+            raise error(422, str(exc)) from exc
+        except LookupError as exc:
+            raise error(409, str(exc)) from exc
+        except ValueError as exc:
+            raise error(422, str(exc)) from exc
+        if not updated:
+            raise error(404, "节点不存在")
         rows = (await db(store.list_nodes, {"ids": [ident]}, 1))["items"]
         if not rows:
             raise error(404, "节点不存在")
-        item = rows[0]
-        item["history"] = await db(store.history, ident, start, end, history_limit)
-        item["quality_ip"] = await db(store.node_address, ident, item["host"])
-        item["quality_history"] = await db(store.quality, item["quality_ip"]) if item["quality_ip"] else []
-        profile_rows = await db(store.quality_profile_rows, item["quality_ip"]) if item["quality_history"] else []
-        item["quality"] = quality_profile(profile_rows) if item["quality_history"] else None
-        return item
+        return rows[0]
 
     @app.post("/api/nodes/{ident}/configuration")
     async def node_configuration(ident: PathId):
@@ -885,11 +985,19 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
             raise error(422, "所选节点中存在重复项")
         if body.action == "delete" and not body.confirm:
             raise error(400, "删除节点需要明确确认")
-        return {"changed": await db(store.node_action, body.ids, body.action, body.tags, body.notes)}
+        return {"changed": await db(
+            store.node_action, body.ids, body.action, body.tags, body.notes,
+            tag_mode=body.tag_mode, clear_notes=body.clear_notes,
+        )}
 
     @app.get("/api/schedules")
     async def list_schedules():
-        return await db(store.schedules)
+        rows = await db(store.schedules)
+        for row in rows:
+            job = scheduler.get_job(f"schedule-{row['id']}")
+            nrt = getattr(job, "next_run_time", None) if job is not None else None
+            row["next_run_at"] = nrt.astimezone(UTC).isoformat(timespec="seconds") if nrt is not None else None
+        return rows
 
     @app.post("/api/schedules")
     async def create_schedule(request: Request):
@@ -902,19 +1010,26 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
 
     @app.delete("/api/schedules/{ident}")
     async def delete_schedule(ident: PathId):
-        job = f"schedule-{ident}"
-        if scheduler.get_job(job):
-            scheduler.remove_job(job)
-        if not await db(store.delete_schedule, ident):
-            raise error(404, "计划不存在")
-        return {"deleted": True}
+        async with schedule_lock:
+            if not await db(store.delete_schedule, ident):
+                raise error(404, "计划不存在")
+            job = f"schedule-{ident}"
+            if scheduler.get_job(job):
+                scheduler.remove_job(job)
+            return {"deleted": True}
 
     @app.post("/api/schedules/{ident}/run")
     async def run_schedule(ident: PathId):
-        row = next((item for item in await db(store.schedules) if item["id"] == ident), None)
-        if not row:
-            raise error(404, "计划不存在")
-        return {"task_id": await app.state.manager.enqueue(row["kind"], row["options"])}
+        async with schedule_lock:
+            row = next((item for item in await db(store.schedules) if item["id"] == ident), None)
+            if not row:
+                raise error(404, "计划不存在")
+            task_id = await app.state.manager.enqueue(row["kind"], row["options"])
+            run_iso = datetime.now(UTC).isoformat(timespec="milliseconds")
+            await db(store.record_schedule_run, ident, task_id, run_iso)
+            if row["enabled"] and not row.get("cron"):
+                attach_schedule({**row, "last_run_at": run_iso, "last_task_id": task_id}, allow_overdue_catchup=False)
+            return {"task_id": task_id}
 
     async def lookup_quality(address: str, *, force: bool, turn_type: bool = False, manual: bool = False):
         try:
@@ -935,12 +1050,15 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
         if not address or (address != node.host and not public_address(address)):
             try:
                 address = await resolve_quality(node.host)
-                await db(store.save_quality_address, ident, address)
+                if not await db(store.save_resolved_addresses, {ident: (node.host, address)}):
+                    raise error(409, "节点地址已更改或节点已被移出，请刷新后重试")
             except (OSError, TimeoutError, NodeInputError) as exc:
                 raise error(422, "节点域名未解析到可查询的公网 IP") from exc
         result = await lookup_quality(address, force=force, turn_type=node.protocol in TURN_TYPES, manual=True)
         rows = (await db(store.list_nodes, {"ids": [ident]}, 1))["items"]
-        return {"address": address, **result, **({"ip_type": rows[0]["ip_type"]} if rows else {})}
+        if not rows or rows[0]["host"] != node.host or (address != node.host and rows[0]["quality_ip"] != address):
+            raise error(409, "节点地址已更改或节点已被移出，请刷新后重试")
+        return {"address": address, **result, "ip_type": rows[0]["ip_type"]}
 
     @app.get("/api/ip-quality/usage")
     async def ip_quality_usage():
@@ -977,6 +1095,7 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
         geo_dir = directory / "geo"
         service = getattr(app.state, "quality_service", None)
         cfg = await async_settings()
+        await db(store.close_offline_geo)
         try:
             kwargs = {"proxy_url": cfg.quality_proxy_url} if cfg.quality_proxy_url else {}
             result = await asyncio.to_thread(update_databases, geo_dir,
@@ -985,6 +1104,7 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
             raise error(502, "离线库下载失败，请检查网络或代理设置") from exc
         if not result.get("updated"):
             raise error(502, "离线库更新失败，现有有效库已保留")
+        await db(store.close_offline_geo)
         info = await asyncio.to_thread(offline_geo_info)
         info["update"] = {"updated": result.get("updated", {}),
                               "errors": result.get("errors", {})}
@@ -1053,7 +1173,8 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
                    "relay_mode": relay_mode}
         return ranked_nodes(group, mode, filters, limit, offset)
 
-    def ranked_nodes(group: SuggestionGroup, mode: SuggestionMode, filters: dict[str, Any], limit: int | None, offset: int = 0):
+    def ranked_nodes(group: SuggestionGroup, mode: SuggestionMode, filters: dict[str, Any], limit: int | None,
+                     offset: int = 0, *, connection: sqlite3.Connection | None = None):
         protocols, levels = {
             "cdn": (["cdn"], ("http",)), "turn": (["turn", "turns"], ("full",)),
             "turn_server": (sorted(TURN_TYPES), ("standard", "quick")),
@@ -1061,55 +1182,94 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
         }[group]
         if mode == "combined" and group == "all":
             raise error(422, "综合推荐请分别选择 CDN、TURN 中继或 TURN 服务")
-        config = settings()
-        page_size = limit or config.top_n
         filters = check_suggestion_filters(filters)
         per_region = filters.pop("per_region_limit", 0)
         filters.update(protocols=protocols, enabled=True, status="passed")
         if mode == "quality" and filters.get("min_quality_score") is None:
             filters["min_quality_score"] = 0
-        if mode in {"overall", "latency", "quality"}:
+        scored = mode in {"combined", "stability"}
+        if not scored:
             filters.update(sort={"overall": "score", "latency": "latency", "quality": "quality"}[mode], ascending=mode == "latency")
-            if not per_region:
-                return store.list_nodes(filters, page_size, offset, result_levels=levels) | {"page_size": page_size}
-            listing = store.list_nodes(filters, -1, result_levels=levels)
-            rows = limit_ranked_regions(listing["items"], per_region)
-            response = {"total": len(rows), "items": rows[offset:offset + page_size], "page_size": page_size}
-            if "filter_diagnostics" in listing:
-                response["filter_diagnostics"] = listing["filter_diagnostics"]
+        ver = store.write_version
+        key = (ver, group, mode, canonical_json(filters), per_region)
+
+        def assemble(conn: sqlite3.Connection) -> dict[str, Any]:
+            config = store.get_settings_model(conn)  # Pin one snapshot for ordering and visible details.
+            page_size = limit or config.top_n
+            if not scored and not per_region:
+                return store.list_nodes(filters, page_size, offset, result_levels=levels, connection=conn) | {
+                    "page_size": page_size}
+            weights = config.recommendation_weights.model_dump()
+            selected = {"stability": 100} if mode == "stability" else weights
+
+            def build_order() -> RankingEntry:
+                listing = store.list_nodes(filters, -1, result_levels=levels, connection=conn,
+                                           ranking_only="region" if per_region else "score")
+                rows = listing["items"]
+                if scored:
+                    ranked = []
+                    for row in rows:
+                        score, weight, _ = score_node(row, config, selected)
+                        if weight:
+                            ranked.append((-score, -weight, row["id"], row))
+                    ranked.sort()
+                    rows = [item[3] for item in ranked]
+                ids = array("q", (row["id"] for row in limit_ranked_regions(rows, per_region)))
+                diagnostics = listing.get("filter_diagnostics")
+                return RankingEntry(len(ids), ids.tobytes(), canonical_json(diagnostics).encode() if diagnostics else b"")
+
+            entry = (ranked_cache.get_or_build(key, build_order, lambda: store.write_version)
+                     if connection is None and ver == store.write_version else build_order())
+            page_ids = memoryview(entry.data).cast("q")[offset:offset + page_size].tolist()
+            items = store.ranked_page(conn, page_ids, levels)
+            response = {"total": entry.count, "items": items, "page_size": page_size}
+            if scored:
+                response["weights"] = weights
+                for item in items:
+                    score, _, parts = score_node(item, config, selected)
+                    item["combined_score"] = round(score, 2)
+                    item["recommendation_parts"] = {name: round(value, 2) for name, value in parts.items()}
+            if entry.diagnostics:
+                response["filter_diagnostics"] = json.loads(entry.diagnostics)
             return response
 
-        weights = config.recommendation_weights.model_dump()
-        listing = store.list_nodes(filters, -1, result_levels=levels)
-        rows = listing["items"]
-        scored = []
-        for row in rows:
-            parts = {}
-            if (success := row["success_rate"]) is not None:
-                jitter = row["jitter"]
-                parts["stability"] = success if jitter is None else success * config.jitter_target / (config.jitter_target + jitter)
-            if (latency := row["latency"]) is not None:
-                parts["latency"] = 100 * config.latency_target / (config.latency_target + latency)
-            if (speed := row["speed"]) is not None and row["protocol"] == "cdn":
-                parts["speed"] = 100 * min(1, speed / config.speed_target)
-            if row["quality_score"] is not None:
-                parts["quality"] = row["quality_score"]
-            selected = {"stability": 100} if mode == "stability" else weights
-            weight = sum(selected.get(key, 0) for key in parts)
-            if weight:
-                score = sum(selected.get(key, 0) * value for key, value in parts.items()) / weight
-                scored.append((score, weight, row | {"combined_score": round(score, 2),
-                    "recommendation_parts": {key: round(value, 2) for key, value in parts.items()}}))
-        scored.sort(key=lambda entry: (-entry[0], -entry[1], entry[2]["id"]))
-        rows = limit_ranked_regions([row for _, _, row in scored], per_region)
-        response = {"total": len(rows), "items": rows[offset:offset + page_size], "page_size": page_size, "weights": weights}
-        if "filter_diagnostics" in listing:
-            response["filter_diagnostics"] = listing["filter_diagnostics"]
-        return response
+        # Exports containing private fields use the caller's snapshot, never a cached page.
+        if connection is not None:
+            return assemble(connection)
+
+        def read_page() -> dict[str, Any]:
+            with store.connect() as conn:
+                conn.execute("BEGIN")
+                return assemble(conn)
+
+        if limit and limit > 500:
+            return read_page()
+
+        def build_page() -> RankingEntry:
+            page = read_page()
+            return RankingEntry(len(page["items"]), json.dumps(page, ensure_ascii=False, separators=(",", ":")).encode())
+
+        entry = page_cache.get_or_build((*key, limit, offset), build_page, lambda: store.write_version)
+        return json.loads(entry.data)
 
     @app.post("/api/turn/echo-check")
-    async def turn_echo_check():
+    async def turn_echo_check(request: Request):
         config = await async_settings()
+        raw = await read_limited_body(request, 8192, message="请求过大")
+        if raw.strip():
+            try:
+                payload = json.loads(raw)
+            except (ValueError, UnicodeError) as exc:
+                raise error(422, "请求体格式无效") from exc
+            if not isinstance(payload, dict):
+                raise error(422, "验证目标参数需要使用对象")
+            try:
+                draft = TurnEchoCheckBody.model_validate(payload)
+                overrides = draft.model_dump(exclude_unset=True)
+                if overrides:
+                    config = Settings.model_validate({**config.model_dump(), **overrides})
+            except ValidationError as exc:
+                raise error(422, "TURN 验证目标参数无效") from exc
         if config.relay_mode == "tcp" and not config.relay_tcp_host:
             return {"status": "tcp_unconfigured"}
         if config.relay_mode != "tcp" and not config.relay_host:
@@ -1161,6 +1321,37 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
         except (ValueError, NodeInputError, httpx.HTTPError, TimeoutError, OSError) as exc:
             raise error(502, "出口查询失败，请检查网络或代理设置") from exc
 
+    def select_export(body: ExportBody, preferred: str, limit: int):
+        # Keep both reads on the same worker and WAL snapshot. A concurrent edit must
+        # never combine the old endpoint with authentication fields from a new one.
+        with (store.connect() if body.sensitive else nullcontext()) as conn:
+            if conn is not None:
+                conn.execute("BEGIN")
+            if body.task_id:
+                exists = (conn.execute("SELECT 1 FROM tasks WHERE id=?", (body.task_id,)).fetchone()
+                          if conn is not None else store.task_progress(body.task_id))
+                if exists is None:
+                    raise error(404, "检测任务不存在")
+                selection = store.list_nodes({"protocols": ["turn", "turns"], "status": "passed", "sort": "score"},
+                                             limit, result_levels=("full",), result_task=body.task_id, connection=conn)
+            elif query := body.recommendation:
+                selection = ranked_nodes(query.group, query.mode, query.filters, limit if query.all_matches else query.limit,
+                                         0 if query.all_matches else query.offset, connection=conn)
+            else:
+                selection = store.list_nodes(check_filters(body.filters), limit, connection=conn)
+            rows = selection["items"]
+            page_only = body.recommendation and not body.recommendation.all_matches
+            count = len(rows) if page_only else selection["total"]
+            if count > limit:
+                qualifier = "含认证信息的" if body.sensitive else ""
+                raise error(413, f"{qualifier}导出每次最多 {limit} 个节点，请缩小范围")
+            if preferred:
+                rows = [row for row in rows if row["level"] == "full" and row["status"] == "passed"
+                        and row["protocol"] in {"turn", "turns"}]
+            if not rows:
+                raise error(422, "没有通过完整中继验证的节点" if preferred or body.task_id else "没有可导出的节点")
+            return rows, store.export_nodes(rows, body.sensitive, connection=conn)
+
     @app.post("/api/export")
     async def export_nodes(request: Request):
         body = await get_model(request, ExportBody)
@@ -1176,38 +1367,13 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
             if preferred:
                 candidate = parse_one(preferred, "cdn")
                 preferred = endpoint(candidate.host, candidate.port)
-            if body.task_id:
-                task = await db(store.task, body.task_id)
-                if task is None:
-                    raise error(404, "检测任务不存在")
-                selection = await db(store.list_nodes, {"protocols": ["turn", "turns"], "status": "passed", "sort": "score"},
-                                      limit, result_levels=("full",), result_task=body.task_id)
-                rows, count = selection["items"], selection["total"]
-            elif query := body.recommendation:
-                selection = await asyncio.to_thread(ranked_nodes, query.group, query.mode, query.filters,
-                                                    limit if query.all_matches else query.limit,
-                                                    0 if query.all_matches else query.offset)
-                rows = selection["items"]
-                count = selection["total"] if query.all_matches else len(rows)
-            else:
-                selection = await db(store.list_nodes, check_filters(body.filters), limit)
-                rows = selection["items"]
-                count = selection["total"]
-            if count > limit:
-                qualifier = "含认证信息的" if body.sensitive else ""
-                raise error(413, f"{qualifier}导出每次最多 {limit} 个节点，请缩小范围")
-            if preferred:
-                rows = [row for row in rows if row["level"] == "full" and row["status"] == "passed"
-                        and row["protocol"] in {"turn", "turns"}]
-            if not rows:
-                raise error(422, "没有通过完整中继验证的节点" if preferred or body.task_id else "没有可导出的节点")
+            rows, complete = await db(select_export, body, preferred, limit)
             metadata_keys = ["status", "location", "ip_type"]
             if body.format in {"txt", "csv", "template"} or body.recommendation or body.task_id:
                 metadata_keys += ["score", "quality_score", "combined_score", "latency", "speed", "success_rate", "level"]
             metadata = {row["id"]: {key: row[key] for key in metadata_keys if key in row} for row in rows}
-            complete = await db(store.export_nodes, rows, body.sensitive)
-            text = render_export(complete, body.format, body.sensitive, body.template, metadata,
-                                 suffix=body.suffix, preferred_endpoint=preferred, addresses_only=body.addresses_only)
+            text = await asyncio.to_thread(render_export, complete, body.format, body.sensitive, body.template, metadata,
+                                           suffix=body.suffix, preferred_endpoint=preferred, addresses_only=body.addresses_only)
         except NodeInputError as exc:
             raise error(422, str(exc)) from exc
         media = {"json": "application/json", "yaml": "application/yaml", "csv": "text/csv", "txt": "text/plain", "template": "text/plain"}[body.format]
@@ -1218,6 +1384,13 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
     @app.get("/api/sources")
     async def list_sources():
         return await db(store.list_sources)
+
+    @app.get("/api/sources/{ident}")
+    async def get_source(ident: PathId):
+        item = await db(store.get_source_masked, ident)
+        if item is None:
+            raise error(404, "来源不存在")
+        return item
 
     @app.post("/api/sources")
     async def create_source(request: Request):
@@ -1235,9 +1408,10 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
                     raise error(422, str(exc)) from exc
                 if body.format == "cidr" and body.kind != "cdn":
                     raise error(422, "远程 CIDR 请配置为优选 IP 来源")
-        ident = await db(store.add_source, body.name, body.kind, body.format, body.content, body.max_candidates, enabled=body.enabled)
+        max_candidates = body.max_candidates if body.max_candidates is not None else (await async_settings()).max_candidates
+        ident = await db(store.add_source, body.name, body.kind, body.format, body.content, max_candidates, enabled=body.enabled)
         return {"id": ident, "name": body.name, "kind": body.kind, "format": body.format,
-                "enabled": body.enabled, "max_candidates": body.max_candidates}
+                "enabled": body.enabled, "max_candidates": max_candidates}
 
     @app.post("/api/sources/batch")
     async def create_sources(request: Request):
@@ -1320,12 +1494,14 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
             raise error(404, str(exc)) from exc
 
     @app.get("/api/tasks")
-    async def list_tasks(summary: bool = False):
-        return await db(store.tasks, summary=summary)
+    async def list_tasks(summary: bool = False, progress_only: bool = False):
+        return await db(store.tasks, summary=summary, progress_only=progress_only)
 
     @app.get("/api/tasks/{ident}")
-    async def get_task(ident: PathId):
-        item = await db(store.task, ident)
+    async def get_task(ident: PathId, include_results: bool = True, progress_only: bool = False,
+                       current_results_only: bool = False):
+        item = (await db(store.task_progress, ident) if progress_only else
+                await db(store.task, ident, include_results=include_results, current_results_only=current_results_only))
         if not item:
             raise error(404, "任务不存在")
         return item
@@ -1401,8 +1577,8 @@ def create_app(data_dir: str | os.PathLike | None = None, *, allowed_hosts: list
     @app.get("/api/settings")
     async def read_settings():
         values = (await async_settings()).model_dump()
-        keys = await asyncio.gather(*(db(store.get_setting, key + "_key", "", secret=True) for key in KEY_PROVIDERS))
-        values["provider_keys"] = {key: bool(token) for key, token in zip(KEY_PROVIDERS, keys, strict=True)}
+        keys = await db(store.get_provider_keys, KEY_PROVIDERS)
+        values["provider_keys"] = {key: bool(keys.get(key)) for key in KEY_PROVIDERS}
         values["offline_geo"] = await asyncio.to_thread(offline_geo_info)
         return values
 

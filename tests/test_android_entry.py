@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import os
 import socket
@@ -272,6 +273,25 @@ def test_dns_injection_and_fallback():
     assert list(dns.resolver.default_resolver.nameservers) == ["223.5.5.5", "1.1.1.1"]
 
 
+async def test_network_switch_invalidates_even_same_dns_server(monkeypatch):
+    from nodemaster.probes import cached_getaddrinfo
+
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(android_entry, "_LOOP", loop)
+    address = "192.0.2.1"
+
+    async def resolve(host, port, **kwargs):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, port))]
+
+    monkeypatch.setattr(loop, "getaddrinfo", resolve)
+    android_entry.update_dns(["192.0.2.53"])
+    await asyncio.sleep(0)
+    assert (await cached_getaddrinfo("relay.example.com", 3478))[0][1][0] == address
+    address = "192.0.2.2"
+    await asyncio.to_thread(android_entry.update_dns, ["192.0.2.53"])
+    assert (await cached_getaddrinfo("relay.example.com", 3478))[0][1][0] == address
+
+
 def test_duplicate_network_event_preserves_resolver(monkeypatch):
     import dns.resolver
 
@@ -438,3 +458,105 @@ def test_stop_server_timeout_retains_state_and_blocks_restart(tmp_path: Path, cl
         release.set()
         thread.join(timeout=2.0)
         android_entry.stop_server(timeout=2.0)
+
+
+def test_immediate_android_startup_failure_releases_socket_without_waiting_for_timeout(tmp_path, clean_env, monkeypatch):
+    import time
+    import uvicorn
+
+    def crash(self, sockets=None):
+        raise RuntimeError("simulated process exit before startup")
+
+    monkeypatch.setattr(uvicorn.Server, "run", crash)
+    monkeypatch.setattr(android_entry, "_configure_logging", lambda path: None)
+    start = time.monotonic()
+    try:
+        with pytest.raises(RuntimeError, match="simulated process exit"):
+            android_entry.start_server(str(tmp_path), "test-session", preferred_port=0)
+        assert time.monotonic() - start < 5
+        assert android_entry._SOCKET is None and android_entry._THREAD is None
+        assert not android_entry.is_stopping()
+    finally:
+        android_entry.stop_server(2)
+
+
+def test_task_notifications_suppress_unchanged_counts_and_allow_new_subscribers(monkeypatch):
+    calls = []
+
+    class Bridge:
+        def onTaskActivity(self, *args):
+            calls.append(args)
+
+    class Clock:
+        @staticmethod
+        def monotonic():
+            return 10.0
+
+    monkeypatch.setattr(android_entry, "time", Clock)
+    android_entry.set_callbacks(Bridge())
+    try:
+        current = {"active_count": 1, "task_id": 2**33, "kind": "detect", "done": 3, "total": 10}
+        idle = {"active_count": 0}
+        for event in (current, current, {**current, "done": 10}, {**current, "done": 10}, idle, idle):
+            android_entry._handle_task_activity(event)
+        assert len(calls) == 3 and calls[0][1] == 2**33 and calls[-1][0] == 0
+        android_entry._handle_task_activity(current)
+        android_entry.set_callbacks(Bridge())
+        android_entry._handle_task_activity(current)
+        assert len(calls) == 5
+    finally:
+        android_entry.set_callbacks(None)
+
+
+def test_rapid_restart_drops_old_activity_and_cancel_drains_the_current_queue(tmp_path, clean_env, monkeypatch):
+    import asyncio
+    from nodemaster.nodes import parse_one
+
+    monkeypatch.setattr(android_entry, "_configure_logging", lambda path: None)
+    bridge_calls = []
+    exits = []
+
+    class Callbacks:
+        def onTaskActivity(self, *args):
+            bridge_calls.append(args)
+
+        def onServerExited(self, reason):
+            exits.append(reason)
+
+    saved_handlers = []
+    port = 0
+    try:
+        for iteration in range(3):
+            android_entry.set_callbacks(Callbacks())
+            port = android_entry.start_server(str(tmp_path), f"local-round-{iteration}", preferred_port=port)
+            manager = android_entry._APP.state.manager
+            loop = android_entry._LOOP
+            assert loop is not None and loop.is_running()
+            bridge_calls.clear()
+            for old_callback in saved_handlers:
+                old_callback({"active_count": 1, "task_id": 999, "kind": "detect", "total": 1})
+            assert bridge_calls == []
+            saved_handlers.append(manager.on_activity)
+            started = threading.Event()
+
+            async def slow_probe(*args):
+                started.set()
+                await asyncio.Event().wait()
+
+            manager.probe = slow_probe
+            ids = manager.store.import_nodes([parse_one(f"192.0.2.{i}", "cdn")
+                                               for i in (2 * iteration + 1, 2 * iteration + 2)])["ids"]
+            tids = [asyncio.run_coroutine_threadsafe(manager.enqueue("detect", {"ids": [nid]}), loop).result(5)
+                    for nid in ids]
+            assert started.wait(5)
+            assert android_entry.cancel_active_tasks() == 2
+            queue = manager.task_queue("detect", {"ids": ids[:1]})
+            asyncio.run_coroutine_threadsafe(queue.join(), loop).result(5)
+            assert [manager.store.task(t)["state"] for t in tids] == ["cancelled", "cancelled"]
+            assert bridge_calls[0][0] == 1 and bridge_calls[-1][0] == 0
+            assert android_entry.stop_server() and not android_entry.is_running()
+            assert android_entry.cancel_active_tasks() == 0
+        assert exits == []
+    finally:
+        android_entry.set_callbacks(None)
+        android_entry.stop_server()

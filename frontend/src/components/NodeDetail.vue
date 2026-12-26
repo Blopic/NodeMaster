@@ -1,21 +1,45 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
-import { Copy, Check } from 'lucide-vue-next'
+import { computed, inject, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { nodeEditorKey, type NodeEditor } from '../nodeEditor'
+import { Copy, Check, X } from 'lucide-vue-next'
 import ConfirmDialog from './ConfirmDialog.vue'
 import Modal from './Modal.vue'
 import RelayCapabilities from './RelayCapabilities.vue'
-import { copyText, dateLabel, detectionLevelLabel, diagnosticLabel, endpoint, errorMessage, ipTypeLabel, isAbortError, locationLabel, metric, protocolLabel, qualityProviderLabel, request, send, stateLabel, tcpStepLabel,
-  type NodeDetail, type QualityCheck, type QualityProfile } from '../api'
+import { copyText, dateLabel, detectionLevelLabel, diagnosticLabel, endpoint, errorMessage, ipTypeLabel, isAbortError, localDayRangeIso, locationLabel, metric, protocolLabel, qualityProviderLabel, request, send, stateLabel, tcpStepLabel,
+  type NetworkNode, type NodeDetail, type QualityCheck, type QualityProfile } from '../api'
 
 const props = defineProps<{ id: number }>()
-const emit = defineEmits<{ close: []; qualityChecked: [] }>()
+const emit = defineEmits<{ close: []; qualityChecked: []; updated: [] }>()
 const node = ref<NodeDetail>()
 const error = ref('')
 const info = ref('')
 const busy = ref(false)
 const loading = ref(true)
 const forceQuality = ref(false)
-const tab = ref<'result' | 'history' | 'quality'>('result')
+const tab = ref<'result' | 'history' | 'quality' | 'edit'>('result')
+const editBusy = ref(false)
+const showDiscard = ref(false)
+const showEndpointConfirm = ref(false)
+const editInfo = ref('')
+const editTagDraft = ref('')
+const editForm = reactive({
+  name: '',
+  host: '',
+  port: 443,
+  transport: 'tcp',
+  notes: '',
+  tags: [] as string[],
+  auth_username: '',
+  auth_password: '',
+  clear_auth: false,
+})
+const transportOptions = computed(() => {
+  const proto = node.value?.protocol
+  if (proto === 'cdn') return ['tcp']
+  if (proto === 'turns') return ['tls']
+  if (proto === 'turn' || proto === 'stun') return ['udp', 'tcp', 'tls']
+  return ['tcp', 'udp', 'tls']
+})
 const range = reactive({ start: '', end: '' })
 const history = ref<NodeDetail['history']>([])
 const selectedResult = ref<number>()
@@ -73,7 +97,7 @@ const scopes = computed(() => [...new Set(history.value.flatMap(item => item.sco
 const sameScope = computed(() => history.value.filter(item => item.scope === activeScope.value))
 const result = computed(() => sameScope.value.find(item => item.id === selectedResult.value) ?? sameScope.value[0])
 const samples = computed(() => result.value?.data.samples ?? [])
-const latest = computed(() => history.value.find(item => item.task_state === 'completed'))
+const latest = computed(() => node.value?.history.find(item => item.task_state === 'completed'))
 const latestSample = computed(() => latest.value?.data.samples?.find(sample => sample.success) ?? latest.value?.data.samples?.[0])
 const visibleSampleKeys = computed(() => {
   const s = latestSample.value
@@ -93,17 +117,18 @@ async function load(filter = false) {
   const controller = new AbortController()
   detailRequest = controller
   error.value = ''
-  const params = new URLSearchParams()
-  if (filter && range.start) params.set('start', new Date(range.start + 'T00:00:00+08:00').toISOString().replace('Z', '+00:00'))
-  if (filter && range.end) {
-    const nextDay = new Date(range.end + 'T00:00:00+08:00')
-    nextDay.setUTCDate(nextDay.getUTCDate() + 1)
-    params.set('end', nextDay.toISOString().replace('Z', '+00:00'))
-  }
+  if (!node.value) loading.value = true
   try {
+    const params = new URLSearchParams()
+    if (filter && range.start) params.set('start', localDayRangeIso(range.start, 0))
+    if (filter && range.end) params.set('end', localDayRangeIso(range.end, 1))
     const next = await request<NodeDetail>('/api/nodes/' + props.id + '?' + params, { signal: controller.signal })
     if (!controller.signal.aborted) {
-      node.value = next
+      // Date filters affect history only, never the current verdict or an edit draft.
+      if (!filter) {
+        node.value = next
+        syncEditForm(next)
+      }
       history.value = next.history
       if (!scopes.value.includes(activeScope.value)) activeScope.value = scopes.value[0] ?? ''
     }
@@ -115,10 +140,137 @@ async function load(filter = false) {
   }
 }
 
+function syncEditForm(next: NodeDetail) {
+  editForm.name = next.name
+  editForm.host = next.host
+  editForm.port = next.port
+  editForm.transport = next.transport
+  editForm.notes = next.notes ?? ''
+  editForm.tags = [...(next.tags ?? [])]
+  editForm.auth_username = ''
+  editForm.auth_password = ''
+  editForm.clear_auth = false
+  editTagDraft.value = ''
+}
+
+function addEditTag() {
+  const parts = editTagDraft.value.split(/[,，]/).map(s => s.trim()).filter(Boolean)
+  const tags = [...new Set([...editForm.tags, ...parts])]
+  if (tags.length > 30 || parts.some(tag => tag.length > 60)) {
+    error.value = '最多可添加 30 个标签，每个标签最多 60 个字符。'
+    return false
+  }
+  error.value = ''
+  editForm.tags = tags
+  editTagDraft.value = ''
+  return true
+}
+
+function removeEditTag(tag: string) {
+  editForm.tags = editForm.tags.filter(t => t !== tag)
+}
+
+const editPayload = computed(() => {
+  const original = node.value
+  const payload: Record<string, unknown> = {}
+  if (!original) return payload
+  if (editForm.name.trim() !== original.name) payload.name = editForm.name.trim()
+  if (editForm.host.trim() !== original.host) payload.host = editForm.host.trim()
+  if (editForm.port !== original.port) payload.port = editForm.port
+  if (editForm.transport !== original.transport) payload.transport = editForm.transport
+  if (editForm.notes !== (original.notes ?? '')) payload.notes = editForm.notes
+  if (JSON.stringify(editForm.tags) !== JSON.stringify(original.tags ?? [])) payload.tags = [...editForm.tags]
+  if (original.protocol === 'turn' || original.protocol === 'turns') {
+    if (editForm.clear_auth) payload.clear_auth = true
+    else {
+      if (editForm.auth_username) payload.auth_username = editForm.auth_username
+      if (editForm.auth_password) payload.auth_password = editForm.auth_password
+    }
+  }
+  return payload
+})
+const dirty = computed(() => !!editTagDraft.value.trim() || Object.keys(editPayload.value).length > 0)
+const changesEndpoint = computed(() => ['host', 'port', 'transport', 'auth_username', 'auth_password', 'clear_auth']
+  .some(key => key in editPayload.value))
+
+const editor = inject(nodeEditorKey, undefined)
+let pendingLeave: (() => void) | undefined
+const guard: NodeEditor = {
+  hasChanges: () => dirty.value || editBusy.value,
+  requestLeave(proceed) {
+    if (editBusy.value) return
+    if (showDiscard.value) {
+      cancelDiscard()
+      return
+    }
+    showEndpointConfirm.value = showRevealConfirm.value = false
+    pendingLeave = proceed
+    showDiscard.value = true
+  },
+}
+onMounted(() => { if (editor) editor.current = guard })
+onUnmounted(() => { if (editor?.current === guard) editor.current = undefined })
+
+function cancelDiscard() {
+  showDiscard.value = false
+  pendingLeave = undefined
+}
+
+function discard() {
+  const next = pendingLeave
+  cancelDiscard()
+  emit('close')
+  next?.()
+}
+
+function requestClose() {
+  if (editBusy.value) return
+  if (dirty.value) showDiscard.value = true
+  else emit('close')
+}
+
+function requestSave() {
+  if (busy.value || editBusy.value || !node.value) return
+  if (editTagDraft.value.trim() && !addEditTag()) return
+  if (!dirty.value) return
+  if (changesEndpoint.value) showEndpointConfirm.value = true
+  else void saveNodeEdit()
+}
+
+async function saveNodeEdit() {
+  if (!node.value || busy.value || editBusy.value) return
+  showEndpointConfirm.value = false
+  editBusy.value = true
+  detailRequest?.abort()
+  error.value = ''
+  editInfo.value = ''
+  try {
+    const changed = changesEndpoint.value
+    const saved = await send<NetworkNode>('/api/nodes/' + props.id, editPayload.value, 'PATCH')
+    config.value = undefined
+    // A successful PATCH remains committed even if the follow-up detail fetch fails.
+    if (changed) {
+      history.value = []
+      info.value = ''
+      node.value = { ...saved, history: [], quality: null, quality_history: [] }
+    } else {
+      Object.assign(node.value, saved)
+    }
+    syncEditForm(node.value)
+    range.start = range.end = ''
+    emit('updated')
+    await load()
+    editInfo.value = '节点信息已保存。'
+  } catch (e) {
+    error.value = errorMessage(e)
+  } finally {
+    editBusy.value = false
+  }
+}
+
 function resetDateRange() {
-  range.start = ''
-  range.end = ''
-  void load(false)
+  range.start = range.end = ''
+  void load(true)
 }
 
 async function copyActiveScope() {
@@ -135,7 +287,7 @@ async function copyActiveScope() {
 watch(activeScope, () => { selectedResult.value = undefined })
 
 async function refreshQuality() {
-  if (!node.value || busy.value) return
+  if (!node.value || busy.value || editBusy.value) return
   busy.value = true; error.value = ''; info.value = ''
   try {
     const res = await send<{ status: string; calls: number; address: string; ip_type?: string; profile?: QualityProfile; history: QualityCheck[] }>(
@@ -166,9 +318,10 @@ onUnmounted(() => { detailRequest?.abort() })
 </script>
 
 <template>
-  <Modal :title="node?.name ?? '节点详情'" wide @close="emit('close')">
+  <Modal :title="node?.name ?? '节点详情'" wide :dismissible="!editBusy" @close="requestClose">
     <p v-if="error" class="error-text" role="alert">{{ error }}</p>
     <p v-if="loading" class="empty-state" role="status">正在读取节点详情…</p>
+    <button v-if="!node && !loading && error" type="button" class="button" @click="load()">重试读取节点</button>
     <div v-if="node" class="stack detail-stack">
       <div class="toolbar">
         <span class="state-chip" :data-state="node.status">{{ stateLabel(node.status) }}</span>
@@ -177,9 +330,10 @@ onUnmounted(() => { detailRequest?.abort() })
         <RelayCapabilities v-if="node.protocol === 'turn' || node.protocol === 'turns'" :capabilities="node.relay_capabilities" />
       </div>
       <div class="segmented" aria-label="详情类别">
-        <button type="button" :aria-pressed="tab === 'result'" @click="tab = 'result'">检测结果</button>
-        <button type="button" :aria-pressed="tab === 'history'" @click="tab = 'history'">历史</button>
-        <button type="button" :aria-pressed="tab === 'quality'" @click="tab = 'quality'">IP 质量</button>
+        <button type="button" :disabled="editBusy" :aria-pressed="tab === 'result'" @click="tab = 'result'">检测结果</button>
+        <button type="button" :disabled="editBusy" :aria-pressed="tab === 'history'" @click="tab = 'history'">历史</button>
+        <button type="button" :disabled="editBusy" :aria-pressed="tab === 'quality'" @click="tab = 'quality'">IP 质量</button>
+        <button type="button" :disabled="editBusy" :aria-pressed="tab === 'edit'" @click="tab = 'edit'">编辑节点</button>
       </div>
       <section v-if="tab === 'result'" class="stack">
         <p v-if="!latest" class="muted">暂无测速结果。可在节点列表点击「测速」。</p>
@@ -251,8 +405,8 @@ onUnmounted(() => { detailRequest?.abort() })
         </details>
       </section>
 
-      <section v-else class="detail-section">
-        <header class="panel-heading"><div><h3>IP 质量</h3><p class="muted">{{ node.quality_ip ? '节点端点 IP：' + node.quality_ip : '查询时解析域名' }}</p></div><div class="toolbar"><label class="check"><input v-model="forceQuality" type="checkbox" /> 强制刷新缓存</label><button type="button" class="button" :disabled="busy" @click="refreshQuality">{{ busy ? '查询中…' : '查询 IP 质量' }}</button></div></header>
+      <section v-else-if="tab === 'quality'" class="detail-section">
+        <header class="panel-heading"><div><h3>IP 质量</h3><p class="muted">{{ node.quality_ip ? '节点端点 IP：' + node.quality_ip : '查询时解析域名' }}</p></div><div class="toolbar"><label class="check"><input v-model="forceQuality" type="checkbox" /> 强制刷新缓存</label><button type="button" class="button" :disabled="busy || editBusy" @click="refreshQuality">{{ busy ? '查询中…' : '查询 IP 质量' }}</button></div></header>
         <p class="muted">查询仅发送端点的公网 IP。数据源的判断可能不同。</p><p v-if="info" class="notice" role="status">{{ info }}</p>
         <dl class="details-grid">
           <div v-if="edgeLocation"><dt>实测 CDN 边缘</dt><dd>{{ locationLabel(edgeLocation) }}</dd></div>
@@ -271,9 +425,73 @@ onUnmounted(() => { detailRequest?.abort() })
         </template>
         <div v-else class="empty-state">暂无查询记录。可先到设置页配置查询服务。</div>
       </section>
+
+      <section v-else class="detail-section">
+        <header class="panel-heading"><div><h3>编辑节点</h3><p class="muted">可修改名称、地址、端口、备注、标签及 TURN 认证凭据。</p></div></header>
+        <p v-if="editInfo && !dirty" class="notice" role="status">{{ editInfo }}</p>
+        <p v-if="changesEndpoint" class="warning-banner">更改连接信息后，旧的测速记录和推荐将被清除，需要重新测速。</p>
+        <form class="stack" @submit.prevent="requestSave">
+          <fieldset class="form-grid" :disabled="editBusy">
+            <label class="field">节点名称<input v-model="editForm.name" maxlength="160" required /></label>
+            <label class="field">传输方式
+              <select v-model="editForm.transport" :disabled="transportOptions.length <= 1">
+                <option v-for="tr in transportOptions" :key="tr" :value="tr">{{ tr.toUpperCase() }}</option>
+              </select>
+            </label>
+            <label class="field">主机 / IP<input v-model.trim="editForm.host" maxlength="255" spellcheck="false" required /></label>
+            <label class="field">端口<input v-model.number="editForm.port" type="number" min="1" max="65535" required /></label>
+            <template v-if="node.protocol === 'turn' || node.protocol === 'turns'">
+              <label class="field">TURN 用户名（留空保持原值）
+                <input v-model="editForm.auth_username" type="text" maxlength="256" autocomplete="off" :disabled="editForm.clear_auth" :placeholder="node.has_auth ? '已配置凭据，留空保持不变…' : '可选…'" />
+              </label>
+              <label class="field">TURN 密码（留空保持原值）
+                <input v-model="editForm.auth_password" type="password" maxlength="256" autocomplete="new-password" :disabled="editForm.clear_auth" :placeholder="node.has_auth ? '已配置凭据，留空保持不变…' : '可选…'" />
+              </label>
+              <label v-if="node.has_auth" class="check span-2">
+                <input v-model="editForm.clear_auth" type="checkbox" /> 清除已有 TURN 认证凭据（改为无认证）
+              </label>
+            </template>
+            <div class="field span-2">
+              <span>标签（{{ editForm.tags.length }} / 30）</span>
+              <div v-if="editForm.tags.length" class="tag-chip-list">
+                <span v-for="tag in editForm.tags" :key="tag" class="tag-chip">
+                  <span>{{ tag }}</span>
+                  <button type="button" class="tag-chip-remove" :aria-label="'移除标签 ' + tag" @click="removeEditTag(tag)">
+                    <X :size="12" aria-hidden="true" />
+                  </button>
+                </span>
+              </div>
+              <div class="toolbar">
+                <input v-model="editTagDraft" type="text" maxlength="120" placeholder="输入标签后按回车或点添加（支持逗号分隔）…" @keydown.enter.prevent="addEditTag" />
+                <button type="button" class="button compact-btn" :disabled="!editTagDraft.trim()" @click="addEditTag">添加标签</button>
+              </div>
+            </div>
+            <label class="field span-2">备注<textarea v-model="editForm.notes" maxlength="2000" rows="3" placeholder="留空表示无备注…" /></label>
+          </fieldset>
+          <div class="dialog-actions">
+            <button type="button" class="button" :disabled="editBusy || !dirty" @click="syncEditForm(node)">重置</button>
+            <button type="submit" class="button primary" :disabled="editBusy || busy || !dirty">{{ editBusy ? '保存中…' : busy ? '等待 IP 查询…' : '保存节点修改' }}</button>
+          </div>
+        </form>
+      </section>
     </div>
   </Modal>
 
+  <ConfirmDialog
+    v-if="showDiscard"
+    title="放弃未保存的修改？"
+    message="关闭后，刚才填写的内容将丢失。"
+    confirm-label="放弃修改" cancel-label="继续编辑" danger
+    @confirm="discard" @cancel="cancelDiscard"
+  />
+  <ConfirmDialog
+    v-if="showEndpointConfirm"
+    title="确认修改节点连接信息？"
+    message="地址、端口、传输方式或认证信息发生变化时，将清除该节点原有的测速记录和推荐，并重置连续失败次数。"
+    detail="保存后需要重新测速。"
+    confirm-label="确认修改" cancel-label="继续编辑" danger
+    @confirm="saveNodeEdit" @cancel="showEndpointConfirm = false"
+  />
   <ConfirmDialog
     v-if="showRevealConfirm"
     title="显示原始敏感配置？"

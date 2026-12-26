@@ -20,7 +20,7 @@ const emit = defineEmits<{ confirm: []; cancel: [] }>()
 </script>
 
 <template>
-  <Modal :title="title" compact @close="emit('cancel')">
+  <Modal :title="title" compact :dismissible="!busy" @close="emit('cancel')">
     <div class="stack">
       <p>{{ message }}</p>
       <p v-if="detail" class="muted">{{ detail }}</p>

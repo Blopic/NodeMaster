@@ -112,11 +112,14 @@ def test_cdn_region_latency_applies_before_rank_pagination_and_delivery(tmp_path
         second = client.get("/api/nodes", params=filters | {"limit": 2, "offset": 2}).raise_for_status().json()
         assert first["total"] == second["total"] == 3
         assert first["regions"] == [{"country": "AU", "count": 1}, {"country": "HK", "count": 1}, {"country": "US", "count": 1}]
-        assert [row["host"] for row in first["items"] + second["items"]] == ["1.0.0.1", "1.0.0.8", "1.0.0.6"]
+        # B-06: per_region_limit respects explicit sort=latency ascending=True (1.0.0.3 @ 90ms beats 1.0.0.1 @ 100ms in HK).
+        assert [row["host"] for row in first["items"] + second["items"]] == ["1.0.0.3", "1.0.0.8", "1.0.0.6"]
         export = client.post("/api/export", json={"format": "txt", "addresses_only": True,
             "filters": filters}).raise_for_status()
-        assert export.text.splitlines() == ["1.0.0.1:443", "1.0.0.8:443", "1.0.0.6:443"]
+        assert export.text.splitlines() == ["1.0.0.3:443", "1.0.0.8:443", "1.0.0.6:443"]
         assert client.post("/api/nodes/retain", json={"filters": filters}).json()["kept"] == 3
+        score_ranked = client.get("/api/nodes", params=filters | {"sort": "score", "ascending": False}).raise_for_status().json()
+        assert [row["host"] for row in score_ranked["items"]] == ["1.0.0.6", "1.0.0.8", "1.0.0.1"]
 
         ranked = {key: filters[key] for key in ("region_latency_limits", "max_latency", "per_region_limit")}
         params = ranked | {"group": "cdn", "mode": "overall", "limit": 2}
@@ -178,12 +181,30 @@ async def test_udp_echo_timeout_diagnoses_tcp_listener_on_same_port():
         writer.close()
         await writer.wait_closed()
 
-    async with await asyncio.start_server(tcp_handler, "127.0.0.1", 0) as server:
+    loop = asyncio.get_running_loop()
+    server = None
+    transport = None
+    last_bind_error = None
+    for _ in range(32):
+        server = await asyncio.start_server(tcp_handler, "127.0.0.1", 0)
         port = server.sockets[0].getsockname()[1]
-        transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(
-            asyncio.DatagramProtocol, local_addr=("127.0.0.1", port))
         try:
-            result = await check_relay_target(Settings(relay_mode="echo", relay_host="127.0.0.1", relay_port=port, relay_echo_timeout=0.1))
-            assert result == {"status": "echo_timeout", "tcp_reachable": True}
-        finally:
-            transport.close()
+            transport, _ = await loop.create_datagram_endpoint(
+                asyncio.DatagramProtocol, local_addr=("127.0.0.1", port))
+            break
+        except OSError as exc:
+            last_bind_error = exc
+            server.close()
+            await server.wait_closed()
+            server = None
+
+    if server is None or transport is None:
+        pytest.skip(f"could not allocate matching TCP/UDP port: {last_bind_error}")
+
+    try:
+        result = await check_relay_target(Settings(relay_mode="echo", relay_host="127.0.0.1", relay_port=port, relay_echo_timeout=0.1))
+        assert result == {"status": "echo_timeout", "tcp_reachable": True}
+    finally:
+        transport.close()
+        server.close()
+        await server.wait_closed()
