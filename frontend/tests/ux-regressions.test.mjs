@@ -60,7 +60,11 @@ test('large responsive lists mount one representation and cancel page-scoped req
   assert.match(nodes, /shallowRef<NetworkNode\[]>\(\[\]\)/)
   assert.match(nodes, /controller\.signal\.aborted/)
   assert.match(nodes, /const lastPage = Math\.max\(1, Math\.ceil\(data\.total \/ pageSize\)\)/)
-  assert.match(nodes, /if \(filters !== applied\.value\)\s*\{\s*picked\.clear\(\)/)
+  assert.match(nodes, /if \(selectionKey\(filters\) !== selectionKey\(applied\.value\)\) picked\.clear\(\)/)
+  assert.match(nodes, /pendingFilterKey === draftKey\.value/)
+  assert.match(overview, /pendingQueryKey === draftKey\.value/)
+  assert.match(tasks, /重试详情/)
+  assert.match(tasks, /progress_only=true/)
   assert.match(overview, /shallowRef<Suggestion\[]>\(\[\]\)/)
   assert.match(tasks, /shallowRef<Task\[]>\(\[\]\)/)
   assert.match(tasks, /shallowRef<Task>\(\)/)
@@ -115,4 +119,60 @@ test('P1-1 / P1-2 / P2-2: independent cancellation, fractional-DPI safety, singl
   assert.match(schedulesView, /new AbortController\(\)/)
   assert.doesNotMatch(filterChoices, /max-width:\s*859px\b/)
   assert.match(nodesView, /lifecycleLabel\(row\.lifecycle\)/)
+})
+
+test('Stage 3 UX & fixes: auto-apply + sortable headers, node edit, task ETA/cards, local timezone, draft echo-check, source edit, 5-tab nav', async () => {
+  const [apiTs, appVue, nodesView, overviewView, tasksView, sourcesView, schedulesView, settingsView, nodeDetail] = await Promise.all([
+    readFile(new URL('../src/api.ts', import.meta.url), 'utf8'),
+    readFile(new URL('../src/App.vue', import.meta.url), 'utf8'),
+    readFile(new URL('../src/views/NodesView.vue', import.meta.url), 'utf8'),
+    readFile(new URL('../src/views/OverviewView.vue', import.meta.url), 'utf8'),
+    readFile(new URL('../src/views/TasksView.vue', import.meta.url), 'utf8'),
+    readFile(new URL('../src/views/SourcesView.vue', import.meta.url), 'utf8'),
+    readFile(new URL('../src/views/SchedulesView.vue', import.meta.url), 'utf8'),
+    readFile(new URL('../src/views/SettingsView.vue', import.meta.url), 'utf8'),
+    readFile(new URL('../src/components/NodeDetail.vue', import.meta.url), 'utf8'),
+  ])
+
+  // U-12: local timezone instead of hardcoded Asia/Shanghai or +08:00
+  assert.doesNotMatch(apiTs, /Asia\/Shanghai/)
+  assert.match(apiTs, /localTimezoneLabel/)
+  assert.match(apiTs, /localDayRangeIso/)
+  assert.doesNotMatch(nodeDetail, /\+08:00/)
+  assert.doesNotMatch(overviewView, /UTC\+8/)
+
+  // U-01 & B-17: debounced auto-apply, sortable table headers, draft-guard, picked clear on enable/disable
+  assert.match(nodesView, /scheduleAutoApply/)
+  assert.match(nodesView, /ensureAppliedFilters/)
+  assert.match(nodesView, /th-sort-btn/)
+  assert.match(nodesView, /:aria-sort="columnAriaSort/)
+  assert.match(nodesView, /action === 'delete' \|\| action === 'enable' \|\| action === 'disable'/)
+
+  // U-02 & U-07: node edit tab, batch tag_mode/clear_notes, gist_protected_count warning, local.key notice
+  assert.match(nodeDetail, /saveNodeEdit/)
+  assert.match(nodeDetail, /PATCH/)
+  assert.match(nodesView, /tag_mode:\s*metadata\.tagMode/)
+  assert.match(nodesView, /gist_protected_count/)
+  assert.match(settingsView, /local\.key/)
+
+  // U-03 & P-11: TasksView clickable node detail, ETA/rate, lightweight active poll
+  assert.match(tasksView, /detailNodeId/)
+  assert.match(tasksView, /include_results=false/)
+  assert.match(tasksView, /formatDuration/)
+
+  // U-05 & P-11: SettingsView draft echo-check + parallel Promise.all without duplicate offline-geo fetch
+  assert.match(settingsView, /\/api\/turn\/echo-check', draftBody/)
+  assert.match(settingsView, /Promise\.all\(\[/)
+  assert.doesNotMatch(settingsView, /\/api\/quality\/offline-geo'/)
+
+  // U-06: SchedulesView shows last_run_at & next_run_at
+  assert.match(schedulesView, /plan\.last_run_at/)
+  assert.match(schedulesView, /plan\.next_run_at/)
+
+  // B-18: SourcesView removes maxlength="2048" on textarea and adds edit modal
+  assert.doesNotMatch(sourcesView, /<textarea[^>]*maxlength="2048"/)
+  assert.match(sourcesView, /openEdit\(row\)/)
+
+  // U-11: App.vue 5-item bottom navigation
+  assert.match(appVue, /const bottomNav = \[nav\[0\], nav\[1\], nav\[2\], nav\[3\], nav\[5\]\]/)
 })

@@ -152,7 +152,8 @@ async function exportLogs() {
 }
 
 const target = computed(() => targetSettings(settings.value))
-const canCheckTarget = computed(() => Boolean(target.value?.host) && JSON.stringify(target.value) === savedTarget.value)
+const canCheckTarget = computed(() => Boolean(target.value?.host?.trim()))
+const isTargetDraftUnsaved = computed(() => Boolean(target.value?.host?.trim()) && JSON.stringify(target.value) !== savedTarget.value)
 const hasUnsavedChanges = computed(() => Boolean(settings.value) && (JSON.stringify(settings.value) !== savedSettings.value ||
   Object.values(secret).some(value => value.trim()) || Object.values(clearSecret).some(Boolean)))
 
@@ -237,20 +238,18 @@ async function load() {
   error.value = ''
   const options = { signal: view.signal }
   try {
-    const loaded = await request<SettingsResponse>('/api/settings', options)
+    const [loaded, usageResp, maintResp] = await Promise.all([
+      request<SettingsResponse>('/api/settings', options),
+      request<{ records: typeof usage.value }>('/api/ip-quality/usage', options),
+      request<MaintenanceStatus>('/api/maintenance/status', options).catch(e => {
+        if (view.signal.aborted || isAbortError(e)) throw e
+        return undefined
+      }),
+    ])
     if (view.signal.aborted) return
     receive(loaded)
-    const usageResp = await request<{ records: typeof usage.value }>('/api/ip-quality/usage', options)
-    if (view.signal.aborted) return
     usage.value = usageResp.records
-    offlineGeo.value = await request<OfflineGeoStatus>('/api/quality/offline-geo', options).catch(e => {
-      if (view.signal.aborted || isAbortError(e)) throw e
-      return offlineGeo.value
-    })
-    maintenance.value = await request<MaintenanceStatus>('/api/maintenance/status', options).catch(e => {
-      if (view.signal.aborted || isAbortError(e)) throw e
-      return undefined
-    })
+    maintenance.value = maintResp
   } catch (e) { if (!view.signal.aborted && !isAbortError(e)) error.value = errorMessage(e) }
 }
 
@@ -367,13 +366,33 @@ async function checkExit(kind: 'direct' | 'proxy') {
 }
 
 async function checkTarget() {
-  if (!canCheckTarget.value || targetBusy.value) return
+  const cur = settings.value
+  if (!cur || !canCheckTarget.value || targetBusy.value) return
   const checked = target.value
   const checkedKey = JSON.stringify(checked)
   targetBusy.value = true
   targetMessage.value = ''
+  const draftBody = cur.relay_mode === 'tcp'
+    ? {
+        relay_mode: cur.relay_mode,
+        relay_tcp_host: cur.relay_tcp_host,
+        relay_tcp_port: cur.relay_tcp_port,
+        relay_tcp_probe: cur.relay_tcp_probe,
+        relay_tcp_path: cur.relay_tcp_path,
+        relay_echo_timeout: cur.relay_echo_timeout,
+        connect_timeout: cur.connect_timeout,
+        request_timeout: cur.request_timeout,
+      }
+    : {
+        relay_mode: cur.relay_mode,
+        relay_host: cur.relay_host,
+        relay_port: cur.relay_port,
+        relay_echo_timeout: cur.relay_echo_timeout,
+        connect_timeout: cur.connect_timeout,
+        request_timeout: cur.request_timeout,
+      }
   try {
-    const result = await send<{ status: string; latency_ms?: number; tcp_reachable?: boolean; peer_ip?: string; peer_dns_source?: string; peer_dns_warning?: string }>('/api/turn/echo-check')
+    const result = await send<{ status: string; latency_ms?: number; tcp_reachable?: boolean; peer_ip?: string; peer_dns_source?: string; peer_dns_warning?: string }>('/api/turn/echo-check', draftBody)
     if (checkedKey !== JSON.stringify(target.value)) return
     if (result.status === 'passed' && checked) {
       const messages = { echo: '本机收到 UDP 原样回显', stun: '本机收到 STUN 响应', tcp: '本机收到有效 TCP 目标响应' }
@@ -517,7 +536,7 @@ onUnmounted(() => {
             </template>
             <button v-else type="button" class="button" :disabled="targetBusy || busy" @click="useStunTarget">使用 Cloudflare STUN</button>
             <button type="button" class="button" :disabled="targetBusy || busy || !canCheckTarget" @click="checkTarget">{{ targetBusy ? '正在验证…' : '从本机验证目标' }}</button>
-            <small v-if="!canCheckTarget && target?.host" class="muted">保存设置后可验证目标。</small>
+            <small v-if="isTargetDraftUnsaved" class="muted">将直接验证当前草稿目标（未保存，不影响后台计划任务）。</small>
           </div>
           <p v-if="targetMessage" class="notice" role="status">{{ targetMessage }}</p>
         </div>
@@ -557,6 +576,7 @@ onUnmounted(() => {
           <div>
             <strong>本地数据与备份维护</strong>
             <p class="muted">数据库：{{ formatBytes(maintenance.db_bytes) }} · 备份：{{ maintenance.backup_count }} 份（{{ formatBytes(maintenance.backup_bytes) }}）· 自动保留最近 {{ settings.backup_keep_count }} 份备份及 {{ settings.history_retention_days }} 天历史。</p>
+            <p class="warning">密钥提示：数据库中的节点认证信息与 API 密钥均使用数据目录下的 <code>local.key</code> 加密；跨机迁移或手动归档 <code>backups/*.sqlite3</code> 时，务必一并妥善备份 <code>local.key</code>，否则备份无法解密。</p>
             <p class="muted">已移出（软删除）：{{ maintenance.deleted_total ?? 0 }} 条（CDN {{ maintenance.deleted_cdn ?? 0 }} / TURN {{ maintenance.deleted_turn ?? 0 }}）· 来源淘汰标记：{{ maintenance.eliminated_count ?? 0 }} · 冷却中：{{ maintenance.cooldown_count ?? 0 }} · 已软隔离：{{ maintenance.quarantined_count ?? 0 }}</p>
             <div class="toolbar">
               <label class="inline-select-field">

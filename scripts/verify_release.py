@@ -8,6 +8,7 @@ import json
 import re
 import sys
 import zipfile
+import zlib
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -20,7 +21,9 @@ from scripts.package_windows_zip import (  # noqa: E402
     _is_forbidden,
     check_static_freshness,
     check_version_consistency,
+    frontend_assets,
     has_pure_crlf,
+    publication_dir,
 )
 
 ERRORLEVEL_NUM_RE = re.compile(r"\berrorlevel\s+\d+\b", re.IGNORECASE)
@@ -102,22 +105,37 @@ def _check_frontend_csp(repo_root: Path) -> CheckResult:
 
 def _check_zip_archive(zip_path: Path, expected_version: str | None = None) -> list[CheckResult]:
     results: list[CheckResult] = []
+    pending = publication_dir(zip_path)
+    if pending.exists():
+        return [CheckResult("zip_archive", False, f"Incomplete ZIP publication, inspect recovery files in {pending}")]
     if not zip_path.is_file():
         return [CheckResult("zip_archive", False, f"ZIP not found: {zip_path}")]
 
     issues: list[str] = []
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        bad = zf.testzip()
-        if bad is not None:
-            issues.append(f"CRC mismatch on {bad}")
-        names = zf.namelist()
-        for name in names:
-            if _is_forbidden(name):
-                issues.append(f"forbidden entry {name}")
-            if name.lower().endswith(BATCH_SUFFIXES) and not has_pure_crlf(zf.read(name)):
-                issues.append(f"non-CRLF batch {name}")
-        if not any(name.endswith("/nodemaster/static/index.html") or name == "nodemaster/static/index.html" for name in names):
-            issues.append("missing nodemaster/static/index.html")
+    names: list[str] = []
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            bad = zf.testzip()
+            if bad is not None:
+                issues.append(f"CRC mismatch on {bad}")
+            names = zf.namelist()
+            entries = set(names)
+            for name in names:
+                if _is_forbidden(name):
+                    issues.append(f"forbidden entry {name}")
+                if name.lower().endswith(BATCH_SUFFIXES) and not has_pure_crlf(zf.read(name)):
+                    issues.append(f"non-CRLF batch {name}")
+            indexes = [name for name in names if name.endswith("/nodemaster/static/index.html")
+                       or name == "nodemaster/static/index.html"]
+            if not indexes:
+                issues.append("missing nodemaster/static/index.html")
+            for index in indexes:
+                root = index.rsplit("/", 1)[0]
+                for asset in sorted(frontend_assets(zf.read(index).decode("utf-8"))):
+                    if f"{root}/{asset}" not in entries:
+                        issues.append(f"missing frontend asset {asset}")
+    except (zipfile.BadZipFile, OSError, EOFError, RuntimeError, ValueError, zlib.error) as exc:
+        issues.append(f"Cannot verify ZIP: {exc}")
     results.append(
         CheckResult(
             "zip_archive",
@@ -128,16 +146,17 @@ def _check_zip_archive(zip_path: Path, expected_version: str | None = None) -> l
 
     sha_file = zip_path.with_name(zip_path.name + ".sha256")
     if sha_file.is_file():
-        actual = hashlib.sha256(zip_path.read_bytes()).hexdigest()
-        recorded = sha_file.read_text(encoding="utf-8").strip().split()[0].lower()
-        ok = actual == recorded
-        results.append(
-            CheckResult(
-                "zip_sha256",
-                ok,
-                f"SHA256 matches ({actual[:12]}...)" if ok else f"SHA256 mismatch: expected {recorded}, got {actual}",
-            )
-        )
+        try:
+            recorded = sha_file.read_text(encoding="utf-8-sig").split(maxsplit=1)
+            if not recorded or not re.fullmatch(r"[a-fA-F0-9]{64}", recorded[0]):
+                raise ValueError("missing or invalid SHA256 digest")
+            with zip_path.open("rb") as archive:
+                actual = hashlib.file_digest(archive, "sha256").hexdigest()
+            ok = actual == recorded[0].lower()
+            detail = f"SHA256 matches ({actual[:12]}...)" if ok else f"SHA256 mismatch: expected {recorded[0]}, got {actual}"
+        except (OSError, ValueError) as exc:
+            ok, detail = False, f"Cannot verify checksum: {exc}"
+        results.append(CheckResult("zip_sha256", ok, detail))
     if expected_version and expected_version not in zip_path.name:
         results.append(
             CheckResult(
@@ -149,8 +168,32 @@ def _check_zip_archive(zip_path: Path, expected_version: str | None = None) -> l
     return results
 
 
-def _check_android_repo(android_root: Path) -> list[CheckResult]:
+def _check_android_repo(repo_root: Path, android_root: Path) -> list[CheckResult]:
     results = _check_batch_repo(android_root, prefix="android")
+    frontend_files = {
+        path.relative_to(root)
+        for root in (repo_root, android_root)
+        for path in (root / "frontend" / "src").rglob("*") if path.is_file()
+    }
+    core_files = {
+        path.relative_to(repo_root) for path in (repo_root / "nodemaster").glob("*.py")
+        if path.name not in {"api.py", "config.py"}
+    }
+    issues: list[str] = []
+    for rel in sorted(frontend_files | core_files):
+        desktop, android = repo_root / rel, android_root / rel
+        missing = [label for label, path in (("desktop", desktop), ("android", android)) if not path.is_file()]
+        if missing:
+            issues.append(f"{rel.as_posix()}: missing in {', '.join(missing)}")
+            continue
+        try:
+            contents = [path.read_bytes().decode("utf-8").replace("\r\n", "\n") for path in (desktop, android)]
+            if contents[0] != contents[1]:
+                issues.append(f"{rel.as_posix()}: content drift")
+        except (OSError, UnicodeError) as exc:
+            issues.append(f"{rel.as_posix()}: {type(exc).__name__}: {exc}")
+    results.append(CheckResult("android:core_parity", not issues,
+                               "; ".join(issues) if issues else "Shared frontend and Python core files match"))
     gradle = android_root / "android" / "app" / "build.gradle.kts"
     if not gradle.is_file():
         results.append(CheckResult("android:signing_guard", False, f"Missing {gradle}"))
@@ -197,7 +240,7 @@ def verify_release(
         results.extend(_check_zip_archive(zip_path, expected_version=version))
 
     if android_root is not None:
-        results.extend(_check_android_repo(android_root.resolve()))
+        results.extend(_check_android_repo(root, android_root.resolve()))
 
     return results
 

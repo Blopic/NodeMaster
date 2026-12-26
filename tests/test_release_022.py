@@ -112,11 +112,14 @@ def test_cdn_region_latency_applies_before_rank_pagination_and_delivery(tmp_path
         second = client.get("/api/nodes", params=filters | {"limit": 2, "offset": 2}).raise_for_status().json()
         assert first["total"] == second["total"] == 3
         assert first["regions"] == [{"country": "AU", "count": 1}, {"country": "HK", "count": 1}, {"country": "US", "count": 1}]
-        assert [row["host"] for row in first["items"] + second["items"]] == ["1.0.0.1", "1.0.0.8", "1.0.0.6"]
+        # B-06: per_region_limit respects explicit sort=latency ascending=True (1.0.0.3 @ 90ms beats 1.0.0.1 @ 100ms in HK).
+        assert [row["host"] for row in first["items"] + second["items"]] == ["1.0.0.3", "1.0.0.8", "1.0.0.6"]
         export = client.post("/api/export", json={"format": "txt", "addresses_only": True,
             "filters": filters}).raise_for_status()
-        assert export.text.splitlines() == ["1.0.0.1:443", "1.0.0.8:443", "1.0.0.6:443"]
+        assert export.text.splitlines() == ["1.0.0.3:443", "1.0.0.8:443", "1.0.0.6:443"]
         assert client.post("/api/nodes/retain", json={"filters": filters}).json()["kept"] == 3
+        score_ranked = client.get("/api/nodes", params=filters | {"sort": "score", "ascending": False}).raise_for_status().json()
+        assert [row["host"] for row in score_ranked["items"]] == ["1.0.0.6", "1.0.0.8", "1.0.0.1"]
 
         ranked = {key: filters[key] for key in ("region_latency_limits", "max_latency", "per_region_limit")}
         params = ranked | {"group": "cdn", "mode": "overall", "limit": 2}

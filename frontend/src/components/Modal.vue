@@ -2,17 +2,18 @@
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { X } from 'lucide-vue-next'
 
-defineProps<{ title: string; wide?: boolean; compact?: boolean }>()
+const props = withDefaults(defineProps<{ title: string; wide?: boolean; compact?: boolean; dismissible?: boolean }>(), {
+  dismissible: true,
+})
 const emit = defineEmits<{ close: [] }>()
 const dialog = ref<HTMLDialogElement>()
 let previousFocus: HTMLElement | null = null
 let pointerDownOnBackdrop = false
-let closed = false
+let unmounting = false
 
 function emitClose() {
-  if (closed) return
-  closed = true
-  emit('close')
+  // The parent may keep the dialog open while confirming unsaved changes.
+  if (!unmounting && props.dismissible) emit('close')
 }
 
 function onPointerDown(event: PointerEvent) {
@@ -35,6 +36,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  unmounting = true
   const el = dialog.value
   if (el?.open) {
     try { el.close() } catch { /* ignore */ }
@@ -58,7 +60,7 @@ onBeforeUnmount(() => {
     <div class="dialog-content">
       <header class="panel-heading">
         <h2>{{ title }}</h2>
-        <button type="button" class="button icon-button quiet" aria-label="关闭对话框" @click="emitClose">
+        <button type="button" class="button icon-button quiet" aria-label="关闭对话框" :disabled="!dismissible" @click="emitClose">
           <X :size="19" aria-hidden="true" />
         </button>
       </header>

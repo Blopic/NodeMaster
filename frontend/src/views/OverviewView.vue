@@ -7,7 +7,7 @@ import ExportDialog from '../components/ExportDialog.vue'
 import NodeDetail from '../components/NodeDetail.vue'
 import RegionLatencyInput from '../components/RegionLatencyInput.vue'
 import RelayCapabilities from '../components/RelayCapabilities.vue'
-import { copyText, copyableAddress, countryFilterKey, countryLabel, dateLabel, detectionLevelLabel, distinctAlternateLocation, errorMessage, filterParams, ipTypeLabel, ipTypes, isAbortError, isActive, locationLabel, locationSourceLabel, metric, networkWarningMessage, readFilterPreset, recommendationBadge, recommendationLabels, suggestionEmptyMessage, relayModeFilters, request, stateLabel, taskKinds, writeFilterPreset, type Filters, type NetworkNode, type RecommendationWeights, type RegionFilterDiagnostics, type SuggestionGroup, type SuggestionMode, type Summary, type Task } from '../api'
+import { copyText, copyableAddress, countryFilterKey, countryLabel, dateLabel, detectionLevelLabel, distinctAlternateLocation, errorMessage, filterParams, ipTypeLabel, ipTypes, isAbortError, isActive, localTimezoneLabel, locationLabel, locationSourceLabel, metric, networkWarningMessage, readFilterPreset, recommendationBadge, recommendationLabels, suggestionEmptyMessage, relayModeFilters, request, stateLabel, taskKinds, writeFilterPreset, type Filters, type NetworkNode, type RecommendationWeights, type RegionFilterDiagnostics, type SuggestionGroup, type SuggestionMode, type Summary, type Task } from '../api'
 
 const emit = defineEmits<{ nodes: [filters?: Record<string, string | boolean>]; task: [id: number]; import: [] }>()
 const stats = ref<Summary>()
@@ -84,11 +84,14 @@ function makeQuery() {
 }
 
 const applied = ref({ ...makeQuery(), offset: 0 })
-const hasUnappliedChanges = computed(() => {
-  if (restoringPresets.value || suggestionBusy.value) return false
-  const draft = makeQuery()
-  return draft.group === applied.value.group && JSON.stringify({ mode: draft.mode, filters: draft.filters }) !== JSON.stringify({ mode: applied.value.mode, filters: applied.value.filters })
-})
+function queryKey({ group, mode, filters }: ReturnType<typeof makeQuery>) {
+  return JSON.stringify({ group, mode, filters })
+}
+const draftKey = computed(() => queryKey(makeQuery()))
+const appliedKey = computed(() => queryKey(applied.value))
+const hasUnappliedChanges = computed(() => !restoringPresets.value && !suggestionBusy.value && draftKey.value !== appliedKey.value)
+let pendingQueryKey: string | undefined
+let initialQueryComplete = false
 
 const deliveryScopes = computed(() => [
   { label: '当前显示项（' + suggestions.value.length + ' 个）', selection: { recommendation: { ...applied.value, limit: pageSize.value } } },
@@ -101,7 +104,9 @@ const deliveryScopes = computed(() => [
 const view = new AbortController()
 let suggestionRequest: AbortController | undefined
 let timer = 0
+let autoRecommendTimer = 0
 let polling = false
+const tzLabel = localTimezoneLabel()
 
 const sum = (fn: (row: Summary['groups'][number]) => boolean) => stats.value?.groups.reduce((total, row) => total + (fn(row) ? row.count : 0), 0) ?? 0
 const total = computed(() => sum(() => true))
@@ -167,7 +172,7 @@ async function reload() {
   polling = true
   try {
     const options = { signal: view.signal }
-    const [summary, recent] = await Promise.all([request<Summary>('/api/summary', options), request<Task[]>('/api/tasks?summary=true', options)])
+    const [summary, recent] = await Promise.all([request<Summary>('/api/summary', options), request<Task[]>('/api/tasks?progress_only=true', options)])
     stats.value = summary
     tasks.value = recent
     error.value = ''
@@ -182,10 +187,11 @@ async function persistCurrentPreset(query: ReturnType<typeof makeQuery>) {
   catch (e) { if (group.value === query.group) presetError.value = errorMessage(e) }
 }
 
-async function recommend(query: typeof applied.value, nextPage: number) {
+async function recommend(query: typeof applied.value, nextPage: number, persist = false): Promise<boolean> {
   suggestionRequest?.abort()
   const controller = new AbortController()
   suggestionRequest = controller
+  pendingQueryKey = queryKey(query)
   suggestionBusy.value = true
   suggestionError.value = ''
   deliveryMessage.value = ''
@@ -195,8 +201,7 @@ async function recommend(query: typeof applied.value, nextPage: number) {
     if (!controller.signal.aborted) {
       const lastPage = Math.max(1, Math.ceil(data.total / data.page_size))
       if (nextPage > lastPage) {
-        void recommend({ ...query, offset: (lastPage - 1) * data.page_size }, lastPage)
-        return
+        return recommend({ ...query, offset: (lastPage - 1) * data.page_size }, lastPage, persist)
       }
       suggestions.value = data.items
       suggestionTotal.value = data.total
@@ -205,18 +210,59 @@ async function recommend(query: typeof applied.value, nextPage: number) {
       weights.value = data.weights
       filterDiagnostics.value = data.filter_diagnostics
       applied.value = query
+      initialQueryComplete = true
+      if (persist) void persistCurrentPreset(query)
+      return true
     }
-  } catch (e) { if (!controller.signal.aborted && !isAbortError(e)) { suggestionError.value = errorMessage(e); suggestions.value = [] } }
-  finally { if (!controller.signal.aborted) suggestionBusy.value = false }
+  } catch (e) {
+    if (!controller.signal.aborted && !isAbortError(e)) {
+      suggestionError.value = errorMessage(e)
+      if (query.group !== applied.value.group) { suggestions.value = []; suggestionTotal.value = 0 }
+    }
+  } finally {
+    if (suggestionRequest === controller) {
+      suggestionRequest = undefined
+      pendingQueryKey = undefined
+      suggestionBusy.value = false
+    }
+  }
+  return false
 }
 
 function applyRecommendations() {
+  window.clearTimeout(autoRecommendTimer)
   if (!filterForm.value || filterForm.value.reportValidity()) {
     const query = makeQuery()
-    void persistCurrentPreset(query)
-    void recommend({ ...query, offset: 0 }, 1)
+    if (pendingQueryKey !== draftKey.value) void recommend({ ...query, offset: 0 }, 1, true)
   }
 }
+
+function scheduleAutoRecommend() {
+  if (restoringPresets.value) return
+  window.clearTimeout(autoRecommendTimer)
+  if (pendingQueryKey === draftKey.value) return
+  suggestionRequest?.abort()
+  autoRecommendTimer = window.setTimeout(() => {
+    if (restoringPresets.value || view.signal.aborted) return
+    const query = makeQuery()
+    if (initialQueryComplete && draftKey.value === appliedKey.value) return
+    if (filterForm.value && !filterForm.value.checkValidity()) return
+    if (pendingQueryKey !== draftKey.value) void recommend({ ...query, offset: 0 }, 1, true)
+  }, 300)
+}
+
+async function openDelivery(kind: 'copy' | 'download') {
+  window.clearTimeout(autoRecommendTimer)
+  const query = makeQuery()
+  if (draftKey.value !== appliedKey.value) {
+    if (filterForm.value && !filterForm.value.reportValidity()) return
+    if (!(await recommend({ ...query, offset: 0 }, 1, true))) return
+    if (draftKey.value !== appliedKey.value || !suggestions.value.length) return
+  }
+  delivery.value = kind
+}
+
+watch(draftKey, scheduleAutoRecommend)
 
 function resetRecommendations() {
   Object.assign(presets[group.value], newPreset())
@@ -264,6 +310,7 @@ async function loadRegions(current: SuggestionGroup) {
 }
 
 watch(group, current => {
+  window.clearTimeout(autoRecommendTimer)
   void recommend({ ...makeQuery(), offset: 0 }, 1)
   void loadRegions(current)
 })
@@ -285,9 +332,8 @@ async function restorePreset(current: SuggestionGroup) {
 
 onMounted(async () => {
   document.addEventListener('visibilitychange', onVisibilityChange)
-  await reload()
-  if (view.signal.aborted) return
-  scheduleNextPoll()
+  void reload().finally(scheduleNextPoll)
+  void loadRegions(group.value)
   const restored = await Promise.allSettled(groups.map(restorePreset))
   const failure = restored.find(result => result.status === 'rejected')
   if (failure?.status === 'rejected') presetError.value = errorMessage(failure.reason)
@@ -295,7 +341,6 @@ onMounted(async () => {
   if (view.signal.aborted) return
   restoringPresets.value = false
   void recommend({ ...makeQuery(), offset: 0 }, 1)
-  void loadRegions(group.value)
 })
 
 onUnmounted(() => {
@@ -304,6 +349,7 @@ onUnmounted(() => {
   regionRequest?.abort()
   document.removeEventListener('visibilitychange', onVisibilityChange)
   window.clearTimeout(timer)
+  window.clearTimeout(autoRecommendTimer)
   window.clearTimeout(copyResetTimer)
 })
 </script>
@@ -356,7 +402,7 @@ onUnmounted(() => {
       </div>
       <dl class="overview-notes">
         <div><dt>通过节点平均延迟</dt><dd>{{ metric(average, ' ms') }}</dd></div>
-        <div><dt>最近检测（UTC+8）</dt><dd>{{ dateLabel(latest) }}</dd></div>
+        <div><dt>最近检测（{{ tzLabel }}）</dt><dd>{{ dateLabel(latest) }}</dd></div>
         <div>
           <dt>IP 风险参考分 ≥ 80</dt>
           <dd><button class="text-button" type="button" @click="emit('nodes', { min_quality_score: '80', enabled: 'true' })">{{ stats?.high_ip_quality ?? '—' }}</button></dd>
@@ -426,8 +472,8 @@ onUnmounted(() => {
         </button>
         <button type="submit" class="button primary" :disabled="suggestionBusy">筛选推荐</button>
         <button v-if="thresholdCount || filters.country.length || filters.ip_type.length || filters.relay_mode" type="button" class="button" :disabled="suggestionBusy" @click="resetRecommendations">重置</button>
-        <button type="button" class="button" :disabled="suggestionBusy || !suggestions.length" @click="delivery = 'copy'"><Copy :size="15" aria-hidden="true" /> 批量复制</button>
-        <button type="button" class="button" :disabled="suggestionBusy || !suggestions.length" @click="delivery = 'download'"><ArrowDownToLine :size="16" aria-hidden="true" /> 批量导出</button>
+        <button type="button" class="button" :disabled="suggestionBusy || !suggestions.length" @click="openDelivery('copy')"><Copy :size="15" aria-hidden="true" /> 批量复制</button>
+        <button type="button" class="button" :disabled="suggestionBusy || !suggestions.length" @click="openDelivery('download')"><ArrowDownToLine :size="16" aria-hidden="true" /> 批量导出</button>
       </div>
       <details>
         <summary>性能门槛与地区择优<span v-if="thresholdCount" class="filter-count">{{ thresholdCount }}</span></summary>
@@ -445,7 +491,7 @@ onUnmounted(() => {
     </form>
 
     <div v-if="hasUnappliedChanges" class="unapplied-hint" role="status">
-      <span>推荐筛选条件已修改，点击「筛选推荐」后生效并保存。</span>
+      <span>推荐筛选尚未生效。结果更新后会自动保存条件。</span>
       <button type="button" class="button primary compact-btn" @click="applyRecommendations">立即应用</button>
     </div>
 
@@ -554,5 +600,5 @@ onUnmounted(() => {
   </section>
 
   <ExportDialog v-if="delivery" :action="delivery" :scopes="deliveryScopes" :relay="applied.group === 'turn'" @close="delivery = undefined" @done="deliveryDone" />
-  <NodeDetail v-if="detail !== undefined" :id="detail" @close="detail = undefined" @quality-checked="showPage(page)" />
+  <NodeDetail v-if="detail !== undefined" :id="detail" @close="detail = undefined" @quality-checked="showPage(page)" @updated="showPage(page)" />
 </template>

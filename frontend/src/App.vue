@@ -1,16 +1,23 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onUnmounted, provide, ref, watch, type Component } from 'vue'
+import { nodeEditorKey, type NodeEditor } from './nodeEditor'
 import { Activity, CalendarClock, Database, LayoutDashboard, Monitor, Moon, Network, Plus, RefreshCw, Rss, Settings, Sun, Workflow } from 'lucide-vue-next'
 import { request, type NodeWorkspace } from './api'
 import { cycleThemeMode, setThemeMode, themeMode, type ThemeMode } from './theme'
 import ConfirmDialog from './components/ConfirmDialog.vue'
 import ImportDialog from './components/ImportDialog.vue'
 import OverviewView from './views/OverviewView.vue'
-import NodesView from './views/NodesView.vue'
-import TasksView from './views/TasksView.vue'
-import SourcesView from './views/SourcesView.vue'
-import SchedulesView from './views/SchedulesView.vue'
-import SettingsView from './views/SettingsView.vue'
+import ViewLoadError from './components/ViewLoadError.vue'
+
+function lazyView<T extends Component>(loader: () => Promise<{ default: T }>) {
+  return defineAsyncComponent<T>({ loader, errorComponent: ViewLoadError })
+}
+
+const NodesView = lazyView(() => import('./views/NodesView.vue'))
+const TasksView = lazyView(() => import('./views/TasksView.vue'))
+const SourcesView = lazyView(() => import('./views/SourcesView.vue'))
+const SchedulesView = lazyView(() => import('./views/SchedulesView.vue'))
+const SettingsView = lazyView(() => import('./views/SettingsView.vue'))
 
 const nav = [
   { id: 'overview', label: '工作台', shortLabel: '工作台', icon: LayoutDashboard, text: '查看节点状态、近期检测与优选结果。' },
@@ -20,7 +27,7 @@ const nav = [
   { id: 'schedules', label: '定时计划', shortLabel: '计划', icon: CalendarClock, text: '在本机服务运行期间定时刷新或检测。' },
   { id: 'settings', label: '设置', shortLabel: '设置', icon: Settings, text: '配置检测目标、评分权重、查询服务和代理出口。' },
 ] as const
-const bottomNav = nav.slice(0, 4)
+const bottomNav = [nav[0], nav[1], nav[2], nav[3], nav[5]] as const
 type Page = typeof nav[number]['id']
 
 const themeOptions: { value: ThemeMode; label: string; icon: typeof Monitor }[] = [
@@ -58,6 +65,8 @@ const revealTask = ref(focusId.value !== undefined)
 const nodePreset = ref<Record<string, string | boolean>>({})
 const nodeVersion = ref(0)
 const settingsDirty = ref(false)
+const nodeEditor: { current?: NodeEditor } = {}
+provide(nodeEditorKey, nodeEditor)
 const pendingNavigation = ref<(() => void) | null>(null)
 
 const importDefaultWorkspace = computed<NodeWorkspace>(() =>
@@ -82,7 +91,11 @@ function applyNavigate(id: Page, workspace: NodeWorkspace = 'cdn', taskId?: numb
   window.scrollTo(0, 0)
 }
 
-function guardSettingsLeave(action: () => void, targetPage: Page) {
+function guardLeave(action: () => void, targetPage: Page) {
+  if (nodeEditor.current?.hasChanges()) {
+    nodeEditor.current.requestLeave(action)
+    return
+  }
   if (page.value === 'settings' && targetPage !== 'settings' && settingsDirty.value) {
     pendingNavigation.value = action
     return
@@ -91,7 +104,7 @@ function guardSettingsLeave(action: () => void, targetPage: Page) {
 }
 
 function navigate(id: Page, workspace: NodeWorkspace = 'cdn', taskId?: number) {
-  guardSettingsLeave(() => applyNavigate(id, workspace, taskId), id)
+  guardLeave(() => applyNavigate(id, workspace, taskId), id)
 }
 
 function confirmLeaveSettings() {
@@ -108,7 +121,14 @@ function cancelLeaveSettings() {
   }
 }
 
-function syncPage() {
+function syncPage(event: HashChangeEvent) {
+  if (nodeEditor.current?.hasChanges()) {
+    // The browser already navigated. Restore the editor URL and keep the requested
+    // destination one step back until the user confirms the discard.
+    window.history.pushState(null, '', event.oldURL)
+    nodeEditor.current.requestLeave(() => window.history.back())
+    return
+  }
   const nextPage = fromHash()
   if (page.value === 'settings' && nextPage !== 'settings' && settingsDirty.value) {
     const targetHash = location.hash
@@ -140,24 +160,25 @@ function syncPageImmediate() {
 }
 
 function selectWorkspace(workspace: NodeWorkspace) {
-  nodePreset.value = {}
-  nodeVersion.value++
-  navigate('nodes', workspace)
+  guardLeave(() => {
+    nodePreset.value = {}
+    nodeVersion.value++
+    applyNavigate('nodes', workspace)
+  }, 'nodes')
 }
 function showNodes(filters: Record<string, string | boolean> = {}) {
-  nodePreset.value = filters
-  nodeVersion.value++
-  navigate('nodes', filters.group === 'turn' ? 'turn' : filters.protocol === 'cdn' ? 'cdn' : 'all')
-}
-function showTask(id: number) {
-  focusId.value = id
-  revealTask.value = false
-  navigate('tasks')
+  guardLeave(() => {
+    nodePreset.value = filters
+    nodeVersion.value++
+    applyNavigate('nodes', filters.group === 'turn' ? 'turn' : filters.protocol === 'cdn' ? 'cdn' : 'all')
+  }, 'nodes')
 }
 function focusTask(id: number) {
-  focusId.value = id
-  revealTask.value = true
-  navigate('tasks', 'cdn', id)
+  guardLeave(() => {
+    focusId.value = id
+    revealTask.value = true
+    applyNavigate('tasks', 'cdn', id)
+  }, 'tasks')
 }
 function clearTaskFocus() {
   if (taskFromHash() !== undefined) {
@@ -167,7 +188,7 @@ function clearTaskFocus() {
   }
 }
 function openImport(links = false) { importLinks.value = links; showImport.value = true }
-function sourcesImported(id: number) { showImport.value = false; showTask(id) }
+function sourcesImported(id: number) { showImport.value = false; focusTask(id) }
 function imported(report: { added: number; duplicates: number; restored: number; truncated?: number; task_id?: number; targetWorkspace?: NodeWorkspace }) {
   showImport.value = false
   const nextTarget = report.targetWorkspace ?? (page.value === 'nodes' ? nodeWorkspace.value : 'cdn')
@@ -183,7 +204,7 @@ async function health() {
   } catch { ready.value = false }
 }
 function onBeforeUnload(event: BeforeUnloadEvent) {
-  if (!settingsDirty.value) return
+  if (!settingsDirty.value && !nodeEditor.current?.hasChanges()) return
   event.preventDefault()
   event.returnValue = ''
 }
@@ -284,16 +305,6 @@ onUnmounted(() => {
           >
             <CalendarClock :size="19" aria-hidden="true" />
           </a>
-          <a
-            class="topbar-icon-link mobile-only"
-            href="#settings"
-            :aria-current="page === 'settings' ? 'page' : undefined"
-            aria-label="设置"
-            title="设置"
-            @click.prevent="navigate('settings')"
-          >
-            <Settings :size="19" aria-hidden="true" />
-          </a>
         </div>
       </header>
 
@@ -321,14 +332,14 @@ onUnmounted(() => {
           <span>{{ banner }}</span>
           <button type="button" class="button quiet compact-btn" aria-label="关闭提示" @click="banner = ''">关闭</button>
         </div>
-        <OverviewView v-if="page === 'overview'" @nodes="showNodes" @task="showTask" @import="openImport()" />
+        <OverviewView v-if="page === 'overview'" @nodes="showNodes" @task="focusTask" @import="openImport()" />
         <NodesView
           v-else-if="page === 'nodes'"
           :key="nodeWorkspace + ':' + nodeVersion"
           :preset="nodePreset"
           :workspace="nodeWorkspace"
           @workspace="selectWorkspace"
-          @task="showTask"
+          @task="focusTask"
           @focus-task="focusTask"
           @import="openImport()"
         />
@@ -339,8 +350,8 @@ onUnmounted(() => {
           @focus-task="focusTask"
           @clear-focus="clearTaskFocus"
         />
-        <SourcesView v-else-if="page === 'sources'" @task="showTask" @batch="openImport(true)" />
-        <SchedulesView v-else-if="page === 'schedules'" @task="showTask" @focus-task="focusTask" />
+        <SourcesView v-else-if="page === 'sources'" @task="focusTask" @batch="openImport(true)" />
+        <SchedulesView v-else-if="page === 'schedules'" @task="focusTask" @focus-task="focusTask" />
         <SettingsView v-else @dirty="settingsDirty = $event" />
       </div>
     </main>

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import math
 import os
+import re
 import sys
 from pathlib import Path
 from time import monotonic, sleep
@@ -62,8 +64,9 @@ def _pid_alive(pid: Any) -> bool:
 
 
 def _discover_runtime_url() -> str | None:
-    root = Path(__file__).resolve().parent.parent
-    directory = (root / os.environ.get("NODEMASTER_DATA_DIR", "runtime")).resolve()
+    from .config import resolve_data_dir
+
+    directory = resolve_data_dir()
     runtime_file = directory / ".runtime.json"
     if not runtime_file.is_file():
         return None
@@ -117,6 +120,34 @@ def _split_csv(value: str | None) -> list[str] | None:
         return None
     items = [item.strip() for item in value.split(",") if item.strip()]
     return items or None
+
+
+_NODE_SCHEME_RE = re.compile(r"(?i)(?:^|[\s,;'\"`(<])(?:turns?|stun):(?://)?[^\s]+")
+_STRUCTURED_NODE_PROTO_RE = re.compile(r'(?i)(?:"(?:protocol|type)"|\b(?:protocol|type))\s*[:=]\s*["\']?(?:turns?|stun)\b')
+
+
+def _infer_import_kind(raw: str, in_format: str) -> str:
+    """Infer whether an import payload is CDN endpoints or TURN/STUN nodes when --kind is omitted."""
+    if in_format == "cidr":
+        return "cdn"
+    if in_format in {"auto", "txt"} and ":" not in raw:
+        from .nodes import decode_b64
+        try:
+            if _NODE_SCHEME_RE.search(decode_b64(raw.strip().removeprefix("\ufeff"))):
+                return "nodes"
+        except ValueError:
+            pass  # Plain CDN addresses are not encoded subscriptions.
+    if _STRUCTURED_NODE_PROTO_RE.search(raw):
+        return "nodes"
+    lines = [line.strip() for line in raw.splitlines() if line.strip() and not line.strip().startswith("#")]
+    if lines and in_format in {"auto", "csv"}:
+        header = next(csv.reader([lines[0].removeprefix("\ufeff")[:8192]]), [])
+        if len(header) > 1 and {name.strip().lower() for name in header} & {"protocol", "type"}:
+            return "nodes"
+    for stripped in lines:
+        if _NODE_SCHEME_RE.search(stripped):
+            return "nodes"
+    return "cdn"
 
 
 def _read_text_file(path_str: str, encoding: str = "auto") -> str:
@@ -183,12 +214,25 @@ def _request_text(client: httpx.Client, method: str, path: str, **kwargs: Any) -
     return _request(client, method, path, **kwargs).text
 
 
-def _wait_task(client: httpx.Client, task_id: int, poll: float, timeout: float, *, quiet: bool = False) -> dict[str, Any]:
+def _wait_task(client: httpx.Client, task_id: int, poll: float, timeout: float, *,
+               quiet: bool = False, full: bool = False) -> dict[str, Any]:
     interval = max(0.05, poll)
-    deadline = monotonic() + max(1.0, timeout)
+    deadline = monotonic() + timeout
     last_marker: tuple[Any, ...] | None = None
+    state = "unknown"
+    path = f"/api/tasks/{task_id}"
+
+    def fetch(*, brief: bool) -> dict[str, Any]:
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise CliError(f"等待任务 #{task_id} 超时（当前状态：{state}），可用 task {task_id} 查询进度。", code=3)
+        limits = client.timeout.as_dict()
+        budget = httpx.Timeout(**{key: min(value, remaining) if value is not None else remaining
+                                  for key, value in limits.items()})
+        return _request_json(client, "GET", path, params={"progress_only": "true"} if brief else None, timeout=budget)
+
     while True:
-        task = _request_json(client, "GET", f"/api/tasks/{task_id}")
+        task = fetch(brief=True)
         state = task.get("state")
         marker = (state, task.get("done"), task.get("total"), task.get("succeeded"), task.get("failed"))
         if not quiet and marker != last_marker:
@@ -200,10 +244,9 @@ def _wait_task(client: httpx.Client, task_id: int, poll: float, timeout: float, 
             )
             last_marker = marker
         if state in TERMINAL_STATES:
-            return task
-        if monotonic() >= deadline:
-            raise CliError(f"等待任务 #{task_id} 超时（当前状态：{state}）", code=3)
-        sleep(min(interval, max(0.05, deadline - monotonic())))
+            # Older servers ignore progress_only and already return the full report.
+            return fetch(brief=False) if full and task.get("progress_only") else task
+        sleep(min(interval, max(0.0, deadline - monotonic())))
 
 
 def _copyable_address(item: dict[str, Any]) -> str:
@@ -340,7 +383,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_imp.add_argument("--file", required=True, help="输入文件路径，或 - 表示 stdin")
     p_imp.add_argument("--encoding", default="auto", help="本地文件编码（默认 auto：先 UTF-8-SIG，再回退 GB18030）")
     p_imp.add_argument("--links", action="store_true", help="按每行一个 HTTPS 直链批量添加来源")
-    p_imp.add_argument("--kind", choices=["cdn", "nodes"], default=None)
+    p_imp.add_argument("--kind", choices=["cdn", "nodes"], default=None,
+                       help="导入类型：cdn（优选 IP/域名）或 nodes（TURN/STUN）；省略时自动根据内容识别")
     p_imp.add_argument("--format", choices=["auto", "txt", "csv", "json", "yaml", "cidr"], default="auto", dest="in_format")
     p_imp.add_argument("--name", default="", help="来源名称或前缀")
     p_imp.add_argument("--wait", action="store_true", help="若触发刷新/检测任务则等待完成")
@@ -429,7 +473,7 @@ def _execute(args: argparse.Namespace, client: httpx.Client) -> int:
         if not args.wait:
             print(json.dumps(queued, ensure_ascii=False) if args.json else f"task_id={task_id}")
             return 0
-        task = _wait_task(client, task_id, args.poll, args.timeout, quiet=args.json)
+        task = _wait_task(client, task_id, args.poll, args.timeout, quiet=args.json, full=args.json)
         if args.json:
             print(json.dumps(task, ensure_ascii=False, indent=2))
         else:
@@ -446,7 +490,10 @@ def _execute(args: argparse.Namespace, client: httpx.Client) -> int:
             res = _request_json(client, "POST", f"/api/tasks/{args.id}/cancel")
             print(json.dumps(res, ensure_ascii=False) if args.json else f"task #{args.id}: cancelled")
             return 0
-        task = _wait_task(client, args.id, args.poll, args.timeout, quiet=args.json) if args.wait else _request_json(client, "GET", f"/api/tasks/{args.id}")
+        if args.wait:
+            task = _wait_task(client, args.id, args.poll, args.timeout, quiet=args.json, full=args.json)
+        else:
+            task = _request_json(client, "GET", f"/api/tasks/{args.id}", params=None if args.json else {"progress_only": "true"})
         if args.json:
             print(json.dumps(task, ensure_ascii=False, indent=2))
         else:
@@ -537,7 +584,7 @@ def _execute(args: argparse.Namespace, client: httpx.Client) -> int:
                 "name": args.name[:80],
             })
         else:
-            kind = args.kind or "nodes"
+            kind = args.kind or _infer_import_kind(raw, args.in_format)
             res = _request_json(client, "POST", "/api/import", json={
                 "content": raw,
                 "kind": kind,
@@ -545,7 +592,7 @@ def _execute(args: argparse.Namespace, client: httpx.Client) -> int:
                 "name": args.name or None,
             })
         task_id = res.get("task_id")
-        task = _wait_task(client, task_id, args.poll, args.timeout, quiet=args.json) if (args.wait and task_id) else None
+        task = _wait_task(client, task_id, args.poll, args.timeout, quiet=args.json, full=True) if (args.wait and task_id) else None
         if args.json:
             out = {**res, "task": task} if task is not None else res
             print(json.dumps(out, ensure_ascii=False, indent=2))
@@ -638,10 +685,12 @@ def run_cli(argv: list[str], *, client: httpx.Client | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
+        for key in ("http_timeout", "timeout", "poll"):
+            value = getattr(args, key, None)
+            if value is not None and (not math.isfinite(value) or value <= 0):
+                raise CliError(f"--{key.replace('_', '-')} 必须为大于 0 的有限数值。", code=2)
         if client is not None:
             return _execute(args, client)
-        if not math.isfinite(args.http_timeout) or args.http_timeout <= 0:
-            raise CliError("--http-timeout 必须为大于 0 的有限数值。", code=2)
         base_url = validate_base_url(args.base_url or default_base_url())
         timeout = httpx.Timeout(args.http_timeout, connect=min(10.0, args.http_timeout))
         with httpx.Client(base_url=base_url, trust_env=False, timeout=timeout,

@@ -10,16 +10,17 @@ import statistics
 from contextlib import suppress
 from functools import lru_cache
 from struct import error as StructError
-from time import perf_counter
+from time import monotonic, perf_counter
 from typing import Any
 from urllib.request import getproxies_environment
+from weakref import WeakKeyDictionary
 
 import h11
 from aioice import stun, turn
 
 from .config import Settings
 from .nodes import TURN_TYPES, Node, canonical_json, clean_host
-from .probe_proxy import (ProbeProxyError, close_probe_stream, direct_probe, local_probe_error,
+from .probe_proxy import (ProbeProxyError, close_probe_stream, direct_probe, http_proxy, local_probe_error,
                           open_probe_stream, open_udp_probe, settle_task)
 from .sources import fake_address
 from .turn_tcp import probe_tcp_peer, resolve_tcp_target, turn_tcp_sample
@@ -27,6 +28,79 @@ from .turn_tcp import probe_tcp_peer, resolve_tcp_target, turn_tcp_sample
 # These library loggers can include protocol attributes. Use our staged diagnostics instead.
 logging.getLogger("aioice.turn").setLevel(logging.WARNING)
 logging.getLogger("aioice.ice").setLevel(logging.WARNING)
+
+DNS_CACHE_TTL = 60.0
+DNS_CACHE_MAX = 1024
+_DNS_CACHE: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[tuple[str, int, int], tuple[float, Any, list[tuple[int, tuple[Any, ...]]]]]] = WeakKeyDictionary()
+_DNS_INFLIGHT: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[tuple[str, int, int], tuple[Any, asyncio.Task[list[tuple[int, tuple[Any, ...]]]]]]] = WeakKeyDictionary()
+
+
+def clear_dns_cache() -> None:
+    _DNS_CACHE.clear()
+    _DNS_INFLIGHT.clear()
+
+
+async def cached_getaddrinfo(
+    host: str,
+    port: int,
+    *,
+    family: int = socket.AF_UNSPEC,
+    socktype: int = socket.SOCK_STREAM,
+    timeout: float = 3.0,
+) -> list[tuple[int, tuple[Any, ...]]]:
+    """Short-TTL single-flight DNS resolver for probe targets."""
+    loop = asyncio.get_running_loop()
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        is_literal = False
+    else:
+        is_literal = True
+    if is_literal:
+        async with asyncio.timeout(timeout):
+            entries = await loop.getaddrinfo(host, port, family=family, type=socktype)
+        return list(dict.fromkeys((item[0], item[4]) for item in entries))
+
+    resolver = loop.getaddrinfo
+    key = (host.lower().rstrip("."), int(family), int(socktype))
+    now_mono = monotonic()
+    loop_cache = _DNS_CACHE.setdefault(loop, {})
+    cached = loop_cache.get(key)
+    if cached is not None and cached[0] > now_mono and cached[1] == resolver:
+        return [
+            (fam, (addr[0], port, *addr[2:]))
+            for fam, addr in cached[2]
+        ]
+    loop_inflight = _DNS_INFLIGHT.setdefault(loop, {})
+
+    async def _resolve() -> list[tuple[int, tuple[Any, ...]]]:
+        async with asyncio.timeout(timeout):
+            entries = await resolver(host, port, family=family, type=socktype)
+        normalized = list(dict.fromkeys((item[0], item[4]) for item in entries))
+        if normalized:
+            if len(loop_cache) >= DNS_CACHE_MAX:
+                loop_cache.pop(next(iter(loop_cache)), None)
+            loop_cache[key] = (monotonic() + DNS_CACHE_TTL, resolver, normalized)
+        return normalized
+
+    existing = loop_inflight.get(key)
+    if existing is not None and existing[0] == resolver and not existing[1].done():
+        task = existing[1]
+    else:
+        task = asyncio.create_task(_resolve())
+        loop_inflight[key] = (resolver, task)
+
+        def _cleanup(done: asyncio.Task[list[tuple[int, tuple[Any, ...]]]], m=loop_inflight, k=key, t=task) -> None:
+            cur = m.get(k)
+            if cur is not None and cur[1] is t:
+                m.pop(k, None)
+            if not done.cancelled():
+                done.exception()
+
+        task.add_done_callback(_cleanup)
+    async with asyncio.timeout(timeout):
+        raw = await asyncio.shield(task)
+    return [(fam, (addr[0], port, *addr[2:])) for fam, addr in raw]
 
 
 @lru_cache(maxsize=1)
@@ -116,7 +190,6 @@ async def cdn_sample(node: Node, settings: Settings, row: dict[str, Any], contex
         writer.write(http.send(request) + http.send(h11.EndOfMessage()))
         count = 0
         response_at = None
-        body_at = None
         download_limit = None
         request_deadline = start + settings.request_timeout
         async with asyncio.timeout(settings.request_timeout):
@@ -158,8 +231,6 @@ async def cdn_sample(node: Node, settings: Settings, row: dict[str, Any], contex
                         row["cdn_colo"] = match[1].decode("ascii")
                 response_at = perf_counter()
             elif isinstance(event, h11.Data):
-                if event.data and body_at is None:
-                    body_at = perf_counter()
                 count += min(len(event.data), settings.download_bytes - count)
                 if count >= settings.download_bytes:
                     download_limit = "bytes"
@@ -168,14 +239,18 @@ async def cdn_sample(node: Node, settings: Settings, row: dict[str, Any], contex
                 break
             elif event is h11.PAUSED or isinstance(event, h11.ConnectionClosed):
                 raise h11.RemoteProtocolError("HTTP response did not finish")
-        download_ms = (perf_counter() - body_at) * 1000 if body_at is not None else 0
+        download_ms = (perf_counter() - response_at) * 1000 if count and response_at is not None else 0
         latency_key = "tcp_ms" if settings.latency_metric == "tcp" else "ttfb_ms"
+        if count == 0 and settings.download_bytes > 0:
+            row.update(stage="http_complete", error="empty_body", http_ms=milliseconds(start),
+                       download_bytes=0, download_ms=0, latency_ms=row.get(latency_key))
+            return False
         row.update(stage="http_complete", http_ms=milliseconds(start), download_bytes=count,
                    download_ms=round(download_ms, 2), latency_ms=row.get(latency_key))
         if download_limit:
             row["download_limit"] = download_limit
         # A one-millisecond floor avoids unstable rates for very small in-memory fixtures.
-        if count and body_at is not None:
+        if count and response_at is not None:
             row["speed_mbps"] = round(count * 8 / max(1, download_ms) / 1_000, 3)
         return True
     finally:
@@ -294,11 +369,10 @@ class RelayReceiver(asyncio.DatagramProtocol):
 
 
 async def relay_peer(host: str, port: int, timeout: float, family: int = socket.AF_UNSPEC) -> tuple[str, int]:
-    async with asyncio.timeout(timeout):
-        addresses = await asyncio.get_running_loop().getaddrinfo(host, port, family=family, type=socket.SOCK_DGRAM)
-    if not addresses:
+    choices = await cached_getaddrinfo(host, port, family=family, socktype=socket.SOCK_DGRAM, timeout=timeout)
+    if not choices:
         raise socket.gaierror(socket.EAI_NONAME, "No UDP peer addresses resolved")
-    address = addresses[0][4]
+    address = choices[0][1]
     peer_ip = ipaddress.ip_address(address[0])
     if peer_ip.is_multicast or peer_ip.is_unspecified or peer_ip.is_link_local:
         raise ValueError("Invalid UDP verification peer")
@@ -410,12 +484,11 @@ async def turn_sample(node: Node, settings: Settings, level: str, row: dict[str,
     family = {"4": socket.AF_INET, "6": socket.AF_INET6}.get(str(ipv), socket.AF_UNSPEC)
     row["stage"] = "dns"
     start = perf_counter()
-    async with asyncio.timeout(settings.connect_timeout):
-        addresses = await loop.getaddrinfo(
-            node.host, node.port, family=family,
-            type=socket.SOCK_STREAM if (not udp or use_tcp_relay) else socket.SOCK_DGRAM,
-        )
-    choices = list(dict.fromkeys((item[0], item[4]) for item in addresses))
+    choices = await cached_getaddrinfo(
+        node.host, node.port, family=family,
+        socktype=socket.SOCK_STREAM if (not udp or use_tcp_relay) else socket.SOCK_DGRAM,
+        timeout=settings.connect_timeout,
+    )
     if not choices:
         raise socket.gaierror(socket.EAI_NONAME, "No node addresses resolved")
     family, address = choices[attempt % len(choices)]
@@ -460,6 +533,7 @@ async def turn_sample(node: Node, settings: Settings, level: str, row: dict[str,
     observed = ObservedUdp if udp else ObservedTcp
     protocol = observed((ip, node.port), node.config.get("username"), node.config.get("password"), 60, 30, observed=row)
     transport = None
+    proxy_writer = None
     sock = None
     try:
         if udp:
@@ -467,25 +541,59 @@ async def turn_sample(node: Node, settings: Settings, level: str, row: dict[str,
             transport, _ = await open_udp_probe(lambda: protocol, (ip, node.port), family,
                                                 force_direct=settings.cdn_direct_probe)
         else:
-            row["stage"] = "tcp"
-            sock = socket.socket(family, socket.SOCK_STREAM)
-            sock.setblocking(False)
-            start = perf_counter()
-            async with asyncio.timeout(settings.connect_timeout):
-                await loop.sock_connect(sock, address)
-            row.update(tcp_ms=milliseconds(start), endpoint_reachable=(node.transport != "tls"))
-            if node.transport == "tls":
-                row["stage"] = "tls"
-                sni = clean_host(node.config.get("sni") or node.config.get("servername") or node.host)
+            proxies = getproxies_environment()
+            via_proxy = (not settings.cdn_direct_probe) and bool(http_proxy(proxies)) and not direct_probe(ip, node.port, proxies)
+            if via_proxy:
+                try:
+                    row["stage"] = "tcp"
+                    start = perf_counter()
+                    async with asyncio.timeout(settings.connect_timeout):
+                        reader, proxy_writer = await open_probe_stream(ip, node.port, force_direct=False)
+                    row.update(tcp_ms=milliseconds(start), endpoint_reachable=(node.transport != "tls"))
+                    if node.transport == "tls":
+                        row["stage"] = "tls"
+                        sni = clean_host(node.config.get("sni") or node.config.get("servername") or node.host)
+                        start = perf_counter()
+                        async with asyncio.timeout(settings.connect_timeout):
+                            await proxy_writer.start_tls(
+                                context or default_tls_context(),
+                                server_hostname=sni,
+                                ssl_handshake_timeout=settings.connect_timeout,
+                            )
+                        row.update(tls_ms=milliseconds(start), endpoint_reachable=True)
+                    # Keep proxy_writer referenced until transport.close() in finally so Python 3.13's
+                    # StreamWriter.__del__ does not close the underlying transport while protocol owns it.
+                    transport = proxy_writer.transport
+                    buffered = bytes(getattr(reader, "_buffer", b""))
+                    transport.set_protocol(protocol)
+                    protocol.connection_made(transport)
+                    if buffered:
+                        protocol.data_received(buffered)
+                except BaseException:
+                    if proxy_writer is not None and transport is None:
+                        await close_probe_stream(proxy_writer)
+                        proxy_writer = None
+                    raise
+            else:
+                row["stage"] = "tcp"
+                sock = socket.socket(family, socket.SOCK_STREAM)
+                sock.setblocking(False)
                 start = perf_counter()
                 async with asyncio.timeout(settings.connect_timeout):
-                    transport, _ = await loop.create_connection(lambda: protocol, sock=sock,
-                        ssl=context or default_tls_context(), server_hostname=sni,
-                        ssl_handshake_timeout=settings.connect_timeout)
-                row.update(tls_ms=milliseconds(start), endpoint_reachable=True)
-            else:
-                transport, _ = await loop.create_connection(lambda: protocol, sock=sock)
-            sock = None
+                    await loop.sock_connect(sock, address)
+                row.update(tcp_ms=milliseconds(start), endpoint_reachable=(node.transport != "tls"))
+                if node.transport == "tls":
+                    row["stage"] = "tls"
+                    sni = clean_host(node.config.get("sni") or node.config.get("servername") or node.host)
+                    start = perf_counter()
+                    async with asyncio.timeout(settings.connect_timeout):
+                        transport, _ = await loop.create_connection(lambda: protocol, sock=sock,
+                            ssl=context or default_tls_context(), server_hostname=sni,
+                            ssl_handshake_timeout=settings.connect_timeout)
+                    row.update(tls_ms=milliseconds(start), endpoint_reachable=True)
+                else:
+                    transport, _ = await loop.create_connection(lambda: protocol, sock=sock)
+                sock = None
         row["stage"] = "binding"
         start = perf_counter()
         binding = stun.Message(stun.Method.BINDING, stun.Class.REQUEST)

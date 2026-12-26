@@ -14,18 +14,16 @@ from scripts.package_windows_zip import (
 from scripts.verify_release import verify_release
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-IGNORED_DIRS = {".git", ".venv", "node_modules", "__pycache__", ".pytest_cache", "runtime", ".mcp-trash"}
+IGNORED_DIRS = {".git", ".venv", ".venv.backup", "node_modules", "__pycache__", ".pytest_cache", "runtime", ".mcp-trash"}
 ERRORLEVEL_NUM_RE = re.compile(r"\berrorlevel\s+\d+\b", re.IGNORECASE)
 IF_ERRORLEVEL_RE = re.compile(r"\bif\s+(?:not\s+)?errorlevel\b", re.IGNORECASE)
 
 
 def _iter_repo_batch_files(root: Path) -> list[Path]:
     found: list[Path] = []
-    for path in root.rglob("*"):
-        if any(part in IGNORED_DIRS for part in path.relative_to(root).parts):
-            continue
-        if path.is_file() and path.suffix.lower() in {".bat", ".cmd"}:
-            found.append(path)
+    for folder, directories, files in os.walk(root):
+        directories[:] = [name for name in directories if name.lower() not in IGNORED_DIRS]
+        found.extend(Path(folder) / name for name in files if name.lower().endswith((".bat", ".cmd")))
     return sorted(found)
 
 
@@ -198,3 +196,184 @@ def test_version_consistency_check_and_verify_release(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="Version mismatch"):
         check_version_consistency(aligned, tmp_path / "NodeMaster-v0.3.9-windows.zip")
     assert check_version_consistency(aligned, tmp_path / "NodeMaster-v0.3.7-windows.zip") == "0.3.7"
+
+
+def test_launcher_preserves_incompatible_environment():
+    script = (REPO_ROOT / "run.bat").read_text("utf-8").lower()
+    assert "rmdir /s" not in script
+    assert 'ren ".venv" ".venv.backup"' in script
+    assert script.index(":create_venv\n") < script.index('ren ".venv"') < script.index("-m venv .venv")
+
+
+@pytest.mark.parametrize("corrupt", ["archive", "checksum", "encoding"])
+def test_invalid_release_inputs_return_failed_checks_instead_of_tracebacks(tmp_path, corrupt):
+    target = tmp_path / "test.zip"
+    if corrupt == "archive":
+        target.write_bytes(b"incomplete")
+    else:
+        with zipfile.ZipFile(target, "w") as zf:
+            zf.writestr("nodemaster/static/index.html", "<html></html>")
+        (tmp_path / "test.zip.sha256").write_bytes(b"" if corrupt == "checksum" else bytes([255, 254]))
+    key = "zip_archive" if corrupt == "archive" else "zip_sha256"
+    assert any(item.name == key and not item.ok for item in verify_release(REPO_ROOT, zip_path=target))
+
+
+def test_zip_build_failure_does_not_replace_previous_release(tmp_path, monkeypatch):
+    repo = _stage_minimal_repo(tmp_path / "repo")
+    target = tmp_path / "release.zip"
+    target.write_bytes(b"previous-build")
+
+    def fail(*args, **kwargs):
+        raise OSError("simulated disk failure")
+
+    monkeypatch.setattr(zipfile.ZipFile, "writestr", fail)
+    with pytest.raises(OSError, match="simulated disk failure"):
+        build_windows_zip(repo, target)
+    assert target.read_bytes() == b"previous-build"
+    assert set(tmp_path.iterdir()) == {repo, target}
+
+
+def test_packager_and_verifier_detect_missing_frontend_assets(tmp_path):
+    repo = _stage_minimal_repo(tmp_path / "repo")
+    html = '<script type="module" src="/assets/missing.js?v=1"></script><link href="./assets/absent.css" rel="stylesheet">'
+    (repo / "nodemaster/static/index.html").write_text(html, "utf-8")
+    target = tmp_path / "broken.zip"
+    with pytest.raises(FileNotFoundError, match="missing.js"):
+        build_windows_zip(repo, target, allow_stale_static=True)
+    with zipfile.ZipFile(target, "w") as zf:
+        zf.writestr("NodeMaster/nodemaster/static/index.html", html)
+    assert any(item.name == "zip_archive" and not item.ok and "absent.css" in item.detail
+               for item in verify_release(repo, zip_path=target))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows command processor required")
+@pytest.mark.parametrize("existing_backup", [False, True])
+def test_launcher_rebuild_never_overwrites_environments(tmp_path, existing_backup):
+    import subprocess
+
+    staged = tmp_path / "test with spaces!"
+    staged.mkdir()
+    shutil.copyfile(REPO_ROOT / "run.bat", staged / "run.bat")
+    broken, backup = staged / ".venv", staged / ".venv.backup"
+    broken.mkdir()
+    (broken / "original.txt").write_text("keep", encoding="utf-8")
+    if existing_backup:
+        backup.mkdir()
+        (backup / "original.txt").write_text("older", encoding="utf-8")
+    # Only the local stub is discoverable. The simulated venv creation always fails.
+    (staged / "py.cmd").write_text('@echo off\nif "%~2"=="-m" exit /b 19\nexit /b 0\n', encoding="ascii")
+    result = subprocess.run([os.environ["COMSPEC"], "/d", "/c", "run.bat"], cwd=staged,
+                            env={**os.environ, "PATH": str(staged), "NODEMASTER_NO_PAUSE": "1"},
+                            capture_output=True, timeout=10)
+    assert result.returncode == (1 if existing_backup else 19), (result.stdout, result.stderr)
+    assert (backup / "original.txt").read_text("utf-8") == ("older" if existing_backup else "keep")
+    if existing_backup:
+        assert (broken / "original.txt").read_text("utf-8") == "keep"
+
+
+def test_batch_scan_excludes_broken_venv_backups(tmp_path):
+    root = tmp_path / "repo"
+    for folder in (".venv", ".venv.backup", "tools"):
+        scripts = root / folder / "Scripts"
+        scripts.mkdir(parents=True)
+        (scripts / "activate.bat").write_text("placeholder", encoding="utf8")
+    assert _iter_repo_batch_files(root) == [root / "tools/Scripts/activate.bat"]
+
+
+@pytest.mark.parametrize("previous", [False, True])
+@pytest.mark.parametrize("failure", ["stage", "publish"])
+def test_zip_and_checksum_recover_from_write_failure(tmp_path, monkeypatch, previous, failure):
+    import sys
+    from scripts.package_windows_zip import main
+
+    repo = _stage_minimal_repo(tmp_path / "repo")
+    output = tmp_path / "release.zip"
+    checksum = tmp_path / "release.zip.sha256"
+    if previous:
+        output.write_bytes(b"last good archive")
+        checksum.write_bytes(b"last good checksum")
+    replace = Path.replace
+    write_text = Path.write_text
+
+    def fail_checksum_replace(self, target):
+        if Path(target) == checksum and self.name == checksum.name:
+            raise OSError("simulated checksum publication failure")
+        return replace(self, target)
+
+    def fail_checksum_write(self, *args, **kwargs):
+        if self.name == checksum.name:
+            raise OSError("simulated checksum write failure")
+        return write_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(sys, "argv", ["package", "--repo-root", str(repo), "--output", str(output), "--sha256"])
+    if failure == "publish":
+        monkeypatch.setattr(Path, "replace", fail_checksum_replace)
+    else:
+        monkeypatch.setattr(Path, "write_text", fail_checksum_write)
+    with pytest.raises(OSError, match="simulated checksum"):
+        main()
+    assert output.exists() == checksum.exists() == previous
+    if previous:
+        assert output.read_bytes() == b"last good archive"
+        assert checksum.read_bytes() == b"last good checksum"
+    assert not list(tmp_path.glob(".nodemaster-*"))
+
+
+def test_rebuilding_without_sha_flag_does_not_leave_an_old_checksum(tmp_path, monkeypatch):
+    import hashlib
+    import sys
+    from scripts.package_windows_zip import main
+
+    root = _stage_minimal_repo(tmp_path / "repo")
+    target = tmp_path / "release.zip"
+    checksum = tmp_path / "release.zip.sha256"
+    target.write_bytes(b"old archive")
+    checksum.write_bytes(b"old digest")
+    monkeypatch.setattr(sys, "argv", ["package", "--repo-root", str(root), "--output", str(target)])
+    assert main() == 0
+    assert checksum.read_text("utf-8").split() == [hashlib.sha256(target.read_bytes()).hexdigest(), target.name]
+
+
+def test_rollback_failure_preserves_previous_checksum_and_blocks_verification(tmp_path, monkeypatch):
+    root = _stage_minimal_repo(tmp_path / "repo")
+    target = tmp_path / "release.zip"
+    checksum = tmp_path / "release.zip.sha256"
+    build_windows_zip(root, target, write_checksum=True)
+    old_archive, old_digest = target.read_bytes(), checksum.read_bytes()
+    (root / "README.md").write_text("new build", encoding="utf8")
+    replace = Path.replace
+
+    def locked(self, dest):
+        if dest == checksum:
+            raise PermissionError("checksum destination locked")
+        return replace(self, dest)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", locked)
+        with pytest.raises(PermissionError):
+            build_windows_zip(root, target, write_checksum=True)
+    assert target.read_bytes() == old_archive
+    assert (tmp_path / ".release.zip.publishing/previous.sha256").read_bytes() == old_digest
+    assert any(c.name == "zip_archive" and not c.ok for c in verify_release(root, zip_path=target))
+    with pytest.raises(FileExistsError):
+        build_windows_zip(root, target, write_checksum=True)
+
+
+def test_packager_and_verifier_check_lazy_pages_without_preloading_them(tmp_path):
+    repo = _stage_minimal_repo(tmp_path / "repo")
+    html = ('<script type="module" src="/assets/entry.js"></script>'
+            '<meta name="nodemaster-asset" content="/assets/TasksView.js">')
+    web = repo / "nodemaster/static"
+    (web / "assets").mkdir()
+    (web / "index.html").write_text(html, "utf-8")
+    (web / "assets/entry.js").write_text('import("./TasksView.js")', "utf-8")
+    target = tmp_path / "missing-page.zip"
+    with pytest.raises(FileNotFoundError, match="TasksView.js"):
+        build_windows_zip(repo, target, allow_stale_static=True)
+    with zipfile.ZipFile(target, "w") as zf:
+        zf.writestr("NodeMaster/nodemaster/static/index.html", html)
+        zf.writestr("NodeMaster/nodemaster/static/assets/entry.js", 'import("./TasksView.js")')
+    assert any(item.name == "zip_archive" and not item.ok and "TasksView.js" in item.detail
+               for item in verify_release(repo, zip_path=target))
+    (web / "assets/TasksView.js").write_text("export default {}", "utf-8")
+    assert "NodeMaster/nodemaster/static/assets/TasksView.js" in build_windows_zip(repo, target)

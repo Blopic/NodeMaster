@@ -42,22 +42,25 @@ def test_pagination_total_for_full_short_empty_and_unbounded_pages(tmp_path):
         assert [item["id"] for item in listing["items"]] == expected
 
 
-def test_post_filtered_negative_offset_is_clamped_to_first_page(tmp_path, monkeypatch):
+def test_post_filtered_negative_offset_is_clamped_to_first_page(tmp_path):
     store = Store(tmp_path)
     store.initialize()
     ids = store.import_nodes([
         parse_one(f"turn://node{i}.example.test:3478", "turn") for i in range(3)
     ])["ids"]
 
-    def relay_capabilities(node_ids, connection=None):
-        return {node_id: {"udp": {"mode": "echo", "status": "passed"}}
-                for node_id in node_ids}
-
-    monkeypatch.setattr(store, "relay_capabilities", relay_capabilities)
+    task_id = store.create_task("detect", {})
+    store.save_results_batch([(node_id, task_id, {
+        "scope": "turn:relay", "level": "full", "status": "passed",
+        "data": {"target": {"relay_mode": "echo"}, "samples": []},
+    }) for node_id in ids])
+    store.finish_task(task_id, "completed", {})
     listing = store.list_nodes({"relay_mode": "echo"}, limit=2, offset=-1)
 
     assert listing["total"] == 3
     assert [item["id"] for item in listing["items"]] == ids[::-1][:2]
+    filtered = store.list_nodes({"relay_mode": "echo", "per_region_limit": 3}, limit=2, offset=-1)
+    assert [item["id"] for item in filtered["items"]] == ids[::-1][:2]
 
 
 def test_relay_history_fetches_only_latest_completed_rows_per_transport(tmp_path):

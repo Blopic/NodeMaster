@@ -66,7 +66,7 @@ export interface Task {
   done: number
   succeeded: number
   failed: number
-  report: { comparison?: ChangeSummary[]; results?: Record<string, unknown>[]; details?: Record<string, unknown>[]; auto_disabled?: number[]; message?: string; reason?: string;
+  report: { comparison?: ChangeSummary[]; results?: Record<string, unknown>[]; results_omitted?: boolean; results_count?: number; details?: Record<string, unknown>[]; auto_disabled?: number[]; message?: string; reason?: string;
     quality_summary?: { processed: number; updated: number; cached: number; calls: number; warnings: { ip?: string; host?: string; provider?: string; status: string }[] } } | null
   events?: TaskEvent[]
 }
@@ -79,6 +79,9 @@ export interface Schedule {
   cron: string | null
   enabled: boolean | number
   options: JobOptions
+  last_run_at?: string | null
+  last_task_id?: number | null
+  next_run_at?: string | null
 }
 
 export interface Source {
@@ -93,6 +96,12 @@ export interface Source {
   status: string | null
   report: { added?: number; duplicates?: number; restored?: number; excluded?: number; missing?: number; truncated?: number; message?: string; reason?: string; http_status?: number; unchanged?: boolean; eliminated?: number } | null
   node_count: number
+}
+
+export interface SourceDetail extends Source {
+  input_preview: string
+  input_lines: number
+  input_chars: number
 }
 
 export interface Metrics {
@@ -135,7 +144,7 @@ export interface NetworkNode extends Metrics {
   created: string
   enabled: number
   source_names: string[]
-  last_available: string | null
+  last_available?: string | null
   rank: number | null
   quality_score: number | null
   location: Location | null
@@ -333,6 +342,7 @@ export function distinctAlternateLocation(primary?: Location | null, alternate?:
   return primary && withoutColo(primary) === withoutColo(alternate) ? null : alternate
 }
 const diagnosticLabels: Record<string, string> = {
+  node_changed: '测速期间节点已变更或移出，本次结果已跳过',
   timeout: '连接或响应超时', tcp_timeout: 'TCP 建连超时', tls_timeout: 'TLS 握手超时', http_timeout: 'HTTP 响应超时',
   dns_failed: '域名解析失败', tls_certificate: '证书校验失败', tls_failed: 'TLS 握手失败',
   timeout_cooldown: '服务连续超时，已暂时冷却',
@@ -396,7 +406,36 @@ export function detectionLevelLabel(level: string | null, relayMode?: unknown) {
 export const protocolLabel = (value: string) => value === 'cdn' ? 'CDN 候选' : value.toUpperCase()
 export const isActive = (value: Task | string) => ['queued', 'running'].includes(typeof value === 'string' ? value : value.state)
 export const errorMessage = (value: unknown) => value instanceof Error ? value.message : '无法完成请求，请重试。'
-export const dateLabel = (value?: string | null) => value ? new Date(value).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) : '—'
+export const dateLabel = (value?: string | null) => value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '—'
+
+export function localTimezoneLabel(date = new Date()): string {
+  const offsetMin = -date.getTimezoneOffset()
+  if (offsetMin === 0) return 'UTC'
+  const sign = offsetMin > 0 ? '+' : '-'
+  const abs = Math.abs(offsetMin)
+  const hours = Math.floor(abs / 60)
+  const mins = abs % 60
+  return mins ? `UTC${sign}${hours}:${String(mins).padStart(2, '0')}` : `UTC${sign}${hours}`
+}
+
+export function localDayRangeIso(dateStr: string, addDays = 0): string {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr.trim())
+  if (!match) return new Date(dateStr).toISOString().replace('Z', '+00:00')
+  const dt = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]) + addDays, 0, 0, 0, 0)
+  return dt.toISOString().replace('Z', '+00:00')
+}
+
+export function formatDuration(totalSeconds: number): string {
+  const sec = Math.max(0, Math.round(totalSeconds))
+  if (sec < 60) return `${sec}s`
+  const mins = Math.floor(sec / 60)
+  const remSec = sec % 60
+  if (mins < 60) return `${mins}m ${String(remSec).padStart(2, '0')}s`
+  const hours = Math.floor(mins / 60)
+  const remMins = mins % 60
+  return `${hours}h ${String(remMins).padStart(2, '0')}m`
+}
+
 export const metric = (value?: number | null, unit = '') => value == null ? '—' : String(Number(value.toFixed(1))) + unit
 
 export const formatBytes = (bytes?: number | null) => {
@@ -508,13 +547,14 @@ export function writeFilterPreset(path: string, preset: { filters: Filters; mode
   })
 }
 
-export function fetchExport(body: unknown) {
-  return response('/api/export', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+export function fetchExport(body: unknown, signal?: AbortSignal) {
+  return response('/api/export', { method: 'POST', signal, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
 }
 
 interface AndroidBridge {
-  copyText?: (text: string) => void
+  copyText?: (text: string) => boolean | void
   saveTextFile?: (filename: string, content: string, mimeType: string) => void
+  saveTextFileWithResult?: (id: string, filename: string, content: string, mimeType: string) => void
   exportAppLog?: () => void
 }
 
@@ -527,7 +567,7 @@ export async function copyText(text: string) {
   const bridge = getAndroidBridge()
   if (bridge?.copyText) {
     try {
-      bridge.copyText(text)
+      if (bridge.copyText(text) === false) throw new Error()
       return
     } catch {
       throw new Error('无法写入系统剪贴板，请重试。')
@@ -540,20 +580,69 @@ export async function copyText(text: string) {
   }
 }
 
-export async function downloadExport(result: Response) {
+let saveSequence = 0
+function saveNative(start: (id: string) => void, signal?: AbortSignal) {
+  const id = Date.now() + '-' + ++saveSequence
+  return new Promise<'saved' | 'cancelled'>((resolve, reject) => {
+    function cleanup() {
+      window.removeEventListener('nodemaster-save-result', receive)
+      signal?.removeEventListener('abort', cancel)
+      clearTimeout(timeout)
+    }
+    function cancel() {
+      cleanup()
+      reject(new DOMException('操作已取消', 'AbortError'))
+    }
+    function receive(event: Event) {
+      const detail = (event as CustomEvent<{ id: string; status: string }>).detail
+      if (detail?.id !== id) return
+      event.preventDefault() // Let the native side know that this page handled the result.
+      cleanup()
+      if (detail.status === 'saved' || detail.status === 'cancelled') resolve(detail.status)
+      else if (detail.status === 'busy') reject(new Error('请先完成已打开的保存操作。'))
+      else reject(new Error('文件保存失败，请检查保存位置和可用空间后重试。'))
+    }
+    const timeout = setTimeout(() => {
+      cleanup()
+      reject(new Error('尚未收到系统保存结果，请先检查目标文件。'))
+    }, 5 * 60_000)
+    window.addEventListener('nodemaster-save-result', receive)
+    signal?.addEventListener('abort', cancel, { once: true })
+    if (signal?.aborted) return cancel()
+    try { start(id) } catch {
+      cleanup()
+      reject(new Error('无法打开系统保存窗口，请重试。'))
+    }
+  })
+}
+
+export async function downloadExport(result: Response, signal?: AbortSignal, onCommit?: () => void) {
   const filename = /filename="([^"]+)"/.exec(result.headers.get('Content-Disposition') ?? '')?.[1] ?? 'nodemaster.txt'
   const mimeType = (result.headers.get('Content-Type') ?? 'text/plain').split(';', 1)[0].trim() || 'text/plain'
   const bridge = getAndroidBridge()
-  if (bridge?.saveTextFile) {
-    bridge.saveTextFile(filename, await result.text(), mimeType)
-    return
+  if (bridge?.saveTextFileWithResult || bridge?.saveTextFile) {
+    const text = await result.text()
+    if (signal?.aborted) throw new DOMException('操作已取消', 'AbortError')
+    onCommit?.()
+    if (bridge.saveTextFileWithResult) {
+      return saveNative(id => bridge.saveTextFileWithResult!(id, filename, text, mimeType), signal)
+    }
+    bridge.saveTextFile!(filename, text, mimeType)
+    return 'requested' as const
   }
-  const url = URL.createObjectURL(await result.blob())
-  const link = document.createElement('a')
-  link.href = url
-  link.download = filename
-  link.click()
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+  const blob = await result.blob()
+  if (signal?.aborted) throw new DOMException('操作已取消', 'AbortError')
+  onCommit?.()
+  const url = URL.createObjectURL(blob)
+  try {
+    const link = document.createElement('a')
+    link.href = url
+    link.download = filename
+    link.click()
+    return 'downloaded' as const
+  } finally {
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
 }
 
 export async function exportAppLogs() {

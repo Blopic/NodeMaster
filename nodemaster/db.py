@@ -97,4 +97,49 @@ SCHEMA = (
     );
     CREATE INDEX gist_active_node ON gist_active(node_id);
     """,
+    """
+    ALTER TABLE results ADD COLUMN proxy_suspected INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE results ADD COLUMN relay_mode TEXT;
+    UPDATE results SET proxy_suspected = 1
+    WHERE EXISTS (
+        SELECT 1 FROM json_each(results.data, '$.samples') s
+        WHERE s.type = 'object'
+          AND json_extract(s.value, '$.success') = 1
+          AND (
+              json_extract(s.value, '$.proxy_suspected') = 1
+              OR (
+                  json_type(s.value, '$.tcp_ms') IN ('integer', 'real')
+                  AND json_type(s.value, '$.tls_ms') IN ('integer', 'real')
+                  AND json_extract(s.value, '$.tcp_ms') < 3.0
+                  AND json_extract(s.value, '$.tls_ms') > 50.0
+              )
+          )
+    );
+    UPDATE results SET relay_mode = json_extract(data, '$.target.relay_mode')
+    WHERE level = 'full' AND json_type(data, '$.target.relay_mode') = 'text';
+    CREATE TABLE IF NOT EXISTS ip_locations (
+        ip TEXT PRIMARY KEY,
+        provider TEXT NOT NULL,
+        country_code TEXT NOT NULL,
+        region TEXT,
+        city TEXT,
+        location_json TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS _meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS nodes_active_proto_en_id ON nodes (deleted, protocol, enabled, id);
+    CREATE INDEX IF NOT EXISTS nodes_latest_id ON nodes (latest_id) WHERE latest_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS results_node_level_id ON results (node_id, level, id DESC, task_id, relay_mode);
+    CREATE INDEX IF NOT EXISTS results_latest_cover ON results (id, status, score, latency, speed, success_rate, jitter, tested, level, scope, endpoint_ip, edge_location, proxy_suspected, relay_mode);
+    CREATE INDEX IF NOT EXISTS results_tested ON results (tested);
+    CREATE INDEX IF NOT EXISTS task_events_time ON task_events (time);
+    CREATE INDEX IF NOT EXISTS audit_time ON audit (time);
+    CREATE INDEX IF NOT EXISTS node_sources_node ON node_sources (node_id, present);
+    """,
+    """
+    ALTER TABLE schedules ADD COLUMN last_run_at TEXT;
+    ALTER TABLE schedules ADD COLUMN last_task_id INTEGER;
+    """,
 )
